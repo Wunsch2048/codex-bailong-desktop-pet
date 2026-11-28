@@ -163,6 +163,10 @@ class TokenUsageIndex:
                     readable>0 and not result['partial'] and not result.get('unavailable'),now)
             from quota_history import import_step,snapshot as quota_history_snapshot
             progress=import_step(db,files,stop)
+            if not stop() and now>=getattr(self,'_next_quota_speed_scan',0):
+                from quota_speed_evidence import backfill
+                self._next_quota_speed_scan=now+120
+                backfill(db,self.home,now,stop,verified=self.__dict__.setdefault('_quota_speed_ranges',{}))
             result['quota_history']=quota_history_snapshot(db,cycle,now,
                 readable>0 and not result['partial'] and not result.get('unavailable'),progress)
             from project_cost import update as update_projects,snapshot as project_snapshot

@@ -137,4 +137,73 @@ class WorkloadTests(unittest.TestCase):
         self.assertFalse(self.profile()['complete'])
         self.assertEqual(self.db.execute('SELECT speed,effort FROM quota_workload_events').fetchone(),('',''))
 
+    def segmented_cycle(self,start,rows):
+        store(self.db,start+1,start+WEEK,100,plan='pro')
+        for i,(model,tokens) in enumerate(rows,1):
+            stamp=start+i*100
+            store(self.db,stamp,start+WEEK,100-i*10,plan='pro')
+            key=f'{start}:{i}'
+            inputs=tokens*4//5
+            self.db.execute('INSERT INTO usage VALUES(?,?,?,?,?,?,?,?)',
+                (key,stamp-2,tokens,'fixture',model,inputs,tokens-inputs,1))
+            w.store(self.db,key,model,tokens,inputs//2,dict(speed='standard',effort='medium'))
+
+    def test_segment_matching_can_compare_weeks_with_different_overall_model_mix(self):
+        from quota_history import visible_quota_change
+        old=[('sol',1000)]*3+[('astra',1000)]*2
+        current=[('sol',600)]*3+[('terra',1000)]*2
+        self.segmented_cycle(self.start,old)
+        self.segmented_cycle(self.start+WEEK,current)
+        now=self.start+WEEK+501
+        self.assertIsNone(anomaly(summarize_cycles(self.db,now),now))
+        result=snapshot(self.db,None,now,True,dict(pending=False,errors=0))
+        a,b=result['cycles']
+        self.assertEqual(a['segment_comparison']['pairs'],3)
+        self.assertEqual(result['anomaly']['change'],-40)
+        week=dict(name='一周',plan='pro',remaining=50,resetsAt=a['reset_at'])
+        hint=visible_quota_change(dict(quota_history=result),[week],now)
+        self.assertIn('3 对相近片段',hint['hover_note'])
+        self.assertIn('本轮估算',hint['hover_note'])
+        self.assertEqual(hint['comparison_version'],2)
+
+    def test_segment_comparison_does_not_alert_on_conflicting_directions(self):
+        from quota_history import visible_quota_change
+        self.segmented_cycle(self.start,[('sol',1000)]*4)
+        self.segmented_cycle(self.start+WEEK,[('sol',600)]*3+[('sol',1500)])
+        early=self.start+WEEK+301
+        self.assertEqual(anomaly(summarize_cycles(self.db,early,segmented=True),early)['change'],-40)
+        now=self.start+WEEK+401
+        result=snapshot(self.db,None,now,True,dict(pending=False,errors=0))
+        current=result['cycles'][0]
+        self.assertEqual(current['segment_comparison']['pairs'],4)
+        self.assertIsNone(result['anomaly'])
+        week=dict(name='一周',plan='pro',remaining=60,resetsAt=current['reset_at'])
+        hint=visible_quota_change(dict(quota_history=result),[week],now)
+        self.assertEqual(hint['kind'],'reference')
+        self.assertIn('方向不一致',hint['hover_note'])
+
+    def test_large_observation_gap_cannot_supply_a_segment(self):
+        from quota_history import quota_segments
+        self.segmented_cycle(self.start,[('sol',1000)]*3)
+        samples=[(self.start+1,0,100),(self.start+100,0,90),(self.start+100+7*3600,0,70)]
+        segments=quota_segments(self.db,dict(samples=samples))
+        self.assertEqual(len(segments),1)
+        self.assertEqual(segments[0]['drop'],10)
+
+    def test_stable_segment_totals_keep_yellow_reference_when_speed_is_unknown(self):
+        from quota_history import visible_quota_change
+        self.segmented_cycle(self.start,[('sol',1000)]*3)
+        self.segmented_cycle(self.start+WEEK,[('sol',800)]*3)
+        self.db.execute("UPDATE quota_workload_events SET speed=''")
+        now=self.start+WEEK+301
+        result=snapshot(self.db,None,now,True,dict(pending=False,errors=0))
+        current=result['cycles'][0]
+        week=dict(name='一周',plan='pro',remaining=70,resetsAt=current['reset_at'])
+        hint=visible_quota_change(dict(quota_history=result),[week],now)
+        self.assertEqual((hint['kind'],hint['change']),('reference',-20))
+        self.assertIn('档位记录',hint['hover_note'])
+        self.assertIn('各自用法',hint['hover_note'])
+        self.assertIsNone(result['anomaly'])
+
+
 if __name__=='__main__':unittest.main()

@@ -116,6 +116,13 @@ class WindowAPI:
                 return self.set_topmost(hwnd,False,foreground)
         return moved
 
+    def stack_topmost_below(self,hwnd,anchor):
+        """Keep both topmost roots together without moving the anchor or activating either."""
+        if not self.valid(hwnd) or not self.valid(anchor):return False
+        if self.u.GetWindow(anchor,2)==hwnd:return True  # GW_HWNDNEXT
+        if not self.topmost(hwnd) or not self.topmost(anchor):return False
+        return bool(self.u.SetWindowPos(hwnd,anchor,0,0,0,0,0x0213))
+
     def snapshot(self,hwnd=None):
         hwnd=self.foreground() if hwnd is None else hwnd
         if not hwnd or not self.u.IsWindowVisible(hwnd) or self.u.IsIconic(hwnd):return None

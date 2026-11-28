@@ -1,6 +1,7 @@
 """Quota comparability metadata collected by the existing Token scanner.
 
-No prices/assumed subscription weights, extra log scans or historical rewrites.
+Pricing and assumed subscription weights do not enter the comparison.
+Verified speed evidence can supplement indexed metadata without rewriting usage.
 Unknown context stays unknown; the raw capacity estimate remains available.
 """
 import json
@@ -15,6 +16,8 @@ def migrate(db):
     db.execute('CREATE TABLE IF NOT EXISTS quota_workload_files(path TEXT PRIMARY KEY,offset INTEGER,state TEXT)')
     db.execute('''CREATE TABLE IF NOT EXISTS quota_workload_events(
         fingerprint TEXT PRIMARY KEY,model TEXT,tokens INTEGER,cached INTEGER,speed TEXT,effort TEXT)''')
+    from quota_speed_evidence import migrate as migrate_speed
+    migrate_speed(db)
 
 
 def resume(db,path,offset,input_water):
@@ -69,16 +72,22 @@ def save(db,path,offset,state):
     db.execute('INSERT OR REPLACE INTO quota_workload_files VALUES(?,?,?)',(path,offset,json.dumps(state,separators=(',',':'))))
 
 
-def profile(db,start,end):
+def profile(db,start,end,known_by=None):
     result=dict(version=VERSION,complete=False,models={},settings={},tokens=0)
     columns={r[1] for r in db.execute('PRAGMA table_info(usage)')}
     if 'fingerprint' not in columns or not db.execute("SELECT 1 FROM sqlite_master WHERE name='quota_workload_events'").fetchone():return result
     # Aggregate in SQLite; no event arrays are sent to the GUI or kept per frame.
-    rows=db.execute('''SELECT u.model,w.speed,w.effort,SUM(u.tokens),SUM(u.input_tokens),SUM(u.output_tokens),SUM(w.cached),
+    speed="CASE w.speed WHEN 'default' THEN 'standard' ELSE w.speed END"
+    join='';params=[]
+    if known_by is not None and db.execute("SELECT 1 FROM sqlite_master WHERE name='quota_speed_evidence'").fetchone():
+        join='LEFT JOIN quota_speed_evidence e ON e.fingerprint=u.fingerprint AND e.known_at<=?'
+        speed=f"COALESCE(NULLIF({speed},''),NULLIF(e.tier,''))"
+        params.append(known_by)
+    rows=db.execute(f'''SELECT u.model,{speed} AS tier,w.effort,SUM(u.tokens),SUM(u.input_tokens),SUM(u.output_tokens),SUM(w.cached),
         MIN(CASE WHEN u.known=1 AND w.model=u.model AND w.tokens=u.tokens AND w.cached>=0 AND w.cached<=u.input_tokens
           AND u.input_tokens+u.output_tokens=u.tokens THEN 1 ELSE 0 END)
         FROM usage u LEFT JOIN quota_workload_events w ON w.fingerprint=u.fingerprint
-        WHERE u.stamp>? AND u.stamp<=? GROUP BY u.model,w.speed,w.effort''',(start,end)).fetchall()
+        {join} WHERE u.stamp>? AND u.stamp<=? GROUP BY 1,2,3''',(*params,start,end)).fetchall()
     if not rows:return result
     complete=True;missing=set()
     for model,speed,effort,tokens,inputs,outputs,cached,known in rows:

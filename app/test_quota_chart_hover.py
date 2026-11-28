@@ -31,6 +31,13 @@ class QuotaHoverTests(unittest.TestCase):
             for offset in (-1.,-.1,.1,1.):
                 p.inspect_at(QPointF(chart.left()+slot+offset,chart.center().y()));self.assertGreaterEqual(p._inspection,0);self.assertTrue(p._popup.isVisible())
             hide.assert_not_called()
+    def test_capacity_range_is_available_when_usage_exceeds_estimate(self):
+        self.data[1]=dict(self.data[1],used=340,estimate_low=250,estimate_high=400,segments=[{}])
+        self.plot.set_data(self.data,'2');self.plot.grab();self.inspect()
+        record=self.plot._popup.record
+        self.assertEqual(record['subtitle'],'按片段推算，随用法变化')
+        self.assertEqual([row[:2] for row in record['rows'][:3]],
+                         [('已用 Token','340'),('估算容量','300'),('估算范围','250 至 400')])
     def test_refresh_changes_rows_without_hiding_or_representing_same_surface(self):
         self.inspect();p=self.plot;ident=p.cycles[p._inspection]['id']
         updated=[dict(c,fresh=False,used=c['used']+10) for c in self.data]

@@ -1,6 +1,7 @@
 """Local calendar periods shared by report navigation and cost queries."""
 from calendar import monthrange
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
+from math import floor
 
 
 MONTH='30d'
@@ -39,21 +40,41 @@ def period_text(period, bounds, *, cost=False, full=False):
     return f'{part(first)} – {part(last)}'
 
 
-def quota_span(cycle):
+def quota_local_time(stamp, zone=None):
+    from PySide6.QtCore import QDateTime, QTimeZone
+    if zone is None:zone=QTimeZone.systemTimeZone()
+    if not zone.isValid():zone=QTimeZone(QTimeZone.Initialization.LocalTime)
+    return QDateTime.fromMSecsSinceEpoch(floor(stamp*1000),zone)
+
+
+def quota_zone_name(moment):
+    from PySide6.QtCore import QLocale, QTimeZone
+    name=moment.timeZone().displayName(moment,QTimeZone.NameType.LongName,QLocale.system()).strip()
+    return name or 'UTC'+moment.toString('ttt')
+
+
+def quota_bounds(cycle):
     start=cycle['start']
     end=cycle.get('end') if cycle.get('closed') else cycle.get('reset_at')
     if not end or end<=start:end=max(start,cycle.get('through') or start)
-    return datetime.fromtimestamp(start),datetime.fromtimestamp(end)
+    return start,end
 
 
-def quota_days(cycle):
-    first,last=quota_span(cycle)
+def quota_span(cycle, zone=None):
+    start,end=quota_bounds(cycle)
+    return quota_local_time(start,zone).toPython(),quota_local_time(end,zone).toPython()
+
+
+def quota_days(cycle, zone=None):
+    start,end=quota_bounds(cycle)
     # A reset exactly at midnight belongs to the next cycle's date.
-    return first.date(),(last-timedelta(microseconds=1)).date() if last>first else first.date()
+    first=quota_local_time(start,zone).toPython().date()
+    last=quota_local_time(end-1e-6,zone).toPython().date() if end>start else first
+    return first,last
 
 
-def quota_text(cycle):
-    first,last=quota_span(cycle)
+def quota_text(cycle, zone=None):
+    first,last=quota_span(cycle,zone)
     pattern='%Y/%m/%d %H:%M' if first.year!=last.year else '%m/%d %H:%M'
     if not cycle.get('closed') and (cycle.get('reset_at') or 0)<=cycle['start']:
         return f'{first:{pattern}} – 至今'

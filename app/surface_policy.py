@@ -66,8 +66,13 @@ class SurfacePolicy(QObject):
 
     def stack_roots(self):
         pet=self.pet;bubble=pet.bubble
-        if (self.api is None or pet.settings['window_layer']=='top' or pet._video_yielded or pet._fullscreen_yielded or
+        if (self.api is None or pet._video_yielded or pet._fullscreen_yielded or
                 bubble.panel_page!='status' or not pet.isVisible() or not bubble.isVisible()):return
+        if pet.settings['window_layer']=='top':
+            transition=bubble.size_transition
+            if not (transition.preparing or transition.running or transition.landing.image is not None):
+                self.api.stack_topmost_below(int(pet.winId()),int(bubble.winId()))
+            return
         # Status stays with the character even when independently positioned.
         self.api.stack_with(int(bubble.winId()),int(pet.winId()))
         if bubble.report and bubble.report.isVisible():

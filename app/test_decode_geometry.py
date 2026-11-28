@@ -1,4 +1,4 @@
-"""Remote-screen restore must not retain undersized decoded frames."""
+"""Display recovery preserves decoded frame size and native window placement."""
 import os,unittest
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 from unittest.mock import Mock,patch
@@ -62,5 +62,40 @@ class DecodeGeometryTests(unittest.TestCase):
         rects[2]=(-1432,76,-1164,280)
         align_companion_position(1,2,(-32,-212),(268,204),1,api)
         api.SetWindowPos.assert_not_called()
+
+    def test_native_recovery_returns_clipped_pet_to_its_monitor_without_resizing(self):
+        from ctypes import cast,POINTER
+        from ctypes.wintypes import RECT
+        from native_coordinates import MonitorInfo,keep_window_in_work_area
+
+        api=Mock()
+        api.SetThreadDpiAwarenessContext.return_value=42
+        rect=RECT(-1800,1420,-1287,1933)
+
+        def read_window(hwnd,result):
+            cast(result,POINTER(RECT))[0]=rect
+            return True
+
+        def read_monitor(monitor,result):
+            cast(result,POINTER(MonitorInfo)).contents.work=RECT(-2560,0,0,1392)
+            return True
+
+        api.GetWindowRect.side_effect=read_window
+        api.GetMonitorInfoW.side_effect=read_monitor
+        self.assertTrue(keep_window_in_work_area(7,api))
+        api.SetWindowPos.assert_called_once_with(7,None,-1800,879,0,0,0x0215)
+        api.SetThreadDpiAwarenessContext.assert_called_with(42)
+        api.SetWindowPos.reset_mock()
+        rect=RECT(-1800,879,-1287,1392)
+        self.assertFalse(keep_window_in_work_area(7,api))
+        api.SetWindowPos.assert_not_called()
+        # After the switch back to 100%, Qt and Windows agree on DPI but
+        # the character HWND can still be the size from the 250% display.
+        api.GetDpiForWindow.return_value=240
+        self.assertFalse(keep_window_in_work_area(7,api,logical_size=205,qt_ratio=1))
+        api.SetWindowPos.assert_not_called()
+        api.GetDpiForWindow.return_value=96
+        self.assertTrue(keep_window_in_work_area(7,api,logical_size=205,qt_ratio=1))
+        api.SetWindowPos.assert_called_once_with(7,None,-1646,1187,205,205,0x0214)
 
 if __name__=='__main__':unittest.main()

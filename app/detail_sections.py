@@ -8,10 +8,9 @@ from compact_bubble import font,FONT_CSS,source_button,Announcement,action_butto
 from reset_watch import pending_reset,schedule_text,account_reset_text,local_time,SOURCE_URL
 from ring_widgets import draw_metric_icon
 from quota_summary_data import quota_items,today_tokens
+from report_dates import quota_local_time,quota_zone_name
 from ui_theme import hide_scrollbars
 from token_calendar import compact_tokens
-from datetime import datetime
-from reset_watch import BEIJING
 import math
 
 
@@ -19,6 +18,15 @@ def detail_label(value,size=11,muted=False,strong=False):
     label=QLabel(str(value));label.setTextFormat(Qt.TextFormat.PlainText);label.setWordWrap(True)
     set_theme_style(label,FONT_CSS+f'font-size:{size}px;font-weight:{600 if strong else 500};color:{"#706879" if muted else "#393343"};background:transparent;')
     return label
+
+
+def quota_reset_subtitle(item):
+    stamp=item['reset_at']
+    if stamp is None:return '重置时间未提供'
+    if item['expired']:return '重置时间已到 / 等待刷新'
+    date=quota_local_time(stamp)
+    if not date.isValid():return '重置时间未提供'
+    return date.toString('MM月dd日 HH:mm')+' 重置 / '+quota_zone_name(date)
 
 
 class DetailInfoButton(QToolButton):
@@ -124,7 +132,7 @@ class DetailsTabs(QTabWidget):
         items=quota_items(bubble.windows)
         for item in items:
             title={'一周':'本周窗口','5小时':'5 小时窗口'}.get(item['name'],item['name']+'窗口')
-            stamp=item['reset_at'];sub=('重置时间已到 / 等待刷新' if item['expired'] else datetime.fromtimestamp(stamp,BEIJING).strftime('%m月%d日 %H:%M')+' 重置 / 北京时间') if stamp else '重置时间未提供'
+            sub=quota_reset_subtitle(item)
             source=next((window for window in (bubble.windows or []) if isinstance(window,dict) and window.get('name')==item['name']),{})
             plan=source.get('plan');plan=plan.strip().upper()[:30] if isinstance(plan,str) else ''
             quota.addWidget(DetailRow(title,sub,item['display'],plan))

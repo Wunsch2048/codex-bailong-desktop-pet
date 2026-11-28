@@ -2,12 +2,13 @@
 from calendar import monthrange
 from datetime import date, timedelta
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimeZone, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QLabel, QGridLayout, QHBoxLayout, QScrollArea, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
 from choice_controls import ChoiceCombo
-from report_dates import DAY, MONTH, WEEK, date_bounds, period_text, quota_days, quota_span, quota_text
+from report_dates import (DAY, MONTH, WEEK, date_bounds, period_text, quota_bounds, quota_days,
+                          quota_local_time, quota_span, quota_text, quota_zone_name)
 from theme_registry import mix, palette
 from theme_runtime import set_theme_style
 from typography import FONT_CSS, ui_font
@@ -121,11 +122,12 @@ class ReportCalendar(QWidget):
         self.kind=kind;self.period=period;self.selected=selected;self.cutoff=cutoff
         self.available=frozenset(available);self.cycles={c['id']:c for c in cycles}
         self.available_periods={date_bounds(period,day)[0] for day in self.available}
-        self.coverage={key:quota_days(c) for key,c in self.cycles.items()}
-        self.reset_days={moment.date() for c in cycles for moment in quota_span(c)}
+        self.natural=kind=='quota'
+        self.quota_zone=QTimeZone.systemTimeZone() if self.natural else None
+        self.coverage={key:quota_days(c,self.quota_zone) for key,c in self.cycles.items()}
+        self.reset_days={moment.date() for c in cycles for moment in quota_span(c,self.quota_zone)}
         self.cycle_order={key:index for index,key in enumerate(self.cycles)}
         self.shared=()
-        self.natural=kind=='quota'
         self.year_grid=period==MONTH and not self.natural
         self.current=(next((key for key,c in self.cycles.items() if not c.get('closed')),next(iter(self.cycles),None)) if self.natural else
                       max(self.available_periods,default=date_bounds(period,cutoff)[0]) if kind=='models' else date_bounds(period,cutoff)[0])
@@ -156,7 +158,10 @@ class ReportCalendar(QWidget):
         self.range=caption('',14,True);self.range.setFixedHeight(24);column.addWidget(self.range)
         self.switch=ChoiceCombo();self.switch.setFixedHeight(24);self.switch.setMinimumHeight(24);self.switch.setAccessibleName('选择重置日的额度周期')
         self.switch.currentIndexChanged.connect(self._switch);column.addWidget(self.switch)
-        self.note=caption();self.note.setFixedHeight(16);column.addWidget(self.note)
+        self.note=caption()
+        if self.natural:self.note.setWordWrap(True);self.note.setMinimumHeight(16)
+        else:self.note.setFixedHeight(16)
+        column.addWidget(self.note)
         nav=QHBoxLayout();nav.setSpacing(4)
         self.previous=control('‹',lambda:self.browse(-1));self.next=control('›',lambda:self.browse(1))
         self.previous.setAccessibleName('上一年' if self.year_grid else '上个月');self.next.setAccessibleName('下一年' if self.year_grid else '下个月')
@@ -223,14 +228,19 @@ class ReportCalendar(QWidget):
         self.heading.setText(f'{cursor.year} 年'+('' if self.year_grid else f' {cursor.month} 月'))
         overlap=len(self.shared)>1
         self.switch.blockSignals(True);self.switch.clear()
-        for key_ in self.shared:self.switch.addItem(quota_text(self.cycles[key_]),key_)
+        for key_ in self.shared:self.switch.addItem(quota_text(self.cycles[key_],self.quota_zone),key_)
         self.switch.setCurrentIndex(self.switch.findData(self.selected));self.switch.blockSignals(False)
         self.switch.setVisible(overlap)
         if self.natural:
             cycle=self.cycles[self.selected]
-            self.range.setText(quota_text(cycle))
-            state='已结束' if cycle.get('closed') else '进行中，结束时间为预计重置' if (cycle.get('reset_at') or 0)>cycle['start'] else '进行中，尚无重置时间'
-            self.note.setText('重置日有两轮，请选择时间' if overlap else state)
+            self.range.setText(quota_text(cycle,self.quota_zone))
+            has_reset=(cycle.get('reset_at') or 0)>cycle['start']
+            state='已结束' if cycle.get('closed') else '进行中，预计重置' if has_reset else '进行中，尚无重置时间'
+            start,end=quota_bounds(cycle)
+            first_zone=quota_zone_name(quota_local_time(start,self.quota_zone))
+            last_zone=quota_zone_name(quota_local_time(end,self.quota_zone)) if has_reset or cycle.get('closed') else first_zone
+            zones=first_zone if first_zone==last_zone else f'{first_zone} → {last_zone}'
+            self.note.setText(('重置日有两轮，请选择时间' if overlap else state)+f' / {zones}')
         else:
             bounds=date_bounds(self.period,self.selected)
             self.range.setText(period_text(self.period,bounds,cost=self.kind=='projects',full=True))

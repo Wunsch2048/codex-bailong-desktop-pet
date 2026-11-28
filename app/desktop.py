@@ -899,7 +899,13 @@ class DesktopPet(EnhancedPet):
     def ensure_on_screen(self):
         super().ensure_on_screen()
         if getattr(self,'edge_dock',None):self.edge_dock.reconcile()
-        if getattr(self,'enhanced_ready',False):self.request_decode_sync()
+        if getattr(self,'enhanced_ready',False):
+            if sys.platform=='win32' and QApplication.platformName()=='windows' and self.isVisible() and not self.dragging and not self.edge_dock.active:
+                from native_coordinates import keep_window_in_work_area
+                scale=(self._surface_preview or self.settings)['scale']
+                if keep_window_in_work_area(int(self.winId()),logical_size=round(256*scale),qt_ratio=self.devicePixelRatioF()):
+                    self.position_bubble()
+            self.request_decode_sync()
 
     def request_display_reflow(self):
         if not getattr(self,'_visibility_ready',False):return
@@ -996,7 +1002,7 @@ class DesktopPet(EnhancedPet):
         # hidden.  Do not leave the user with a visible pet and no way to see
         # the card they clicked the tray icon for.
         if not self.settings.get('character_visible',True) or not self.bubble.enabled:values['bubble']=True
-        self.apply_settings(values);self.apply_surface_visibility();self.bubble.redraw();self.position_bubble()
+        self.apply_settings(values);self.apply_surface_visibility();self.ensure_on_screen();self.bubble.redraw();self.position_bubble()
     def toggle_pet(self):
         self._desktop_hidden=not self._desktop_hidden;self.apply_surface_visibility()
     def set_fullscreen_yield(self,hidden):
@@ -1090,7 +1096,7 @@ class DesktopPet(EnhancedPet):
         if self.enhanced_ready and not self.card_surface_visible():self.bubble.hide()
     def sync_attached_panel_stack(self):
         policy=getattr(self,'surface_policy',None)
-        if policy is None or policy.api is None or self.settings['window_layer']=='top':return
+        if policy is None or policy.api is None:return
         now=time.monotonic()
         if now<getattr(self,'_next_attached_stack_check',0.):return
         self._next_attached_stack_check=now+.12
@@ -1488,6 +1494,7 @@ class DesktopPet(EnhancedPet):
             if self.settings_dialog:self.settings_dialog.reload()
         except (OSError,ValueError) as error:QMessageBox.warning(self.settings_dialog,'恢复失败',str(error))
     def record_state(self):
+        if self.settings['window_layer']=='top':self.sync_attached_panel_stack()
         path=STATE_DIR/'runtime.json';value=super().runtime_state()
         now=time.monotonic()
         value['activity_projection']=dict(display_busy=self.bubble.status_indicator.is_busy(),animation_busy=self.reactions.busy(now),

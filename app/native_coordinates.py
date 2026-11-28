@@ -7,6 +7,10 @@ import ctypes
 from functools import lru_cache
 from ctypes import wintypes
 
+class MonitorInfo(ctypes.Structure):
+    _fields_=[('size',wintypes.DWORD),('monitor',wintypes.RECT),
+              ('work',wintypes.RECT),('flags',wintypes.DWORD)]
+
 @lru_cache(maxsize=1)
 def window_api():
     api=ctypes.WinDLL('user32',use_last_error=True)
@@ -20,6 +24,12 @@ def window_api():
     api.GetDpiForWindow.restype=wintypes.UINT
     api.SetWindowPos.argtypes=[wintypes.HWND,wintypes.HWND,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,wintypes.UINT]
     api.SetWindowPos.restype=wintypes.BOOL
+    api.MonitorFromWindow.argtypes=[wintypes.HWND,wintypes.DWORD]
+    api.MonitorFromWindow.restype=wintypes.HANDLE
+    api.GetMonitorInfoW.argtypes=[wintypes.HANDLE,ctypes.POINTER(MonitorInfo)]
+    api.GetMonitorInfoW.restype=wintypes.BOOL
+    api.SetThreadDpiAwarenessContext.argtypes=[ctypes.c_void_p]
+    api.SetThreadDpiAwarenessContext.restype=ctypes.c_void_p
     return api
 
 def client_position(hwnd,x,y,width,height,api=None):
@@ -32,6 +42,42 @@ def client_position(hwnd,x,y,width,height,api=None):
 
 def message_position(lparam):
     return ctypes.c_short(lparam&0xffff).value,ctypes.c_short((lparam>>16)&0xffff).value
+
+
+def keep_window_in_work_area(hwnd,api=None,*,logical_size=None,qt_ratio=None):
+    """Correct stale window bounds, preserving the horizontal center and feet."""
+    api=window_api() if api is None else api
+    # PER_MONITOR_AWARE_V2 keeps the work area and the window in physical pixels.
+    previous=api.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    if not previous:return False
+    try:
+        monitor=api.MonitorFromWindow(hwnd,2)  # MONITOR_DEFAULTTONEAREST
+        info=MonitorInfo();info.size=ctypes.sizeof(info)
+        rect=wintypes.RECT()
+        if not monitor or not api.GetMonitorInfoW(monitor,ctypes.byref(info)) or not api.GetWindowRect(hwnd,ctypes.byref(rect)):
+            return False
+        work=info.work
+        width,height=rect.right-rect.left,rect.bottom-rect.top
+        x,y=rect.left,rect.top
+        flags=0x0214  # Preserve stacking and focus.
+        resize=False
+        if logical_size is not None and qt_ratio is not None:
+            dpi=api.GetDpiForWindow(hwnd)
+            # Wait for Qt and Windows to agree about the new scale before resizing.
+            if dpi and abs(qt_ratio-dpi/96)<.01:
+                pixels=max(1,int(logical_size*qt_ratio+.5))
+                if abs(width-pixels)>1 or abs(height-pixels)>1:
+                    x+=(width-pixels)//2
+                    y=rect.bottom-pixels
+                    width=height=pixels
+                    resize=True
+        x=max(work.left,min(x,work.right-width))
+        y=max(work.top,min(y,work.bottom-height))
+        if not resize and (x,y)==(rect.left,rect.top):return False
+        if not resize:flags|=0x0001  # SWP_NOSIZE
+        return bool(api.SetWindowPos(hwnd,None,x,y,width if resize else 0,height if resize else 0,flags))
+    finally:
+        api.SetThreadDpiAwarenessContext(previous)
 
 
 def align_companion_position(anchor,companion,origin,size,scale,api=None):

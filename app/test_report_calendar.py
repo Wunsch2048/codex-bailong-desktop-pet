@@ -1,11 +1,11 @@
 """Calendar navigation uses real report surfaces and bounded data scopes."""
 import os
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
-from PySide6.QtCore import QRect
+from PySide6.QtCore import QRect, QTimeZone
 import test_daily_report as fixture
 from test_quota_compare_ui import row
 from report_dates import date_bounds, quota_days, range_key
@@ -23,6 +23,26 @@ class ReportCalendarTests(unittest.TestCase):
         fixture.ReportUiTests.complete(self);r.set_page(page)
         r.page_fade.clear();APP.processEvents()
         return r
+
+    def test_quota_calendar_uses_local_days_and_names_across_daylight_saving(self):
+        from report_dates import quota_local_time, quota_zone_name
+        zone=QTimeZone(b'America/Denver')
+        if not zone.isValid():self.skipTest('system time-zone data unavailable')
+        start=datetime(2030,3,10,6,30,tzinfo=timezone.utc).timestamp()
+        reset=datetime(2030,3,11,6,tzinfo=timezone.utc).timestamp()
+        current=row(id='dst',start=start,reset_at=reset)
+        data=sample();data['quota_history']={'cycles':[current]}
+        with patch.object(QTimeZone,'systemTimeZone',return_value=zone):
+            r=self.open_page('cycle',data);r.cycle_view.choice.showPopup()
+            c=r.calendar;r.page_fade.clear();APP.processEvents()
+        first,last=date(2030,3,9),date(2030,3,10)
+        self.assertEqual(c.coverage['dst'],(first,last))
+        self.assertIn(date(2030,3,11),c.reset_days)
+        self.assertEqual(c.range.text(),'03/09 23:30 – 03/11 00:00')
+        names=[quota_zone_name(quota_local_time(stamp,zone)) for stamp in (start,reset)]
+        self.assertNotEqual(*names)
+        self.assertIn(' → '.join(names),c.note.text())
+        self.assertTrue(c.note.wordWrap())
 
     def test_calendar_background_keeps_surface_and_grid_theme_colors(self):
         from PySide6.QtCore import QPoint

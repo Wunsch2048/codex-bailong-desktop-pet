@@ -222,7 +222,8 @@ class QuotaHistoryTests(unittest.TestCase):
         self.db.execute('INSERT INTO quota_cycle_snapshots VALUES(?,?)',(old['id'],json.dumps(old)))
         result=snapshot(self.db,None,restart+101,True,dict(pending=False,errors=0))
         self.assertEqual(len(result['cycles']),1);self.assertFalse(result['cycles'][0]['closed'])
-        self.assertEqual(result['cycles'][0]['estimated_total'],10000)
+        self.assertEqual(result['cycles'][0]['used'],4000)
+        self.assertIsNone(result['cycles'][0]['estimated_total'])  # No usable segment around the long gaps.
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM quota_observations').fetchone()[0],4)
     def test_missing_baseline_uses_observed_delta_not_full_cycle_division(self):
         start=self.start;deadline=start+WEEK
@@ -234,7 +235,10 @@ class QuotaHistoryTests(unittest.TestCase):
         self.assertEqual(result['estimated_total'],5000)
         self.assertEqual(result['drop'],30)
     def test_partial_import_never_creates_confident_estimates_and_cache_survives(self):
-        self.cycle(self.start);now=self.start+WEEK+1
+        s=self.start
+        for offset,remaining in [(100,100),(200,70),(300,40)]:store(self.db,s+offset,s+WEEK,remaining,plan='pro')
+        self.token(s+150,600);self.token(s+250,600)
+        now=s+WEEK+1
         first=snapshot(self.db,None,now,True,dict(pending=False,errors=0))
         self.assertEqual(first['cycles'][0]['estimated_total'],2000)
         restricted=snapshot(self.db,None,now,False,dict(pending=False,errors=1))

@@ -33,6 +33,8 @@ class DragPanelTests(unittest.TestCase):
             p=self.pet;b=p.bubble;area=p.screen().availableGeometry();p.move(area.left(),area.top()+200)
             self.assertTrue(p.edge_dock.try_dock());p.edge_dock.animation.setCurrentTime(240);self.settle()
             self.assertTrue(b.is_minimal())
+            # Settle the first reset caption refresh before counting drag redraws.
+            p.flush_status();self.settle()
             with patch.object(b,'redraw',wraps=b.redraw) as redraw:
                 self.drag();self.settle();self.assertTrue(b.is_island());self.assertFalse(p.edge_dock.active)
                 self.assertEqual(redraw.call_count,1)

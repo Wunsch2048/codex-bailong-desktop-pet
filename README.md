@@ -2,23 +2,23 @@
 
 在桌面查看 Codex 任务状态、完成提醒、账户额度和 Token 用量，也可以让白龙陪你一起工作。支持仅卡片使用，人物动画按需下载。
 
-**[Windows 首次安装](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/download/v1.9.0/bailong-desktop-pet-1.9.0-setup.exe)** | **[程序更新](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/latest)** | [Linux 预览版](#linux--niri--kde) | [macOS 社区版](#macos)
+**[Windows 首次安装](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/download/v1.10.0/bailong-desktop-pet-1.10.0-setup.exe)** | **[程序更新](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/latest)** | [Linux 预览版](#linux--niri--kde) | [macOS 社区版](#macos)
 
-Windows 当前公开版 **v1.9.0**。在线安装器直接获取最新累计程序；已有用户可在“设置 → 维护 → 软件更新”升级，无需逐个安装旧补丁。升级保留设置、统计和已下载素材。
+Windows 当前公开版 **v1.10.0**。在线安装器直接获取最新累计程序；已有用户可在“设置 → 维护 → 软件更新”升级，无需逐个安装旧补丁。升级保留设置、统计和已下载素材。
 
 ![白龙桌宠封面](docs/media/cover.png)
 
 ## 最近更新
 
-### v1.9.0
+### v1.10.0
 
-- **图表成本**　模型页和卡片的柱状图悬停增加总成本，每个模型显示对应价格和 Token。总 Token 保持原来的样式。
-- **模型计价**　补齐 GPT-6.2 单价，新模型出现时主动检查价表，更新失败会重试。已有统计按补齐的价格重新计算。
-- **数字动画**　实时和今日数字经过中间数逐位滚动，支持上翻和下翻，移动时轻微虚化，停稳后恢复清晰。
-- **悬停与菜单**　浮窗贴近触发位置展开，跟随实际锚点，精简说明文字。改善刷新时浮窗突然消失和托盘浮窗抖动，修复右键桌宠导致崩溃的问题。
-- **卡片过渡**　台词出现和会话数量变化时平滑调整高度，减少文字模糊。修复额度周期切换跳闪和实时浮窗排版。
+- **额度估算**　分段估算周额度，优先比较用法相近的片段。后台记录有明确依据的速度档位。黄色提示可查看观察进度、估算范围和暂时无法判断涨跌的原因，红绿提示标准保持原样。
+- **历史额度图**　浅色柱标为「容量估算」，悬停可查看估算范围。
+- **本地时区**　额度详情和日历按系统时区显示重置时间，跨夏令时的周期会显示起止两端的时区。感谢 #33 提出的改进。
+- **人物显示**　修复远控或切换显示缩放后人物跑出屏幕、尺寸异常的问题。置顶时让人物和卡片保持在同一层级，修正层级时不抢输入焦点。
+- **macOS 源码**　纳入资源路径、系统路径别名、FFmpeg 选择和点击音效改进。
 
-[查看 v1.9.0 完整更新与下载](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/tag/v1.9.0)
+[查看 v1.10.0 完整更新与下载](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/tag/v1.10.0)
 
 ## 主要功能
 

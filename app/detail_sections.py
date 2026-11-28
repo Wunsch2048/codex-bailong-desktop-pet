@@ -10,8 +10,7 @@ from ring_widgets import draw_metric_icon
 from quota_summary_data import quota_items,today_tokens
 from ui_theme import hide_scrollbars
 from token_calendar import compact_tokens
-from datetime import datetime
-from reset_watch import BEIJING
+from datetime import datetime, timezone
 import math
 
 
@@ -124,7 +123,15 @@ class DetailsTabs(QTabWidget):
         items=quota_items(bubble.windows)
         for item in items:
             title={'一周':'本周窗口','5小时':'5 小时窗口'}.get(item['name'],item['name']+'窗口')
-            stamp=item['reset_at'];sub=('重置时间已到 / 等待刷新' if item['expired'] else datetime.fromtimestamp(stamp,BEIJING).strftime('%m月%d日 %H:%M')+' 重置 / 北京时间') if stamp else '重置时间未提供'
+            stamp=item['reset_at']
+            if not stamp:
+                sub='重置时间未提供'
+            elif item['expired']:
+                sub='重置时间已到 / 等待刷新'
+            else:
+                reset_time=datetime.fromtimestamp(stamp,timezone.utc).astimezone()
+                zone_name=reset_time.tzname() or reset_time.strftime('UTC%z')
+                sub=f'{reset_time:%m月%d日 %H:%M} 重置 / {zone_name}'
             source=next((window for window in (bubble.windows or []) if isinstance(window,dict) and window.get('name')==item['name']),{})
             plan=source.get('plan');plan=plan.strip().upper()[:30] if isinstance(plan,str) else ''
             quota.addWidget(DetailRow(title,sub,item['display'],plan))

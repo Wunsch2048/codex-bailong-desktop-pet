@@ -2,23 +2,24 @@
 
 在桌面查看 Codex 任务状态、完成提醒、账户额度和 Token 用量，也可以让白龙陪你一起工作。支持仅卡片使用，人物动画按需下载。
 
-**[Windows 首次安装](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/download/v1.10.0/bailong-desktop-pet-1.10.0-setup.exe)** | **[程序更新](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/latest)** | [Linux 预览版](#linux--niri--kde) | [macOS 社区版](#macos)
+**[Windows 首次安装](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/download/v1.10.1/bailong-desktop-pet-1.10.1-setup.exe)** | **[程序更新](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/latest)** | [Linux 预览版](#linux--niri--kde) | [macOS 社区版](#macos)
 
-Windows 当前公开版 **v1.10.0**。在线安装器直接获取最新累计程序；已有用户可在“设置 → 维护 → 软件更新”升级，无需逐个安装旧补丁。升级保留设置、统计和已下载素材。
+Windows 当前公开版 **v1.10.1**。在线安装器直接获取最新累计程序；已有用户可在“设置 → 维护 → 软件更新”升级，无需逐个安装旧补丁。升级保留设置、统计和已下载素材。
 
 ![白龙桌宠封面](docs/media/cover.png)
 
 ## 最近更新
 
-### v1.10.0
+### v1.10.1
 
-- **额度估算**　分段估算周额度，优先比较用法相近的片段。后台记录有明确依据的速度档位。黄色提示可查看观察进度、估算范围和暂时无法判断涨跌的原因，红绿提示标准保持原样。
-- **历史额度图**　浅色柱标为「容量估算」，悬停可查看估算范围。
-- **本地时区**　额度详情和日历按系统时区显示重置时间，跨夏令时的周期会显示起止两端的时区。感谢 #33 提出的改进。
-- **人物显示**　修复远控或切换显示缩放后人物跑出屏幕、尺寸异常的问题。置顶时让人物和卡片保持在同一层级，修正层级时不抢输入焦点。
-- **macOS 源码**　纳入资源路径、系统路径别名、FFmpeg 选择和点击音效改进。
+- **额度估算**　修复额度读数小幅回跳时重复计入消耗的问题，减少部分周期的容量估算偏低。
+- **历史额度图**　修复满额时重置时间后移导致多出空栏的问题。实际发生的提前重置仍会单独记录。
+- **重置公告**　修复同一条公告确认上一轮、又预告下一轮时，桌宠误显示「暂无安排」的问题。
+- **Credits 价表**　适配官方价表的新格式，恢复刷新并保留历史价格。重复刷新同一张价表只更新检查时间。
 
-[查看 v1.10.0 完整更新与下载](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/tag/v1.10.0)
+升级后，受影响的额度历史会随刷新自动重新计算，保留原始 Token 记录。
+
+[查看 v1.10.1 完整更新与下载](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/tag/v1.10.1)
 
 ## 主要功能
 

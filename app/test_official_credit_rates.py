@@ -19,6 +19,9 @@ The rates below are for Standard speed. Credit prices alone don't determine incl
 <tfoot><tr><td colspan="4">A note with 9 credits is not a model price.</td></tr></tfoot></table>
 ### Next section
 '''
+CURRENT_DOC=DOC.replace(b'#### Token rates',b'## Token rates').replace(
+    b'### Next section',b'## Next section'
+).replace(b'GPT-6.1 Sol',b'GPT-6 Rosalind Research *')
 
 class Reply(QObject):
     readyRead=Signal();finished=Signal()
@@ -53,6 +56,56 @@ class OfficialRatesTests(unittest.TestCase):
                     DOC.replace(b'250 credits',b'-1 credits',1),DOC.replace(b'2.5 credits',b'999 credits'),DOC+b'x'*MAX_BYTES]:
             with self.subTest(raw=raw[:45]):
                 with self.assertRaises(ValueError):parse_document(raw)
+    def test_token_rates_does_not_read_a_table_under_the_next_heading(self):
+        scope,rest=DOC.split(b'<table>',1)
+        table=b'<table>'+rest.split(b'### Next section')[0]
+        for heading in (b'##',b'####'):
+            with self.subTest(heading=heading):
+                section=scope.replace(b'#### Token rates',heading+b' Token rates')
+                next_section=heading+b' Other rates\n'+table
+                with self.assertRaises(ValueError):
+                    parse_document(section+next_section)
+                self.assertEqual(parse_document(section+table+next_section),parse_document(DOC))
+
+    def test_new_format_keeps_model_name_and_duplicate_validation(self):
+        for name in (b'GPT-6 Astra *',b'GPT-6 * Rosalind Research',b'GPT-6 Rosalind Research **'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                parse_document(CURRENT_DOC.replace(b'GPT-6 Rosalind Research *',name))
+
+    def test_current_document_refresh_starts_history_from_empty_cache(self):
+        self.assertFalse(self.path.exists())
+        self.net.next=Reply(CURRENT_DOC)
+        self.accept()
+        cache=RateCache(self.path)
+        self.assertEqual(cache.data['checked_at'],self.now)
+        self.assertEqual(len(cache.data['versions']),1)
+        self.assertEqual(cache.data['versions'][0]['rates']['gpt-6-rosalind-research'],
+                         {'name':'GPT-6 Rosalind Research','rates':[50,2.5,250]})
+
+    def test_refresh_with_legacy_cache_deduplicates_and_keeps_valid_history(self):
+        self.accept()
+        initial=copy.deepcopy(RateCache(self.path).data)
+        same_table=DOC.replace(b'#### Token rates',b'## Token rates').replace(b'GPT-6.1 Sol',b'GPT-6.1 Sol *')
+        self.now+=31;self.net.next=Reply(same_table);self.accept()
+        unchanged=RateCache(self.path).data
+        self.assertEqual(unchanged['versions'],initial['versions'])
+        self.assertEqual(unchanged['checked_at'],self.now)
+        self.assertFalse(self.controller.cache.error)
+
+        self.now+=31;self.net.next=Reply(CURRENT_DOC.replace(b'Input Tokens',b'API Input'));self.accept()
+        failed=RateCache(self.path).data
+        self.assertEqual(failed['versions'],unchanged['versions'])
+        self.assertEqual(failed['checked_at'],unchanged['checked_at'])
+        self.assertEqual(failed['attempted_at'],self.now)
+        self.assertTrue(self.controller.cache.error)
+
+        self.now+=31;self.net.next=Reply(CURRENT_DOC);self.accept()
+        updated=RateCache(self.path).data['versions']
+        self.assertEqual(len(updated),2)
+        self.assertEqual(updated[0],initial['versions'][0])
+        self.now+=31;self.net.next=Reply(CURRENT_DOC);self.accept()
+        self.assertEqual(RateCache(self.path).data['versions'],updated)
+
     def test_changed_prices_keep_immutable_history_unchanged_checks_do_not_duplicate(self):
         cache=self.controller.cache;cache.accept(parse_document(DOC),self.now)
         first=copy.deepcopy(cache.data['versions'][0]);cache.accept(parse_document(DOC),self.now+10)

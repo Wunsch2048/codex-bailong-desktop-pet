@@ -190,6 +190,40 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(len(segments),1)
         self.assertEqual(segments[0]['drop'],10)
 
+    def test_one_point_rebounds_do_not_recount_drop_or_exclude_usage(self):
+        self.segmented_cycle(self.start,[('sol',1000)]*3)
+        deadline=self.start+WEEK
+        for offset,remaining in ((110,91),(120,90),(210,81),(220,80)):
+            store(self.db,self.start+offset,deadline,remaining,plan='pro')
+        self.db.execute('INSERT INTO usage VALUES(?,?,?,?,?,?,?,?)',
+                        ('before-rebound',self.start+105,100,'fixture','sol',80,20,1))
+
+        current=summarize_cycles(self.db,self.start+301,segmented=True)[0]
+        self.assertEqual([s['drop'] for s in current['segments']],[10,10,10])
+        self.assertEqual([s['start']-self.start for s in current['segments']],[1,100,200])
+        self.assertEqual(current['segment_drop'],30)
+        self.assertEqual(current['estimated_total'],10000)
+        self.assertEqual(sum(s['tokens'] for s in current['segments']),current['used'])
+
+        # Existing closed-cycle snapshots are replaced when the index is ready.
+        store(self.db,deadline+1,deadline+WEEK,100,plan='pro')
+        stale=dict(current,estimated_total=9091,segment_drop=32)
+        self.db.execute('INSERT INTO quota_cycle_snapshots VALUES(?,?)',(current['id'],json.dumps(stale)))
+        final=snapshot(self.db,None,deadline+2,True,dict(pending=False,errors=0))['cycles'][1]
+        saved=json.loads(self.db.execute('SELECT record FROM quota_cycle_snapshots WHERE id=?',(current['id'],)).fetchone()[0])
+        self.assertEqual((final['estimated_total'],saved['segment_drop'],saved['used']),(10000,30,3100))
+
+    def test_gap_restarts_sampling_without_reclaiming_one_point(self):
+        from quota_history import quota_segments
+        self.segmented_cycle(self.start,[('sol',1000)]*2)
+        resumed=self.start+7*3600
+        self.db.execute('INSERT INTO usage VALUES(?,?,?,?,?,?,?,?)',
+                        ('after-gap',resumed+10,500,'fixture','sol',400,100,1))
+        samples=[(self.start+1,0,100),(self.start+100,0,90),(resumed,0,91),(resumed+20,0,85)]
+        first,second=quota_segments(self.db,dict(samples=samples))
+        self.assertEqual(first['drop'],10)
+        self.assertEqual((second['start'],second['drop'],second['tokens']),(resumed,5,500))
+
     def test_stable_segment_totals_keep_yellow_reference_when_speed_is_unknown(self):
         from quota_history import visible_quota_change
         self.segmented_cycle(self.start,[('sol',1000)]*3)

@@ -113,6 +113,13 @@ def partition(samples):
             if deadline<current['deadline']-1800:continue  # An old concurrent log arrived late.
             candidate=current.pop('rise_candidate',None)
             if plan and current['plan'] and plan!=current['plan']:change='changed'
+            elif (remaining==last[2]==100 and deadline>current['deadline']
+                    and (current.get('rolling_full_deadline') or deadline>current['deadline']+1800)
+                    and stamp<current['deadline']-120 and stamp-last[0]<=1800
+                    and abs(deadline-stamp-WEEK)<=300 and abs(last[1]-last[0]-WEEK)<=300):
+                # While full, the service can keep reporting a week from the
+                # observation. Keep tracking it once the drift crosses a window boundary.
+                current.update(deadline=deadline,rolling_full_deadline=True)
             elif deadline>current['deadline']+1800:
                 if stamp>=current['deadline']-120:change='natural'
                 elif remaining-last[2]>=10:change='extra'
@@ -186,13 +193,17 @@ def quota_segments(db,cycle,known_by=None):
     for sample in cycle['samples']:
         stamp,_,remaining,*_=sample
         if stamp<latest_change:continue
-        if (last is None or stamp-last[0]>SEGMENT_MAX_GAP or remaining>last[2]+1
-                or remaining>anchor[2]):
-            anchor=sample
-        last=sample
-        drop=anchor[2]-remaining
+        if last is None or remaining>min(last[1],anchor[1])+1:
+            anchor=(stamp,remaining)
+        elif stamp-last[0]>SEGMENT_MAX_GAP:
+            # Restart timing across a gap without reclaiming a rounded point.
+            anchor=(stamp,min(remaining,anchor[1]))
+        last=(stamp,remaining)
+        # A one-point rebound can repeat after each segment. Keep the previous
+        # endpoint so the same quota drop is counted only once.
+        drop=anchor[1]-remaining
         if drop<SEGMENT_DROP:continue
-        start=anchor[0];anchor=sample
+        start=anchor[0];anchor=last
         if remaining<=0:continue  # The meter clips at zero; the interval's real drop is unknown.
         workload=profile(db,start,stamp,known_by)
         tokens=workload['tokens'] or token_span(db,start,stamp)[0]
@@ -483,7 +494,12 @@ def snapshot(db,cycle,now,complete,progress):
                 db.execute('INSERT OR REPLACE INTO quota_cycle_snapshots VALUES(?,?)',(item['id'],record))
         elif item['closed'] and item['id'] in cached:
             try:
-                cycles[i]=dict(json.loads(cached[item['id']]),cached=True)
+                record=json.loads(cached[item['id']])
+                # An older partition can share the ID but cover a different span.
+                if not isinstance(record,dict) or any(
+                    record.get(key)!=item[key] for key in ('start','end','reset_at')
+                ):continue
+                cycles[i]=dict(record,cached=True)
                 restored=True
                 if cycles[i].get('comparison_scope')!='previous':
                     cycles[i].update(change=None,baseline=None,comparison_reason='历史对比口径待刷新')

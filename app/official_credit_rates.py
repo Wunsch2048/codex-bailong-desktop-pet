@@ -50,9 +50,10 @@ def revision(rates):
 def parse_document(raw):
     if len(raw)>MAX_BYTES:raise ValueError('官方价表页面过大')
     text=raw.decode('utf-8')
-    match=re.search(r'^#### Token rates\s*$(.*?)(?=^### |\Z)',text,re.M|re.S)
+    match=re.search(r'^(##|####)[ \t]+Token rates[ \t]*\r?$',text,re.M)
     if not match:raise ValueError('官方价表格式已变化')
-    section=match.group(1)
+    heading_level=len(match[1])
+    section=re.split(rf'^#{{1,{heading_level}}}[ \t]+',text[match.end():],maxsplit=1,flags=re.M)[0]
     if 'Standard speed' not in section or 'included subscription usage' not in section:raise ValueError('无法确认价表适用范围')
     parser=Tables();parser.feed(section)
     tables=[t for t in parser.tables if t and t[0]==['Credits per 1M tokens','Input Tokens','Cached input tokens','Output Tokens']]
@@ -60,7 +61,8 @@ def parse_document(raw):
     rates={}
     for row in tables[0][1:]:
         if len(row)!=4:raise ValueError('价表列数已变化')
-        name=row[0];key=re.sub(r'\s+','-',name.strip().lower())
+        name=row[0].removesuffix(' *')
+        key=re.sub(r'\s+','-',name.strip().lower())
         if key in rates:raise ValueError('价表模型重复')
         values=[]
         for cell in row[1:]:

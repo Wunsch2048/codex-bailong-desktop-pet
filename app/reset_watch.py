@@ -135,8 +135,12 @@ class LocalResetEvidence:
         return snapshot
 
 def confirms(event,pending):
+    # One post can confirm the previous reset and announce the next one.
+    event_time=epoch(event.get('announced'))
+    scheduled_notice_time=epoch(pending.get('announced'))
     return (event.get('reset_type')==pending.get('reset_type') and
-            (event.get('id')==pending.get('id') or event.get('announced',0)>=pending.get('announced',0)))
+            event_time is not None and scheduled_notice_time is not None and
+            event_time>scheduled_notice_time)
 
 def schedule_text(snapshot,now=None):
     now=time.time() if now is None else now
@@ -211,7 +215,7 @@ class ResetTracker:
             if not isinstance(state,dict) or any(
                 not isinstance(state.get(key,[]),list) or
                 any(not isinstance(value,str) for value in state.get(key,[]))
-                for key in ('seen','schedules','resolved')
+                for key in ('seen','schedules','resolved','confirmed_schedules')
             ):raise ValueError()
             self.state=state
         except FileNotFoundError:return True
@@ -241,18 +245,38 @@ class ResetTracker:
         # Missing schedule data is not proof of fulfilment. Retain an announcement
         # across polls/restarts until a matching confirmed event supersedes it.
         pending=pending_reset(self.snapshot)
-        resolved=list(self.state.get('resolved',[]))
+        resolved=self.state.get('resolved',[])
+        confirmed_schedules=self.state.get('confirmed_schedules',[])
         candidate=feed.get('scheduled')
-        if candidate and candidate['id'] not in resolved:
-            if pending is None or candidate.get('announced',0)>=pending.get('announced',0):pending=candidate
+        if candidate and candidate['id'] not in confirmed_schedules and (
+            pending is None or candidate['announced']>=(epoch(pending.get('announced')) or 0)
+        ):
+            candidate_id=candidate['id']
+            if candidate_id not in resolved:
+                pending=candidate
+            else:
+                # Older caches stored IDs without distinguishing self-confirmation.
+                latest=(self.snapshot or {}).get('latest')
+                if (isinstance(latest,dict) and confirms(latest,candidate)) or any(
+                    confirms(event,candidate) for event in feed['events']
+                ):
+                    confirmed_schedules=([candidate_id]+confirmed_schedules)[:128]
+                elif any(
+                    e['id']==candidate_id and e['announced']==candidate['announced']
+                    and e['reset_type']==candidate['reset_type'] for e in feed['events']
+                ):
+                    pending=candidate
+                    resolved=[ident for ident in resolved if ident!=candidate_id]
         confirmation=next((e for e in feed['events'] if pending and confirms(e,pending)),None)
         if confirmation:
+            confirmed_schedules=list(dict.fromkeys([pending['id']]+confirmed_schedules))[:128]
             resolved=list(dict.fromkeys([pending['id']]+resolved))[:128]
             pending=None
         snapshot={'scheduled':pending,'pending':pending,'latest':feed['events'][0] if feed['events'] else None,'checked':now}
         if self.state.get('initialized') and pending and schedule_key(pending) not in schedules:
             alerts.append({'kind':'scheduled','title':'Codex 有新的重置安排','text':schedule_text(snapshot,now)})
-        state={'initialized':True,'seen':ordered,'schedules':schedule_ids,'resolved':resolved,'snapshot':snapshot}
+        state={'initialized':True,'seen':ordered,'schedules':schedule_ids,'resolved':resolved,
+               'confirmed_schedules':confirmed_schedules,'snapshot':snapshot}
         from desktop_core import atomic_json
         if self.read_blocked:
             self.state=state

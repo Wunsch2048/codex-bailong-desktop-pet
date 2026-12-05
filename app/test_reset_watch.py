@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from reset_presentation import reset_view
 from reset_watch import ResetTracker,normalize_feed,schedule_text,account_reset_text,local_time,epoch,fetch_feed,API_URL,pending_reset
 
 def entry(ident='11111',date='2026-10-15T06:28:13Z',**extra):
@@ -36,6 +37,62 @@ class ResetTests(unittest.TestCase):
             scheduled['scheduled_for']='2026-10-20T01:00:00Z'
             snap,alerts=t.update(feed(scheduled=scheduled))
             self.assertIsNone(pending_reset(snap));self.assertFalse(alerts)
+
+    def test_one_post_can_confirm_previous_reset_and_schedule_next(self):
+        notice=entry('33333',date='2026-12-02T04:44:12Z')
+        scheduled=dict(notice,scheduled_for='2026-12-03T08:00:00Z')
+        overlap=feed([notice],scheduled)
+        now=epoch('2026-12-02T06:00:00Z')
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'state.json'
+            tracker=ResetTracker(path)
+            tracker.update(feed(),now)
+            snapshot,alerts=tracker.update(overlap,now)
+            self.assertEqual([alert['kind'] for alert in alerts],['confirmed','scheduled'])
+            self.assertEqual(reset_view(snapshot,now=now)['note'],'最晚 12/03 16:00')
+            tracker=ResetTracker(path)
+            self.assertEqual(tracker.update(overlap,now),(snapshot,[]))
+            self.assertEqual(pending_reset(tracker.update(feed([notice]),now)[0]),overlap['scheduled'])
+            later=entry('44444',date='2026-12-03T06:00:00Z')
+            self.assertIsNone(pending_reset(tracker.update(feed([later,notice],scheduled))[0]))
+            tracker=ResetTracker(path)
+            self.assertIsNone(pending_reset(tracker.update(overlap,now)[0]))
+            self.assertIsNone(pending_reset(tracker.update(overlap,now)[0]))
+
+    def test_legacy_self_confirmation_recovers_without_duplicate_alerts(self):
+        notice=entry('33333',date='2026-12-02T04:44:12Z')
+        scheduled=dict(notice,scheduled_for='2026-12-03T08:00:00Z')
+        overlap=feed([notice],scheduled)
+        now=epoch('2026-12-02T06:00:00Z')
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'state.json'
+            path.write_text(json.dumps(dict(
+                initialized=True,seen=['33333'],resolved=['33333','22222'],
+                schedules=[f"33333:{overlap['scheduled']['scheduled']}:regular"],
+                snapshot=dict(pending=None,latest=overlap['events'][0]),
+            )),encoding='utf-8')
+            tracker=ResetTracker(path)
+            snapshot,alerts=tracker.update(overlap,now)
+            self.assertEqual(reset_view(snapshot,now=now)['phase'],'scheduled')
+            self.assertEqual(alerts,[])
+            self.assertEqual(tracker.state['resolved'],['22222'])
+            self.assertEqual(pending_reset(ResetTracker(path).update(feed([notice]),now)[0]),overlap['scheduled'])
+
+    def test_legacy_later_confirmation_survives_repeated_stale_feed(self):
+        notice=entry('33333',date='2026-12-02T04:44:12Z')
+        overlap=feed([notice],dict(notice,scheduled_for='2026-12-03T08:00:00Z'))
+        later=feed([entry('44444',date='2026-12-03T06:00:00Z')])['events'][0]
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'state.json'
+            path.write_text(json.dumps(dict(
+                initialized=True,seen=['44444','33333'],resolved=['33333'],
+                snapshot=dict(pending=None,latest=later),
+            )),encoding='utf-8')
+            for _ in range(2):
+                snapshot,alerts=ResetTracker(path).update(overlap)
+                self.assertIsNone(pending_reset(snapshot))
+                self.assertEqual(alerts,[])
+
     def test_first_poll_silent_and_same_poll_dedup_and_restart(self):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/'state.json'

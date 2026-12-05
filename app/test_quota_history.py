@@ -186,6 +186,58 @@ class QuotaHistoryTests(unittest.TestCase):
             (self.start+300,self.start+WEEK+260,80,'log','',None,''),
             (self.start+400,self.start+WEEK,75,'live','',None,'')])
         self.assertEqual(len(rows),1);self.assertEqual(len(rows[0]['samples']),4)
+    def test_full_balance_rolling_deadline_keeps_one_refill_and_its_usage(self):
+        refill=self.start+86400
+        store(self.db,refill-120,self.start+WEEK,2,'live',plan='pro')
+        store(self.db,refill,refill+WEEK,100,'live',plan='pro',boundary=refill,reset_kind='extra')
+        for elapsed in range(120,1920,120):
+            stamp=refill+elapsed
+            store(self.db,stamp,stamp+WEEK,100,'live',plan='pro')
+        final_deadline=refill+1920+WEEK
+        # The last drift crosses thirty minutes and is first seen in a log.
+        store(self.db,refill+1920,final_deadline-40,100,plan='pro')
+        store(self.db,refill+1925,final_deadline,100,'live',plan='pro')
+        store(self.db,refill+2000,final_deadline,94,'live',plan='pro')
+        self.token(refill+1920,200)
+        self.token(refill+1990,1800)
+
+        cycles=summarize_cycles(self.db,refill+2001,segmented=True)
+        self.assertEqual(len(cycles),2)
+        current,previous=cycles
+        self.assertEqual(previous['end'],refill)
+        self.assertEqual(current['kind'],'extra')
+        self.assertEqual(current['id'],f'{refill}:{refill+WEEK}')
+        self.assertEqual(current['start'],refill)
+        self.assertEqual(current['reset_at'],final_deadline)
+        self.assertEqual((current['used'],current['records'],current['drop']),(2000,2,6))
+
+    def test_full_balance_does_not_hide_later_plan_change_or_natural_reset(self):
+        s=self.start;deadline=s+WEEK
+        scenarios=[
+            (s,(s+120,s+120+WEEK,100,'live','plus',None,''),'changed'),
+            (s,(deadline+1,deadline+1+WEEK,100,'live','pro',None,''),'natural'),
+            (s+10000,(s+10100,deadline+3600,100,'live','pro',None,''),'changed'),
+        ]
+        for first,sample,kind in scenarios:
+            with self.subTest(kind=kind,stamp=sample[0]):
+                cycles=partition([(first,deadline,100,'live','pro',None,''),sample])
+                self.assertEqual(len(cycles),2)
+                self.assertEqual(cycles[-1]['kind'],kind)
+
+    def test_closed_cache_with_an_obsolete_cycle_span_is_recomputed(self):
+        s=self.start
+        self.cycle(s)
+        cycle=summarize_cycles(self.db,s+WEEK+1)[0]
+        obsolete=dict(cycle,end=s+172801,used=7,records=1,estimated_total=123)
+        self.db.execute('INSERT INTO quota_cycle_snapshots VALUES(?,?)',(cycle['id'],json.dumps(obsolete)))
+        progress=dict(pending=False,errors=0)
+        partial=snapshot(self.db,None,s+WEEK+1,False,progress)['cycles'][0]
+        self.assertEqual((partial['end'],partial['used']),(s+WEEK,1200))
+        self.assertNotIn('cached',partial)
+        valid=snapshot(self.db,None,s+WEEK+1,True,progress)['cycles'][0]
+        stored=json.loads(self.db.execute('SELECT record FROM quota_cycle_snapshots').fetchone()[0])
+        self.assertEqual(stored,valid)
+
     def test_restart_boundary_without_refill_keeps_full_observation_coverage(self):
         s=self.start;deadline=s+WEEK;restart=s+200000
         for stamp,r,boundary in [(s+1,100,None),(s+100000,62,None),

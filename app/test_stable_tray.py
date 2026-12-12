@@ -31,6 +31,71 @@ class StableTrayTests(unittest.TestCase):
     def test_authenticated_handshake_sends_existing_icon_and_ready(self):
         tray=self.tray();socket=Socket((json.dumps(dict(kind='connected',secret=tray.nonce))+'\n'+json.dumps(dict(kind='ready',secret=tray.nonce,ok=True))+'\n').encode());tray.socket=socket
         tray._read();self.assertTrue(tray.ready);self.assertTrue(json.loads(socket.sent[0])['png']);self.assertEqual(tray.toolTip(),'');tray.socket=None;tray.deleteLater()
+    def test_live_pipe_recovers_wrapper_and_delivers_latest_quota(self):
+        import base64
+        from PySide6.QtNetwork import QLocalSocket
+        from PySide6.QtTest import QTest
+        from PySide6.QtGui import QImage
+        from enhanced import EnhancedPet
+        from shiboken6 import invalidate,isValid
+        tray=self.tray();peer=QLocalSocket()
+        self.addCleanup(tray.deleteLater);self.addCleanup(tray.hide)
+        self.addCleanup(peer.deleteLater);self.addCleanup(peer.abort)
+        self.assertTrue(tray.server.listen(tray.pipe))
+        peer.connectToServer(tray.pipe)
+        self.assertTrue(peer.waitForConnected(1000))
+        def wait_for(check):
+            for _ in range(100):
+                if check():return
+                QTest.qWait(10)
+            self.fail('Local tray exchange timed out')
+        wait_for(lambda:tray.socket is not None)
+        tray.setIcon(tray.icon())
+        QTest.qWait(20)
+        self.assertFalse(peer.canReadLine())
+        for kind in ('connected','ready'):
+            peer.write((json.dumps(dict(kind=kind,secret=tray.nonce,ok=True))+'\n').encode())
+        peer.flush()
+        wait_for(lambda:tray.ready and peer.canReadLine())
+        peer.readLine()
+        self.assertFalse(peer.canReadLine())
+        stale=tray.socket
+        invalidate(stale)
+        self.assertFalse(isValid(stale))
+        pet=EnhancedPet.__new__(EnhancedPet)
+        pet.tray=tray;pet._tray_icon_key=None
+        pet.quota_windows=[dict(name='一周',remaining=21)]
+        pet._refresh_tray_icon()
+        wait_for(peer.canReadLine)
+        command=json.loads(bytes(peer.readLine()))
+        image=QImage.fromData(base64.b64decode(command['png']))
+        self.assertEqual(command['kind'],'icon')
+        self.assertFalse(image.isNull())
+        self.assertEqual(image,tray.icon().pixmap(32,32).toImage().convertToFormat(image.format()))
+        self.assertTrue(tray.ready and isValid(tray.socket))
+        peer.abort();wait_for(lambda:tray.socket is None)
+        self.assertFalse(tray.ready)
+    def test_dead_socket_resets_readiness_and_replays_latest_after_reconnect(self):
+        from PySide6.QtNetwork import QLocalSocket
+        from shiboken6 import delete
+        tray=self.tray();self.addCleanup(tray.deleteLater);self.addCleanup(tray.hide)
+        tray._visible=tray.ready=tray._authenticated=True
+        tray._connection='old';tray.socket=QLocalSocket(tray.server)
+        delete(tray.socket)
+        tray.setIcon(tray.icon())
+        self.assertIsNone(tray.socket);self.assertFalse(tray.ready)
+        self.assertTrue(tray._restart.isActive())
+        tray._restart.stop()
+        pix=QPixmap(32,32);pix.fill(QColor('#ffd633'))
+        tray.setIcon(QIcon(pix))
+        tray._connection='new'
+        tray.socket=Socket((json.dumps(dict(kind='connected',secret=tray.nonce))+'\n').encode())
+        tray._disconnected('old');tray._read('new')
+        self.assertEqual(len(tray.socket.sent),1)
+        from PySide6.QtGui import QImage
+        import base64
+        image=QImage.fromData(base64.b64decode(json.loads(tray.socket.sent[0])['png']))
+        self.assertEqual(image.pixelColor(16,16).name(),'#ffd633')
     def test_other_client_does_not_get_icon_or_register_identity(self):
         tray=self.tray();socket=Socket(b'{"kind":"connected","secret":"wrong"}\n');tray.socket=socket;tray._read()
         self.assertTrue(socket.closed);self.assertFalse(socket.sent);self.assertFalse(tray.ready);tray.socket=None;tray.deleteLater()

@@ -698,11 +698,17 @@ class EnhancedPet(Pet):
         self._refresh_tray_icon()
 
     def _tray_window(self):
-        """Return the same priority window used by the capsule quota ring."""
+        """Prefer the capsule window, falling back only within this reading."""
         from island_widgets import selected_quota, valid_percent
-        window=selected_quota(self.quota_windows or [])
+        windows=self.quota_windows or []
+        now=time.time()
+        window=selected_quota(windows,now)
+        if window.get('pending') or not valid_percent(window.get('remaining')):
+            alternate=selected_quota([w for w in windows if w.get('name')!=window.get('name')],now)
+            if not alternate.get('pending') and valid_percent(alternate.get('remaining')):
+                window=alternate
         value=window.get('remaining')
-        valid=valid_percent(value)
+        valid=not window.get('pending') and valid_percent(value)
         rounded=round(float(value),1) if valid else None
         return window,rounded,valid
 

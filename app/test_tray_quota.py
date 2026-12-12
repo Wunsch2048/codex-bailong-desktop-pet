@@ -32,6 +32,17 @@ class TrayQuotaTests(unittest.TestCase):
         self.assertEqual(value,64)
         self.assertTrue(valid)
 
+    def test_missing_or_expired_short_window_uses_same_reading_only(self):
+        week=dict(name='一周',remaining=21)
+        for short in (dict(remaining=85,resetsAt=1),dict(remaining=None),dict(remaining=None,pending=True)):
+            self.pet.quota_windows=[dict(short,name='5小时'),week]
+            window,value,valid=self.pet._tray_window()
+            self.assertEqual((window['name'],value,valid),('一周',21,True))
+        self.pet.quota_windows=[dict(name='5小时',remaining=None)]
+        self.assertFalse(self.pet._tray_window()[2])
+        self.pet.quota_windows=[dict(name='5小时',remaining=0),dict(week,resetsAt=1)]
+        self.assertEqual(self.pet._tray_window()[1:],(0,True))
+
     def test_zero_five_hour_window_falls_back_to_week(self):
         self.pet.quota_windows=[
             {'name':'5小时','remaining':0,'resetsAt':None},

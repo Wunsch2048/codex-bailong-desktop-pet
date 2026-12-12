@@ -6,16 +6,18 @@ from PySide6.QtWidgets import QApplication
 from installer import Installer,DATA,ROOT,startup_preference
 from program_updates import verify_ready
 from desktop_core import VERSION
+from storage_locations import deployment_data,deployment_program
 
 def apply_update(source,root=None,data_root=None,progress=lambda *a:None,startup=None):
-    data_root=Path(data_root or DATA);data_root.mkdir(parents=True,exist_ok=True)
+    root=deployment_program(root or ROOT)
+    data_root=deployment_data(data_root or DATA,root);data_root.mkdir(parents=True,exist_ok=True)
     lock=QLockFile(str(data_root/'deployment.lock'))
     if not lock.tryLock(0):raise OSError('另一个安装程序正在运行，请稍后重试')
     try:
         progress('正在复核程序更新与本地素材，旧版保持运行…')
         verify_ready(source,data_root/'updates',VERSION)
         from directory_deploy import deploy_directory
-        return deploy_directory(source,startup_preference(root or ROOT) if startup is None else startup,root=root,data_root=data_root,progress=progress)
+        return deploy_directory(source,startup_preference(root) if startup is None else startup,root=root,data_root=data_root,progress=progress)
     finally:lock.unlock()
 
 class ProgramApplyJob(QThread):

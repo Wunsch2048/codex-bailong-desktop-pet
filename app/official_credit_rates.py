@@ -54,7 +54,10 @@ def parse_document(raw):
     if not match:raise ValueError('官方价表格式已变化')
     heading_level=len(match[1])
     section=re.split(rf'^#{{1,{heading_level}}}[ \t]+',text[match.end():],maxsplit=1,flags=re.M)[0]
-    if 'Standard speed' not in section or 'included subscription usage' not in section:raise ValueError('无法确认价表适用范围')
+    # The table headers establish the unit. Only use the introduction to confirm
+    # speed, since the footer can separately mention Standard-speed USD rates.
+    introduction=re.split(r'<table\b',section,maxsplit=1,flags=re.I)[0]
+    if not re.search(r'\bStandard\s+speed\b',introduction,re.I):raise ValueError('无法确认价表适用范围')
     parser=Tables();parser.feed(section)
     tables=[t for t in parser.tables if t and t[0]==['Credits per 1M tokens','Input Tokens','Cached input tokens','Output Tokens']]
     if len(tables)!=1:raise ValueError('无法确认 Credits 价表')

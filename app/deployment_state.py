@@ -72,7 +72,8 @@ def restore_entries(root,snapshot,system):
 
 def owned_destination(root,name):
     root=Path(root).resolve();versions=root/'versions';dest=versions/name
-    if not isinstance(name,str) or not name or dest.is_symlink() or dest.is_junction() or versions.is_symlink() or versions.is_junction() or dest.resolve().parent!=versions.resolve():raise ValueError('暂存版本路径无效')
+    from storage_locations import reparse
+    if not isinstance(name,str) or not name or Path(name).name!=name or reparse(versions) or reparse(dest) or dest.resolve().parent!=versions.resolve():raise ValueError('暂存版本路径无效')
     return dest.resolve()
 
 def stop_version(exe):
@@ -104,8 +105,9 @@ def recover(root,system=False):
     if journal.get('data_backup'):
         from installer import DATA,ROOT
         from directory_deploy import restore_data
-        target=Path(journal['data_root']).absolute()
-        expected=DATA.absolute() if root==ROOT.resolve() else root/'user-data'
+        from storage_locations import deployment_data
+        target=deployment_data(journal['data_root'],root)
+        expected=deployment_data(DATA,root) if root==ROOT.resolve() else root/'user-data'
         if target!=expected:raise ValueError('用户数据恢复目录无效')
         restore_data(target,journal['data_backup'],root)
     # Both entry restoration and boundary validation complete before removal.

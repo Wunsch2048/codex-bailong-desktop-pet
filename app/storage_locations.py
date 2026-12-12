@@ -1,62 +1,200 @@
 """Explicit install/material locations and verified background tree migration."""
-import hashlib,json,os,shutil,sys,time,uuid
+import hashlib,json,os,re,shutil,stat,sys,time,uuid
 from pathlib import Path,PurePosixPath
 
 MARKER='.bailong-storage.json'
 
-def data_dir():return __import__('platform_paths').data_dir()
+REGISTRY=r'Software\Microsoft\Windows\CurrentVersion\Uninstall\BailongEnhanced'
+_bound_data=None
+
+def default_data_dir(fallback=None):
+    from platform_paths import data_dir
+    return data_dir(fallback)
+
+
+def data_dir(fallback=None):
+    return _bound_data or default_data_dir(fallback)
+
+
+def _registration():
+    if sys.platform!='win32' or os.environ.get('BAILONG_ISOLATED')=='1':return None,None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,REGISTRY) as key:
+            root=winreg.QueryValueEx(key,'InstallLocation')[0]
+            try:data=winreg.QueryValueEx(key,'DataLocation')[0]
+            except FileNotFoundError:data=None
+        if not isinstance(root,str) or not Path(root).is_absolute():return None,None
+        if data is not None and (not isinstance(data,str) or not Path(data).is_absolute()):return None,None
+        return Path(root),Path(data) if data else None
+    except (OSError,ValueError,TypeError,KeyError):return None,None
+
+
+def reparse(path):
+    try:info=Path(path).lstat()
+    except (FileNotFoundError,NotADirectoryError):return False
+    return bool(getattr(info,'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT or stat.S_ISLNK(info.st_mode))
+
+
+def _existing_directory(path):
+    """Resolve a single directory junction at an already selected application boundary."""
+    if not reparse(path):return plain(path)
+    plain(path.parent)
+    if not path.is_junction():raise ValueError('应用目录只支持本地 NTFS 目录联接')
+    target=Path(os.readlink(path).removeprefix('\\\\?\\'))
+    if len(target.drive)!=2 or not target.is_absolute():raise ValueError('应用目录联接目标必须是本地目录')
+    target=plain(target)
+    if not target.is_dir():raise ValueError('应用目录联接目标不存在')
+    return target
+
+
+def existing_program(root):
+    from deployment_state import owned_destination
+    program=_existing_directory(root)
+    manifest=plain(program/'installations.json')
+    try:
+        record=json.loads(manifest.read_text(encoding='utf-8'))
+        current=record['current']
+        if not isinstance(current,str) or not re.fullmatch(r'\d+\.\d+\.\d+-[A-Za-z0-9-]+',current):raise ValueError
+        if not isinstance(record['versions'],list) or current not in record['versions']:raise ValueError
+        if plain(owned_destination(program,current)/'BailongEnhanced.exe').is_file():return program
+    except (OSError,ValueError,TypeError,KeyError,RecursionError):pass
+    raise ValueError('目录联接缺少可核验的白龙安装记录')
+
+
+def deployment_program(path):
+    path=Path(path).absolute()
+    if not reparse(path):return plain(path)
+    default=default_data_dir().parent/'Programs/BailongEnhanced'
+    if os.environ.get('BAILONG_ISOLATED')=='1' or path not in (default,registered_install_root()):
+        raise ValueError('部署路径不能是链接或目录联接')
+    return existing_program(path)
+
+
+def _known_data(root):
+    for name in ('token-usage.sqlite3','codex-watch-state.json','codex-connection-check.json'):
+        if plain(root/name).is_file():return True
+    for entry in root.glob('token-usage-source-*.sqlite3'):
+        if re.fullmatch(r'token-usage-source-[0-9a-f]{16}\.sqlite3',entry.name) and plain(entry).is_file():return True
+    settings=plain(root/'settings.json')
+    try:
+        with settings.open('rb') as stream:value=json.loads(stream.read(1024*1024))
+        return isinstance(value,dict) and value.get('schema')==2 and {'ui_animation_mode','bubble_mode'}<=value.keys()
+    except (OSError,ValueError,RecursionError):return False
+
+
+def _paired_data(path,program):
+    physical=_existing_directory(path)
+    if program.is_relative_to(physical) or physical.is_relative_to(program):
+        raise ValueError('程序目录和用户数据目录不能相互包含')
+    if reparse(path) and not _known_data(physical):raise ValueError('目录联接目标缺少可核验的白龙用户数据')
+    return physical
+
+
+def deployment_data(path,root):
+    path=Path(path).absolute()
+    if not reparse(path):return plain(path)
+    if os.environ.get('BAILONG_ISOLATED')=='1':raise ValueError('部署路径不能是链接或目录联接')
+    registered=registered_install_root()
+    _,bound=_registration()
+    if path!=default_data_dir() and (path!=bound or registered is None):
+        raise ValueError('部署路径不能是链接或目录联接')
+    default=default_data_dir().parent/'Programs/BailongEnhanced'
+    program=existing_program(root)
+    if not any(program==_existing_directory(entry) for entry in (registered,default) if entry is not None):
+        raise ValueError('用户数据联接未绑定到这套安装')
+    return _paired_data(path,program)
 
 
 def configure_data_environment():
-    """Honor this managed install's data binding across different launch hosts.
-
-    MSIX hosts can virtualize LocalAppData. Keep the registered running data
-    rather than accidentally adopting an older namesake outside that host.
-    Uninstalled candidates and isolated probes must keep their own environment.
-    """
+    """Bind the managed executable (or staged updater) to its own user data."""
+    global _bound_data
     if sys.platform!='win32' or not getattr(sys,'frozen',False) or os.environ.get('BAILONG_ISOLATED')=='1':return None
     exe=Path(sys.executable).absolute()
-    if exe.parent.parent.name!='versions':return None
-    install=exe.parent.parent.parent.resolve()
+    registered,bound=_registration()
+    default=default_data_dir()
     try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,r'Software\Microsoft\Windows\CurrentVersion\Uninstall\BailongEnhanced') as key:
-            registered=winreg.QueryValueEx(key,'InstallLocation')[0]
-            bound=winreg.QueryValueEx(key,'DataLocation')[0]
-        if not isinstance(registered,str) or Path(registered).resolve()!=install:return None
-        if not isinstance(bound,str):return None
-        data=Path(bound)
-        if not data.is_absolute() or data.name.casefold()!='bailongenhanced':return None
-        data=plain(data)
-        os.environ['LOCALAPPDATA']=str(data.parent)
-        return data
+        if exe.parent.parent.name=='versions':
+            entry=exe.parent.parent.parent
+            program=deployment_program(entry)
+            plain(program/exe.relative_to(entry))
+            if registered is not None and _existing_directory(registered)==program:
+                selected=bound or default
+            elif program==deployment_program(default.parent/'Programs/BailongEnhanced'):
+                selected=default
+            else:return None
+            if selected.name.casefold()!='bailongenhanced' and not (reparse(default) and _existing_directory(default)==selected):
+                return None
+            if reparse(selected):program=existing_program(program)
+            _bound_data=_paired_data(selected,program)
+            if selected!=default and not reparse(selected) and selected.name.casefold()=='bailongenhanced':
+                os.environ['LOCALAPPDATA']=str(_bound_data.parent)
+        elif '--apply-program-update' in sys.argv:
+            # A verified program can be launched outside the installed tree,
+            # while the Store host and the installer see different LocalAppData.
+            if registered is not None and bound is not None and len(exe.parents)>4:
+                stage_data=exe.parents[4]
+                relative=exe.relative_to(stage_data).parts
+                if (relative[0]=='updates' and re.fullmatch(r'\d+\.\d+\.\d+',relative[1])
+                        and relative[2:]==('program','source','BailongEnhanced.exe')
+                        and plain(stage_data)==_existing_directory(bound)):
+                    plain(exe)  # A substituted stage must still fail verification.
+                    program=existing_program(registered) if reparse(bound) else _existing_directory(registered)
+                    _bound_data=_paired_data(bound,program)
+                    return _bound_data
+            root=registered_install_root() or default.parent/'Programs/BailongEnhanced'
+            _bound_data=deployment_data(default,root)
+        else:return None
+        return _bound_data
     except (OSError,ValueError,TypeError):return None
 
+
 def registered_install_root():
-    if sys.platform!='win32':return None
+    root,bound=_registration()
+    if root is None:return None
+    default=default_data_dir().parent/'Programs/BailongEnhanced'
     try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,r'Software\Microsoft\Windows\CurrentVersion\Uninstall\BailongEnhanced') as key:
-            value=winreg.QueryValueEx(key,'InstallLocation')[0]
-            try:bound_data=winreg.QueryValueEx(key,'DataLocation')[0]
-            except OSError:bound_data=None
-        if bound_data:
-            if not isinstance(bound_data,str) or Path(bound_data).resolve()!=data_dir().resolve():return None
-        else:
-            # Before custom locations existed, every legacy install used this
-            # exact default. Windows folder APIs can also reflect overridden env.
-            default=data_dir().parent/'Programs/BailongEnhanced'
-            if not isinstance(value,str) or Path(value).resolve()!=default.resolve():return None
-        p=Path(value)
-        return p if p.is_absolute() and p.name.casefold()=='bailongenhanced' else None
-    except (OSError,TypeError,ValueError,KeyError):return None
+        if bound is not None:
+            if _existing_directory(bound)!=_existing_directory(data_dir()):return None
+        elif root!=default:return None
+        if reparse(root) or root.name.casefold()!='bailongenhanced':existing_program(root)
+        else:plain(root)
+        return root
+    except (OSError,ValueError,TypeError):return None
+
 
 def install_root():
-    if os.environ.get('BAILONG_ISOLATED')=='1':return data_dir().parent/'Programs/BailongEnhanced'
+    default=default_data_dir().parent/'Programs/BailongEnhanced'
+    if os.environ.get('BAILONG_ISOLATED')=='1':return default
     exe=Path(sys.executable).absolute()
     if getattr(sys,'frozen',False) and exe.parent.parent.name=='versions':
-        return exe.parent.parent.parent
-    return registered_install_root() or Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'Programs/BailongEnhanced'
+        root=exe.parent.parent.parent
+    else:root=registered_install_root() or default
+    try:return deployment_program(root) if reparse(root) else root
+    except (OSError,ValueError):return root
+
+
+def program_aliases(root):
+    root=Path(root)
+    registered,_=_registration()
+    default=default_data_dir().parent/'Programs/BailongEnhanced'
+    for entry in dict.fromkeys((registered,default)):
+        if entry is not None and entry!=root:
+            try:
+                if reparse(entry) and deployment_program(entry)==root:yield entry
+            except (OSError,ValueError):pass
+
+
+def registered_data_entry(physical):
+    """Keep the known logical name so older binaries and launch hosts find the same data."""
+    _,bound=_registration()
+    for path in (bound,default_data_dir()):
+        if path is not None:
+            try:
+                if _existing_directory(path)==physical:return path
+            except (OSError,ValueError):pass
+    return physical
+
 
 def material_root(state):
     state=Path(state);path=state/'material-location.json'
@@ -88,11 +226,10 @@ def system_alias(p):
     return p
 
 def plain(path):
-    p=Path(path).absolute()
-    if not p.is_absolute() or p==Path(p.anchor):raise ValueError('请选择独立的应用文件夹')
-    p=system_alias(p)
+    p=system_alias(Path(path).absolute())
+    if not p.is_absolute() or p==Path(p.anchor) or '..' in p.parts:raise ValueError('请选择独立的应用文件夹')
     for part in (p,*p.parents):
-        if part.is_symlink() or part.is_junction():raise ValueError('目录不能是符号链接或目录联接')
+        if reparse(part):raise ValueError('目录不能是符号链接或目录联接')
     return p.parent.resolve()/p.name
 
 def destination(path,kind,source=None):

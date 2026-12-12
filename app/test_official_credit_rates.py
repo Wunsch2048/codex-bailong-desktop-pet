@@ -21,7 +21,10 @@ The rates below are for Standard speed. Credit prices alone don't determine incl
 '''
 CURRENT_DOC=DOC.replace(b'#### Token rates',b'## Token rates').replace(
     b'### Next section',b'## Next section'
-).replace(b'GPT-6.1 Sol',b'GPT-6 Rosalind Research *')
+).replace(b'GPT-6.1 Sol',b'GPT-6 Rosalind Research *').replace(
+    b"Credit prices alone don't determine included subscription usage.",
+    b'Check the usage dashboard for current limits.'
+)
 
 class Reply(QObject):
     readyRead=Signal();finished=Signal()
@@ -50,12 +53,20 @@ class OfficialRatesTests(unittest.TestCase):
         self.assertEqual(rates['gpt-6.1-sol']['rates'],[50,2.5,250])
         self.assertEqual(len(parse_document(DOC.replace(b'GPT-6.1 Sol',b'<b>GPT-6.1 Sol</b>'))),3)
     def test_changed_scope_unit_column_duplicate_or_bad_number_is_rejected(self):
-        for raw in [DOC.replace(b'Standard speed',b'Fast speed'),DOC.replace(b'included subscription usage',b'API usage'),
+        for raw in [DOC.replace(b'Standard speed',b'Fast speed'),
                     DOC.replace(b'Credits per 1M tokens',b'USD per 1M tokens'),DOC.replace(b'Cached input tokens',b'Output Tokens'),
                     DOC.replace(b'GPT-6.1 Sol',b'GPT-6 Astra'),DOC.replace(b'250 credits',b'NaN credits',1),
                     DOC.replace(b'250 credits',b'-1 credits',1),DOC.replace(b'2.5 credits',b'999 credits'),DOC+b'x'*MAX_BYTES]:
             with self.subTest(raw=raw[:45]):
                 with self.assertRaises(ValueError):parse_document(raw)
+
+    def test_standard_speed_must_describe_the_table_not_appear_only_in_its_footer(self):
+        footer_only=CURRENT_DOC.replace(b'Standard speed',b'Fast speed').replace(
+            b'A note with 9 credits is not a model price.',b'USD billing at Standard speed uses a separate tariff.'
+        )
+        with self.assertRaisesRegex(ValueError,'无法确认价表适用范围'):
+            parse_document(footer_only)
+        self.assertEqual(parse_document(CURRENT_DOC.replace(b'Standard speed',b'Standard\n speed')),parse_document(CURRENT_DOC))
     def test_token_rates_does_not_read_a_table_under_the_next_heading(self):
         scope,rest=DOC.split(b'<table>',1)
         table=b'<table>'+rest.split(b'### Next section')[0]

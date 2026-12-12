@@ -224,6 +224,26 @@ class QuotaHistoryTests(unittest.TestCase):
                 self.assertEqual(len(cycles),2)
                 self.assertEqual(cycles[-1]['kind'],kind)
 
+    def test_active_cycle_shows_reset_time_even_when_shift_is_under_thirty_minutes(self):
+        start=self.start
+        previous=start-4*3600
+        store(self.db,previous-120,previous+WEEK-86400,20,'live',plan='pro')
+        store(self.db,previous,previous+WEEK,100,'live',plan='pro')
+        store(self.db,start-120,previous+WEEK,90,'live',plan='pro')
+        store(self.db,start,start+WEEK,100,'live',plan='pro')
+        later=start+21*60
+        store(self.db,later,later+WEEK,100,'live',plan='pro')
+        store(self.db,later+120,later+WEEK,90,'live',plan='pro')
+        self.token(start+120,200)
+        self.token(later+60,800)
+        cycles=summarize_cycles(self.db,start+WEEK+60)
+        current,prior=cycles[:2]
+        self.assertEqual((current['start'],current['reset_at']),(start,later+WEEK))
+        self.assertEqual(current['id'],f'{start}:{start+WEEK}')
+        self.assertFalse(current['closed'])
+        self.assertEqual((current['used'],current['records']),(1000,2))
+        self.assertEqual((prior['start'],prior['end']),(previous,start))
+
     def test_closed_cache_with_an_obsolete_cycle_span_is_recomputed(self):
         s=self.start
         self.cycle(s)

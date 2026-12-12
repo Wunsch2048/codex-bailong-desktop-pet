@@ -8,10 +8,11 @@ import hashlib,json,os,re,shutil,sqlite3,time,uuid
 from contextlib import closing
 from pathlib import Path,PurePosixPath
 from deployment_state import verify_payload,atomic
+from storage_locations import deployment_program,deployment_data,plain,reparse
 
 def plain_path(path):
     path=Path(path)
-    if path.is_symlink() or path.is_junction():raise ValueError('部署路径不能是链接或目录联接')
+    if reparse(path):raise ValueError('部署路径不能是链接或目录联接')
     return path
 
 def inspect_source(source,version):
@@ -57,7 +58,7 @@ def backup_budget(database_bytes,wal_bytes=0):
 
 def backup_data(data_root,install_root,previous):
     """Closed-app JSON snapshots and SQLite backup API; exclude asset/download caches."""
-    data_root=plain_path(Path(data_root).absolute());install_root=Path(install_root).resolve()
+    data_root=plain(data_root);install_root=plain(install_root)
     base=plain_path(install_root/'deployment-backups');base.mkdir(parents=True,exist_ok=True)
     destination=base/(time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]);destination.mkdir()
     proof=dict(previous=previous,complete=False,files={})
@@ -69,6 +70,8 @@ def backup_data(data_root,install_root,previous):
             if path.suffix.lower() not in ('.json','.sqlite','.sqlite3','.db'):continue
             target=destination/path.name
             if path.suffix.lower() in ('.sqlite','.sqlite3','.db'):
+                from index_maintenance import sqlite_path
+                sqlite_path(path)
                 if re.fullmatch(r'token-usage-source-[0-9a-f]{16}\.sqlite3',path.name):
                     from index_maintenance import before_backup
                     repair=before_backup(path)
@@ -88,7 +91,7 @@ def backup_data(data_root,install_root,previous):
 
 def restore_data(data_root,backup,install_root):
     """Restore a closed application's verified snapshot, including SQLite sidecars."""
-    data_root=plain_path(Path(data_root).absolute());base=plain_path(Path(install_root).resolve()/'deployment-backups')
+    data_root=plain(data_root);base=plain(Path(install_root)/'deployment-backups')
     backup=Path(backup).absolute()
     if '..' in backup.parts:raise ValueError('数据备份路径无效')
     # Windows TEMP can use an 8.3 alias (RUNNER~1) while the install root is
@@ -116,7 +119,7 @@ def restore_data(data_root,backup,install_root):
 
 def deploy_directory(source,startup,root=None,data_root=None,progress=print):
     from installer import ROOT,DATA,deploy,VERSION
-    source=Path(source).absolute();root=Path(root or ROOT).resolve();data_root=Path(data_root or DATA)
+    source=Path(source).absolute();root=deployment_program(root or ROOT);data_root=deployment_data(data_root or DATA,root)
     inspect_source(source,VERSION)  # Reject corrupt/unversioned builds before stopping the old pet.
     from installer import read_manifest
     previous=read_manifest(root).get('current','')

@@ -171,12 +171,12 @@ def codex_desktop_open():
     from codex_connection import is_wsl_source
     if is_wsl_source():return None
     import psutil
+    from codex_startup import desktop_executable
     denied=False
     for process in psutil.process_iter(['name']):
         try:
             if (process.info['name'] or '').lower() not in ('codex.exe','chatgpt.exe'):continue
-            path=process.exe().lower()
-            if 'openai.codex_' in path:return True
+            if desktop_executable(process.exe()):return True
         except psutil.AccessDenied:denied=True
         except (psutil.NoSuchProcess,OSError):pass
     return None if denied else False
@@ -184,9 +184,10 @@ def codex_desktop_open():
 def codex_desktop_process(pid):
     """Match the packaged Codex GUI, including its ChatGPT-branded executable."""
     import psutil
+    from codex_startup import desktop_executable
     try:
         process=psutil.Process(pid)
-        return process.name().casefold() in ('codex.exe','chatgpt.exe') and 'openai.codex_' in process.exe().casefold()
+        return desktop_executable(process.exe())
     except (psutil.Error,OSError):return False
 
 def codex_conversation_url(session):
@@ -198,6 +199,25 @@ def codex_conversation_url(session):
     if str(session).lower()!=sid and not re.fullmatch(r'rollout-[0-9Tt_.:-]+-'+re.escape(sid),str(session),re.I):
         raise OSError('该会话缺少有效的 Codex 会话 ID')
     return 'codex://threads/'+sid
+
+def codex_app_id():
+    """Use the Store package identity. Its display name can be ChatGPT."""
+    import re
+    from process_launch import clean_dll_search, external_environment
+    script=("Get-StartApps | Where-Object { $_.AppID -like 'OpenAI.Codex_*!*' } | "
+            "Select-Object -ExpandProperty AppID")
+    try:
+        with clean_dll_search():
+            result=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',script],
+                                  capture_output=True,text=True,timeout=8,creationflags=0x08000000 if os.name=='nt' else 0,
+                                  env=external_environment())
+    except subprocess.TimeoutExpired:raise OSError('查找 Codex 安装超时，请从开始菜单打开后重试') from None
+    candidates={line.strip() for line in result.stdout.splitlines()
+                if re.fullmatch(r'OpenAI\.Codex_[a-z0-9]+![a-z0-9.-]+',line.strip(),re.I)} if result.returncode==0 else set()
+    for appid in sorted(candidates):
+        if appid.rsplit('!',1)[1].casefold() in ('app','codex','chatgpt'):return appid
+    raise OSError('未找到 Codex 桌面版，请从开始菜单打开 Codex')
+
 
 def open_codex(session=None):
     from codex_connection import is_wsl_source,saved_paths
@@ -214,19 +234,4 @@ def open_codex(session=None):
         try:os.startfile(url)
         except OSError:raise OSError('无法打开对应会话，请确认 Codex 已安装并支持会话链接') from None
         return
-    import psutil
-    for p in psutil.process_iter(['name','exe']):
-        try:
-            name=(p.info['name'] or '').lower();exe=p.info['exe'] or ''
-            if name in ('codex.exe','chatgpt.exe') and 'openai.codex_' in exe.lower():
-                os.startfile(exe);return
-        except (psutil.NoSuchProcess,psutil.AccessDenied,OSError):pass
-    # App Execution Alias, then installed package registration (no guessed package id).
-    alias=Path(os.environ.get('LOCALAPPDATA',''))/'Microsoft/WindowsApps/Codex.exe'
-    if alias.is_file():os.startfile(alias);return
-    script="Get-StartApps | Where-Object { $_.Name -eq 'Codex' } | Select-Object -First 1 -ExpandProperty AppID"
-    try:result=subprocess.run(['powershell.exe','-NoProfile','-Command',script],capture_output=True,text=True,timeout=8,creationflags=0x08000000)
-    except subprocess.TimeoutExpired:raise OSError('查找 Codex 安装超时，请从开始菜单打开后重试') from None
-    appid=result.stdout.strip()
-    if not appid:raise OSError('未找到 Codex 安装，请先从开始菜单打开一次')
-    os.startfile('shell:AppsFolder\\'+appid)
+    os.startfile('shell:AppsFolder\\'+codex_app_id())

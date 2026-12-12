@@ -179,6 +179,8 @@ class Session:
     calls: dict = field(default_factory=dict)
     image_items: set = field(default_factory=set)
     compacting: bool = False
+    hook_compacting: bool = False
+    compaction_ended_at: float = 0
     waiting_reason: str = ''
     updated: float = 0
     runtime_active: bool|None = None
@@ -198,12 +200,13 @@ class ActivityReducer:
     def _status(self,sid,s,activity='commentary',user_message=False,turn_started=False):
         waiting=s.waiting_reason if not s.done else ''
         label={'input':'等待你的输入','approval':'等待你的批准'}.get(waiting)
-        quiet=not s.done and s.runtime_turn==s.turn and s.runtime_active is False
-        return dict(kind='status',session=sid,state='waiting' if waiting else 'idle' if quiet else 'working' if s.compacting else s.state,
-                    text=label or ('等待新的 Codex 任务' if quiet else '正在压缩上下文' if s.compacting else s.message),title=s.title,turn=s.turn,
-                    activity='waiting' if waiting else 'idle' if quiet else 'compact' if s.compacting else activity,display=label or ('等待新任务' if quiet else '正在压缩上下文' if s.compacting else s.display),
-                    compacting=s.compacting,waiting_reason=waiting,waiting=sum(bool(x.waiting_reason) and not x.done and not x.source_hidden for x in self.sessions.values()),
-                    user_message=user_message,turn_started=turn_started,active=sum((not x.done or x.compacting) and not x.source_hidden and not (x.runtime_turn==x.turn and x.runtime_active is False) for x in self.sessions.values()))
+        quiet=not s.done and not s.hook_compacting and s.runtime_turn==s.turn and s.runtime_active is False
+        compacting=s.compacting or s.hook_compacting
+        return dict(kind='status',session=sid,state='waiting' if waiting else 'idle' if quiet else 'working' if compacting else s.state,
+                    text=label or ('等待新的 Codex 任务' if quiet else '正在压缩上下文' if compacting else s.message),title=s.title,turn=s.turn,
+                    activity='waiting' if waiting else 'idle' if quiet else 'compact' if compacting else activity,display=label or ('等待新任务' if quiet else '正在压缩上下文' if compacting else s.display),
+                    compacting=compacting,waiting_reason=waiting,waiting=sum(bool(x.waiting_reason) and not x.done and not x.source_hidden for x in self.sessions.values()),
+                    user_message=user_message,turn_started=turn_started,active=sum((not x.done or x.compacting or x.hook_compacting) and not x.source_hidden and not (x.runtime_turn==x.turn and x.runtime_active is False) for x in self.sessions.values()))
 
     def set_runtime(self,sid,active,turn):
         """Explicit runtime idleness is reversible, never a synthetic completion."""
@@ -233,14 +236,14 @@ class ActivityReducer:
             state.title=event['title'];state.turn=turn;state.turn_is_fallback=False
             state.done=False;state.historical_only=True;state.state='working'
             state.message=state.display='任务正在进行'
-            state.compacting=False;state.waiting_reason='';state.calls.clear();state.image_items.clear()
+            state.compacting=False;state.hook_compacting=False;state.waiting_reason='';state.calls.clear();state.image_items.clear()
             state.runtime_turn='';state.runtime_active=None;state.updated=time.monotonic()
         return state
 
     def terminate(self,sid,status,turn):
         s=self.sessions.get(sid)
         if not s or s.source_hidden or s.done or not turn or s.turn!=turn or status not in ('completed','failed','interrupted'):return []
-        s.done=True;s.closed_turn=turn;s.compacting=False;s.waiting_reason=''
+        s.done=True;s.closed_turn=turn;s.compacting=False;s.hook_compacting=False;s.waiting_reason=''
         silent=status=='completed' and s.historical_only
         s.state='idle' if silent else 'complete' if status=='completed' else 'interrupted'
         s.message=s.display='等待新的 Codex 任务' if silent else {'completed':'任务已完成','failed':'任务执行失败','interrupted':'任务已中断'}[status]
@@ -255,6 +258,13 @@ class ActivityReducer:
         if reason==s.waiting_reason:return []
         s.waiting_reason=reason
         return [self._status(sid,s)]
+
+    @staticmethod
+    def _end_compaction(s,stamp):
+        changed=s.compacting or s.hook_compacting
+        s.compacting=False;s.hook_compacting=False
+        s.compaction_ended_at=max(s.compaction_ended_at,stamp)
+        return changed
 
     def set_compacting(self,sid,value,turn=''):
         s=self.sessions.setdefault(sid,Session())
@@ -313,13 +323,13 @@ class ActivityReducer:
         was_done, previous_turn=s.done,s.turn
         if kind=='compacted':
             # A saved compaction record proves completion, never its start.
-            if s.compacting:s.compacting=False;changed=True
+            changed=self._end_compaction(s,stamp)
         elif kind=='event_msg' and typ in ('context_compaction_started','compaction_started'):
             s.compacting=True;changed=True
         elif kind=='event_msg' and typ in ('context_compaction_completed','context_compacted','compaction_completed'):
-            if s.compacting:s.compacting=False;changed=True
+            changed=self._end_compaction(s,stamp)
         elif kind == 'event_msg' and typ in ('task_started', 'turn_started'):
-            s.compacting=False;s.waiting_reason=''
+            s.compacting=False;s.hook_compacting=False;s.waiting_reason=''
             s.runtime_active=None;s.runtime_turn=''
             s.turn = explicit_turn or str(stamp)
             s.turn_is_fallback=not explicit_turn
@@ -342,7 +352,7 @@ class ActivityReducer:
                 changed=retrying=True
         elif kind == 'event_msg' and typ in ('task_complete', 'task_completed'):
             changed=s.compacting
-            s.compacting=False;s.waiting_reason=''
+            s.compacting=False;s.hook_compacting=False;s.waiting_reason=''
             s.completed_turn=str(p.get('turn_id') or s.turn or '')
             if not s.done:
                 s.done = True
@@ -351,7 +361,7 @@ class ActivityReducer:
                     events.append({'kind': 'complete', 'session': sid, 'turn': s.turn, 'title': s.title, 'text': s.message})
                 changed = True
         elif kind == 'event_msg' and typ in ('turn_aborted', 'task_aborted', 'turn_cancelled'):
-            s.compacting=False;s.waiting_reason=''
+            s.compacting=False;s.hook_compacting=False;s.waiting_reason=''
             s.done = True
             s.state, s.message = 'interrupted', '任务已暂停或被中断'
             changed = True

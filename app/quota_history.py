@@ -317,8 +317,11 @@ def summarize_cycles(db,now=None,complete=True,pending=False,*,segmented=False,s
         samples=c['samples']
         if not samples:continue
         first,last=samples[0],samples[-1]
-        closed=c['closed'] or c['deadline']<=now
-        end=c['end'] or min(now,c['deadline'])
+        # The start and partition deadline keep cycle boundaries stable. For
+        # the active cycle, show and apply the latest accepted reset reading.
+        reset_at=c['deadline'] if c['closed'] else last[1]
+        closed=c['closed'] or reset_at<=now
+        end=c['end'] or min(now,reset_at)
         used,records=token_span(db,c['start']-.001,end)
         observed,observed_records=token_span(db,first[0],last[0])
         drop=first[2]-last[2]
@@ -337,7 +340,7 @@ def summarize_cycles(db,now=None,complete=True,pending=False,*,segmented=False,s
         eligible=bool(valid and drop>=20 and len({s[2] for s in samples})>=3 and
             model and model!='未识别模型' and share>=.7 and known)
         recent=recent_reference_totals(db,samples,drop,estimate) if not segmented and c is periods[-1] and not closed and valid and drop>=REFERENCE_BADGE_DROP else []
-        result.append(dict(id=c['id'],start=c['start'],end=end,through=last[0],reset_at=c['deadline'],
+        result.append(dict(id=c['id'],start=c['start'],end=end,through=last[0],reset_at=reset_at,
             kind=c['kind'],closed=closed,remaining=last[2],used=used,records=records,
             estimated_total=estimate,per_percent=estimate/100 if estimate else None,
             reference_total=round(observed*100/drop) if reference_valid else None,

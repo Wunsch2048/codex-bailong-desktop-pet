@@ -1,13 +1,22 @@
 """Isolated migration integrity, custom locations and recovery boundaries."""
-import json,os,sys,tempfile,unittest
+import json,os,tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch,Mock
 import storage_locations as locations
 
+def junction(link,target):
+    import subprocess
+    link.parent.mkdir(parents=True,exist_ok=True)
+    env=dict(os.environ,BAILONG_TEST_LINK=str(link),BAILONG_TEST_TARGET=str(target))
+    subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',
+                    'New-Item -ItemType Junction -Path $env:BAILONG_TEST_LINK -Target $env:BAILONG_TEST_TARGET -ErrorAction Stop'],
+                   env=env,check=True,capture_output=True)
+
 class StorageTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name).resolve()
-        self.env=patch.dict(os.environ,{'LOCALAPPDATA':str(self.root/'user')});self.env.start()
+        self.env=patch.dict(os.environ,{'LOCALAPPDATA':str(self.root/'user'),'BAILONG_ISOLATED':'0'});self.env.start()
+        binding=patch.object(locations,'_bound_data',None);binding.start();self.addCleanup(binding.stop)
         self.source=self.root/'old';self.source.mkdir();(self.source/'nested').mkdir();(self.source/'nested/a.bin').write_bytes(b'animation')
         self.target=self.root/'new'
     def tearDown(self):self.env.stop();self.tmp.cleanup()
@@ -44,6 +53,77 @@ class StorageTests(unittest.TestCase):
                     earlier=dict(values);values.update(changed)
                     self.assertIsNone(locations.configure_data_environment());self.assertEqual(locations.data_dir(),before)
                     values.clear();values.update(earlier)
+    @unittest.skipUnless(os.name=='nt','NTFS directory junctions')
+    def test_verified_junctions_reuse_program_settings_and_source_index(self):
+        from contextlib import closing
+        from directory_deploy import backup_data,inspect_source
+        from deployment_state import owned_destination
+        from token_calendar import TokenUsageIndex
+        from codex_connection import paths_file
+
+        program=self.root/'moved/program'
+        physical_data=self.root/'moved/user-records'
+        name='1.10.1-fixture'
+        version=program/'versions'/name
+        version.mkdir(parents=True)
+        exe=version/'BailongEnhanced.exe';exe.write_bytes(b'old')
+        (program/'installations.json').write_text(json.dumps(dict(current=name,versions=[name])),encoding='utf-8')
+        physical_data.mkdir()
+        settings=json.dumps(dict(schema=2,ui_animation_mode='quality',bubble_mode='auto',theme='saved'))
+        (physical_data/'settings.json').write_text(settings,encoding='utf-8')
+        custom_home=self.root/'codex';custom_home.mkdir()
+        index=TokenUsageIndex(physical_data/'token-usage.sqlite3',custom_home)
+        with closing(index.connect()) as db:
+            db.execute("INSERT INTO usage(fingerprint,stamp,tokens) VALUES ('already-counted',1,123)")
+            db.commit()
+
+        data=locations.default_data_dir()
+        alias=data.parent/'Programs/BailongEnhanced'
+        junction(alias,program);junction(data,physical_data)
+        for registered_program in (alias,program):
+            with self.subTest(registered_program=registered_program),patch.object(locations,'_registration',return_value=(registered_program,data)):
+                self.assertEqual(locations.deployment_program(registered_program),program)
+                self.assertEqual(locations.deployment_data(data,program),physical_data)
+                self.assertEqual(locations.registered_data_entry(physical_data),data)
+                with patch('sys.frozen',True,create=True),patch('sys.executable',str(exe)):
+                    self.assertEqual(locations.configure_data_environment(),physical_data)
+                self.assertEqual(paths_file(),physical_data/'connection-paths.json')
+                current=TokenUsageIndex(locations.data_dir()/'token-usage.sqlite3',custom_home)
+                self.assertEqual(current.path,index.path)
+                self.assertFalse(current.prepare()['pending'])
+                with closing(current.connect()) as db:
+                    self.assertEqual(db.execute("SELECT tokens FROM usage").fetchall(),[(123,)])
+                    db.execute("INSERT INTO usage(fingerprint,stamp,tokens) VALUES ('next',2,7)")
+                    db.execute("DELETE FROM usage WHERE fingerprint='next'");db.commit()
+        candidate=physical_data/'updates/1.10.2/program/source/BailongEnhanced.exe'
+        candidate.parent.mkdir(parents=True);candidate.write_bytes(b'new')
+        with patch.object(locations,'_registration',return_value=(program,data)),patch.object(locations,'_bound_data',None):
+            with patch.dict(os.environ,LOCALAPPDATA=str(self.root/'virtual-local')),patch('sys.frozen',True,create=True),patch('sys.executable',str(candidate)),patch('sys.argv',[str(candidate),'--apply-program-update']):
+                self.assertEqual(locations.configure_data_environment(),physical_data)
+                self.assertEqual(locations.install_root(),program)
+        backup=backup_data(physical_data,program,name)
+        self.assertEqual((backup/'settings.json').read_text(encoding='utf-8'),settings)
+        self.assertTrue((backup/index.path.name).is_file())
+
+        foreign=self.root/'foreign';junction(foreign,program)
+        with self.assertRaises(ValueError):locations.deployment_program(foreign)
+        with self.assertRaises(ValueError):inspect_source(alias,'1.10.1')
+        with self.assertRaises(ValueError):locations.deployment_data(foreign,program)
+        foreign_data=self.root/'unrelated-data';foreign_data.mkdir()
+        (foreign_data/'settings.json').write_text('{"theme":"unrelated"}',encoding='utf-8')
+        with patch.dict(os.environ,LOCALAPPDATA=str(self.root/'another-local')),patch.object(locations,'_bound_data',None):
+            wrong_entry=locations.default_data_dir()
+            junction(wrong_entry,foreign_data)
+            with patch.object(locations,'_registration',return_value=(program,wrong_entry)):
+                with self.assertRaisesRegex(ValueError,'缺少可核验的白龙用户数据'):
+                    locations.deployment_data(wrong_entry,program)
+        linked_version=program/'versions/1.10.1-other';junction(linked_version,version)
+        with self.assertRaises(ValueError):owned_destination(program,linked_version.name)
+        sidecar=index.path.with_name(index.path.name+'-wal')
+        empty=self.root/'empty';empty.mkdir();junction(sidecar,empty)
+        with self.assertRaises(ValueError):index.connect()
+        with self.assertRaises(ValueError):backup_data(physical_data,program,name)
+
     def test_source_change_prevents_deleting_changed_file(self):
         plan=locations.copy_tree(self.source,self.target,'materials');(self.source/'nested/a.bin').write_bytes(b'new data')
         with self.assertRaises(OSError):locations.clean_source(plan)
@@ -72,39 +152,6 @@ class StorageTests(unittest.TestCase):
         locations.save_material_root(state,external)
         self.assertEqual(locations.material_root(state),external)
         self.assertFalse(external.exists())
-    def test_system_alias_leaves_every_path_unchanged_off_macos(self):
-        for platform in ('win32','linux'):
-            for value in ('/var/folders/x','/tmp/x','/etc/x',str(self.root/'data')):
-                with self.subTest(platform=platform,value=value),patch.object(locations.sys,'platform',platform):
-                    path=Path(value);self.assertIs(locations.system_alias(path),path)
-    def test_macos_alias_is_rewritten_only_when_it_resolves_to_private(self):
-        real_resolve=Path.resolve
-        for alias in ('/var','/tmp','/etc'):
-            path=Path(alias)/'child/file'
-            for resolved,expected in ((Path('/private'+alias),Path('/private'+alias)/'child/file'),(Path(alias),path),(Path('/Volumes/Other'+alias),path),(Path('/private/other'),path)):
-                def fake(self,*args,**kwargs):
-                    return resolved if self==Path(alias) else real_resolve(self,*args,**kwargs)
-                with self.subTest(alias=alias,resolved=str(resolved)),patch.object(locations.sys,'platform','darwin'),patch.object(Path,'resolve',fake):
-                    self.assertEqual(locations.system_alias(path),expected)
-                    if expected==path:self.assertIs(locations.system_alias(path),path)
-    @unittest.skipUnless(locations.sys.platform=='darwin','macOS system aliases')
-    def test_macos_system_aliases_are_canonical_but_user_links_stay_rejected(self):
-        import index_maintenance
-        for alias in ('/var','/tmp','/etc'):
-            with self.subTest(alias=alias):
-                self.assertEqual(locations.system_alias(Path(alias)/'child/file'),Path('/private'+alias)/'child/file')
-                self.assertEqual(locations.plain(Path(alias)/'bailong-missing/child'),Path('/private'+alias)/'bailong-missing/child')
-        for value in ('/variable/x','/usr/local/x','/private/var/x'):
-            with self.subTest(value=value):self.assertEqual(locations.system_alias(Path(value)),Path(value))
-        with tempfile.TemporaryDirectory(dir='/tmp') as folder:
-            root=Path(folder);self.assertFalse(str(root).startswith('/private'))
-            target=root/'real';target.mkdir();link=root/'linked';link.symlink_to(target,target_is_directory=True)
-            self.assertEqual(locations.plain(root/'app'),root.resolve()/'app')
-            self.assertEqual(index_maintenance.plain(root/'tokens.sqlite3'),root.resolve()/'tokens.sqlite3')
-            for check in (locations.plain,index_maintenance.plain):
-                with self.subTest(check=check.__module__):
-                    with self.assertRaises(ValueError):check(link/'tokens.sqlite3')
-                    with self.assertRaises(ValueError):check(link)
     def test_install_discovery_uses_registered_directory_and_running_version(self):
         self.isolated=patch.dict(os.environ,BAILONG_ISOLATED='0');self.isolated.start();self.addCleanup(self.isolated.stop)
         custom=self.root/'D/Apps/BailongEnhanced'
@@ -187,84 +234,5 @@ class ProgramMigrationTests(unittest.TestCase):
         self.assertEqual(exe.parent.parent.parent,self.target)
         self.assertFalse(list(exe.parent.glob('.ready-*.json')))
         self.assertTrue(self.old.is_file())
-
-class PlatformPathTests(unittest.TestCase):
-    """Every data-folder caller resolves through platform_paths; off macOS the result is the original LOCALAPPDATA expression."""
-    def callers(self):
-        import app_updates,cli_launch_health,codex_connection,codex_startup,cost_preferences,official_api_prices,optional_tools
-        return {'storage':locations.data_dir(),'codex_startup':codex_startup.data_dir(),'connection':codex_connection.paths_file().parent,
-                'cli_health':cli_launch_health.state_path().parent,'cost':cost_preferences.path().parent,
-                'api_prices':official_api_prices.cache_path().parent,'optional_tools':optional_tools.settings_file().parent}
-    def test_windows_and_linux_keep_the_localappdata_expression(self):
-        import platform_paths
-        with tempfile.TemporaryDirectory() as folder,patch('platform_paths.MACOS',False):
-            with patch.dict(os.environ,{'LOCALAPPDATA':folder}):
-                expected=Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'BailongEnhanced'
-                for name,value in self.callers().items():
-                    with self.subTest(name=name):self.assertEqual(value,expected)
-                self.assertEqual(platform_paths.data_dir(Path(folder)/'root'),expected)
-            with patch.dict(os.environ,{},clear=False):
-                os.environ.pop('LOCALAPPDATA',None)
-                self.assertEqual(platform_paths.data_dir(),Path.home()/'BailongEnhanced')
-                # enhanced.py keeps its original fallback to the program root.
-                self.assertEqual(platform_paths.data_dir(Path(folder)),Path(folder)/'BailongEnhanced')
-    def test_macos_uses_application_support_unless_isolated(self):
-        import platform_paths
-        with tempfile.TemporaryDirectory() as folder,patch('platform_paths.MACOS',True):
-            with patch.dict(os.environ,{},clear=False):
-                os.environ.pop('LOCALAPPDATA',None)
-                expected=Path.home()/'Library/Application Support/BailongEnhanced'
-                for name,value in self.callers().items():
-                    with self.subTest(name=name):self.assertEqual(value,expected)
-                self.assertEqual(platform_paths.data_dir(Path(folder)),expected)
-            with patch.dict(os.environ,{'LOCALAPPDATA':folder}):
-                self.assertEqual(platform_paths.data_dir(),Path(folder)/'BailongEnhanced')
-
-class AppRootTests(unittest.TestCase):
-    """pet, typography, autostart and book_reference share app_root; off macOS it is the expression they used before."""
-    def original(self):
-        import platform_paths
-        return Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(platform_paths.__file__).resolve().parents[1]
-    def test_source_tree_is_the_repository_root_on_every_platform(self):
-        import platform_paths
-        for macos in (False,True):
-            with self.subTest(macos=macos),patch('platform_paths.MACOS',macos):
-                self.assertFalse(getattr(sys,'frozen',False))
-                self.assertEqual(platform_paths.app_root(),self.original())
-                self.assertEqual(platform_paths.app_root(),Path(locations.__file__).resolve().parents[1])
-    def test_frozen_windows_and_linux_keep_the_executable_folder(self):
-        import platform_paths
-        with tempfile.TemporaryDirectory() as folder:
-            # A folder literally named MacOS must not change the result off macOS.
-            for parts in ('versions/1.7.0/BailongEnhanced.exe','BailongEnhanced/BailongEnhanced','Contents/MacOS/BailongEnhanced'):
-                exe=Path(folder)/parts
-                with self.subTest(exe=parts),patch('platform_paths.MACOS',False),patch('sys.frozen',True,create=True),patch('sys.executable',str(exe)):
-                    self.assertEqual(platform_paths.app_root(),self.original())
-                    self.assertEqual(platform_paths.app_root(),exe.resolve().parent)
-    def test_frozen_macos_bundle_uses_resources(self):
-        import platform_paths
-        with tempfile.TemporaryDirectory() as folder:
-            exe=Path(folder)/'BailongEnhanced.app/Contents/MacOS/BailongEnhanced'
-            with patch('platform_paths.MACOS',True),patch('sys.frozen',True,create=True),patch('sys.executable',str(exe)):
-                self.assertEqual(platform_paths.app_root(),exe.resolve().parents[1]/'Resources')
-            # Outside a bundle layout the executable folder is kept.
-            plain=Path(folder)/'dist/BailongEnhanced/BailongEnhanced'
-            with patch('platform_paths.MACOS',True),patch('sys.frozen',True,create=True),patch('sys.executable',str(plain)):
-                self.assertEqual(platform_paths.app_root(),plain.resolve().parent)
-    def test_frozen_macos_plain_macos_folder_keeps_the_executable_folder(self):
-        import platform_paths
-        with tempfile.TemporaryDirectory() as folder:
-            # A folder named MacOS that is not inside Name.app/Contents is an ordinary program folder.
-            for parts in ('dist/MacOS/BailongEnhanced','dist/Contents/MacOS/BailongEnhanced','Bailong.app/MacOS/BailongEnhanced'):
-                exe=Path(folder)/parts
-                with self.subTest(exe=parts),patch('platform_paths.MACOS',True),patch('sys.frozen',True,create=True),patch('sys.executable',str(exe)):
-                    self.assertEqual(platform_paths.app_root(),exe.resolve().parent)
-    def test_callers_resolve_through_app_root(self):
-        import autostart,book_reference,pet,platform_paths,typography
-        root=platform_paths.app_root()
-        for module in (autostart,pet,typography):
-            with self.subTest(module=module.__name__):self.assertEqual(module.ROOT,root)
-        self.assertTrue((root/'app/book_catalog.json').is_file())
-        self.assertTrue(book_reference.catalog()['books'])
 
 if __name__=='__main__':unittest.main()

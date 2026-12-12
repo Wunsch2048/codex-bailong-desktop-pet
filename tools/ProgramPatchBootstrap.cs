@@ -4,6 +4,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using Microsoft.Win32.SafeHandles;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -57,7 +58,7 @@ static class ProgramPatchBootstrap {
         var path=Path.GetFullPath(Path.Combine(root,name.Replace('/',Path.DirectorySeparatorChar)));
         if(!path.StartsWith(root+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("补丁路径越界");
         for(var item=path; item!=null && (item==root || item.StartsWith(root+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase));item=Path.GetDirectoryName(item)) {
-            if((File.Exists(item) || Directory.Exists(item)) && (File.GetAttributes(item)&FileAttributes.ReparsePoint)!=0) throw new InvalidDataException("补丁目录不能使用链接跳转");
+            if(Reparse(item)) throw new InvalidDataException("补丁目录不能使用链接跳转");
         }
         return path;
     }
@@ -79,37 +80,125 @@ static class ProgramPatchBootstrap {
             if(name!="payload-manifest.json" && !files.ContainsKey(name)) throw new InvalidDataException("暂存目录包含未识别文件");
         }
     }
-    static string InstalledSource(string local,string version) {
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern SafeFileHandle CreateFile(string path,uint access,uint share,IntPtr security,uint mode,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool DeviceIoControl(SafeFileHandle handle,uint control,IntPtr input,uint inputSize,
+        byte[] output,uint outputSize,out uint returned,IntPtr overlapped);
+
+    static bool Reparse(string path) {
+        try { return (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0; }
+        catch(FileNotFoundException) { return false; }
+        catch(DirectoryNotFoundException) { return false; }
+    }
+    static string Plain(string path) {
+        for(var item=path;item!=null;item=Path.GetDirectoryName(item))
+            if(Reparse(item)) throw new InvalidDataException("安装目录包含未经验证的链接");
+        return path;
+    }
+    static string ExistingDirectory(string path) {
+        if(!Reparse(path)) return Plain(path);
+        Plain(Path.GetDirectoryName(path));
+        using(var handle=CreateFile(path,0,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero)) {
+            var buffer=new byte[16384];uint size;
+            if(handle.IsInvalid || !DeviceIoControl(handle,0x000900a8,IntPtr.Zero,0,buffer,(uint)buffer.Length,out size,IntPtr.Zero)
+               || size<16 || BitConverter.ToUInt32(buffer,0)!=0xa0000003) throw new InvalidDataException("应用目录只支持本地 NTFS 目录联接");
+            int offset=16+BitConverter.ToUInt16(buffer,8),length=BitConverter.ToUInt16(buffer,10);
+            if(offset+length>size) throw new InvalidDataException("应用目录联接记录无效");
+            var target=Encoding.Unicode.GetString(buffer,offset,length);
+            if(!Regex.IsMatch(target,@"^\\\?\?\\[A-Za-z]:\\.+")) throw new InvalidDataException("应用目录联接目标必须是本地目录");
+            target=Plain(Path.GetFullPath(target.Substring(4)).TrimEnd('\\'));
+            if(!Directory.Exists(target)) throw new InvalidDataException("应用目录联接目标不存在");
+            return target;
+        }
+    }
+    static bool SamePath(string a,string b) {
+        return String.Equals(a,b,StringComparison.OrdinalIgnoreCase);
+    }
+    static bool BoundDataMatches(string registered,string logical,string physical) {
+        if(String.IsNullOrWhiteSpace(registered)||!Path.IsPathRooted(registered)) return false;
+        try {
+            registered=Path.GetFullPath(registered).TrimEnd('\\');
+            return SamePath(registered,logical)||SamePath(ExistingDirectory(registered),physical);
+        } catch(IOException) { return false; }
+          catch(UnauthorizedAccessException) { return false; }
+          catch(ArgumentException) { return false; }
+    }
+    static bool KnownData(string root) {
+        foreach(var name in new[]{"token-usage.sqlite3","codex-watch-state.json","codex-connection-check.json"})
+            if(File.Exists(Safe(root,name))) return true;
+        foreach(var entry in Directory.EnumerateFiles(root,"token-usage-source-*.sqlite3")) {
+            var name=Path.GetFileName(entry);
+            if(Regex.IsMatch(name,@"^token-usage-source-[0-9a-f]{16}\.sqlite3$") && File.Exists(Safe(root,name))) return true;
+        }
+        var path=Safe(root,"settings.json");
+        if(!File.Exists(path)||new FileInfo(path).Length>1048576) return false;
+        try {
+            var settings=ReadJson(path);
+            object schema;
+            return settings.TryGetValue("schema",out schema) && schema is int && (int)schema==2
+                && settings.ContainsKey("ui_animation_mode") && settings.ContainsKey("bubble_mode");
+        } catch(ArgumentException) { return false; }
+    }
+    sealed class InstallLayout {
+        internal string Data,Source;
+    }
+    static InstallLayout ResolveLayout(string local,string version) {
+        local=Path.GetFullPath(local);
         var install=Path.Combine(local,"Programs","BailongEnhanced");
-        if(Environment.GetEnvironmentVariable("BAILONG_ISOLATED")!="1") {
+        var data=Path.Combine(local,"BailongEnhanced");
+        bool isolated=Environment.GetEnvironmentVariable("BAILONG_ISOLATED")=="1";
+        if(isolated && (Reparse(install)||Reparse(data))) throw new InvalidDataException("隔离安装目录不能使用目录联接");
+        var physicalData=ExistingDirectory(data);
+        if(!isolated) {
             using(var key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\BailongEnhanced")) {
                 if(key!=null) {
                     var location=key.GetValue("InstallLocation") as string;
-                    var data=key.GetValue("DataLocation") as string;
-                    bool bound=!String.IsNullOrWhiteSpace(data) && String.Equals(Path.GetFullPath(data).TrimEnd('\\'),Path.Combine(local,"BailongEnhanced").TrimEnd('\\'),StringComparison.OrdinalIgnoreCase);
-                    bool legacy=String.IsNullOrWhiteSpace(data) && !String.IsNullOrWhiteSpace(location) && String.Equals(Path.GetFullPath(location).TrimEnd('\\'),Path.GetFullPath(install).TrimEnd('\\'),StringComparison.OrdinalIgnoreCase);
-                    if((bound || legacy) && !String.IsNullOrWhiteSpace(location) && Path.IsPathRooted(location) && String.Equals(Path.GetFileName(location.TrimEnd('\\')),"BailongEnhanced",StringComparison.OrdinalIgnoreCase)) install=Path.GetFullPath(location);
+                    var boundData=key.GetValue("DataLocation") as string;
+                    if(!String.IsNullOrWhiteSpace(location) && Path.IsPathRooted(location)) {
+                        location=Path.GetFullPath(location).TrimEnd('\\');
+                        if(BoundDataMatches(boundData,data,physicalData) || SamePath(location,install))
+                            install=location;
+                    }
                 }
             }
         }
-        var path=Path.Combine(install,"installations.json");
-        if(!File.Exists(path)) return null;
-        var current=Text(ReadJson(path),"current");
+        bool verified=Reparse(install)||Reparse(data)||!SamePath(Path.GetFileName(install),"BailongEnhanced");
+        install=ExistingDirectory(install);
+        if(SamePath(install,physicalData) || install.StartsWith(physicalData+"\\",StringComparison.OrdinalIgnoreCase)
+           || physicalData.StartsWith(install+"\\",StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("程序目录和用户数据目录不能相互包含");
+        if(Reparse(data) && !KnownData(physicalData)) throw new InvalidDataException("目录联接目标缺少可核验的白龙用户数据");
+        var path=Safe(install,"installations.json");
+        if(!File.Exists(path)) {
+            if(verified) throw new InvalidDataException("目录联接缺少可核验的白龙安装记录");
+            return new InstallLayout{Data=physicalData};
+        }
+        var manifest=ReadJson(path);
+        var current=Text(manifest,"current");
         if(!Regex.IsMatch(current,@"^\d+\.\d+\.\d+-[A-Za-z0-9-]+$")) throw new InvalidDataException("现有安装记录无效");
         if(new Version(current.Split('-')[0])>new Version(version)) throw new InvalidOperationException("本机程序版本较新，无需安装此程序补丁。");
-        return Safe(Path.Combine(install,"versions"),current);
+        var source=Safe(install,"versions/"+current);
+        if(verified) {
+            object versions;
+            bool listed=false;
+            if(manifest.TryGetValue("versions",out versions) && versions is IEnumerable)
+                foreach(var entry in (IEnumerable)versions) if(current.Equals(entry)) listed=true;
+            if(!listed || !File.Exists(Safe(source,"BailongEnhanced.exe"))) throw new InvalidDataException("目录联接缺少可核验的白龙安装记录");
+        }
+        return new InstallLayout{Data=physicalData,Source=source};
     }
-    internal static void CheckInstalledVersion(string local,string version) { InstalledSource(local,version); }
-    static string FindMedia(string local,string old,string id,Dictionary<string,object> media) {
+    internal static string CheckedDataRoot(string local,string version) { return ResolveLayout(local,version).Data; }
+    internal static void CheckInstalledVersion(string local,string version) { ResolveLayout(local,version); }
+    static string FindMedia(string data,string old,string id,Dictionary<string,object> media) {
         var roots=new List<string>();
-        if(old!=null) roots.Add(Path.Combine(old,"outputs","白龙桌宠素材"));
-        var pointer=Path.Combine(local,"BailongEnhanced","material-location.json");
+        if(old!=null) roots.Add(Safe(old,"outputs/白龙桌宠素材"));
+        var pointer=Safe(data,"material-location.json");
         if(File.Exists(pointer)) {
             var value=ReadJson(pointer);var location=Text(value,"path");
             if(Convert.ToInt32(value["schema"])!=1 || !Path.IsPathRooted(location)) throw new InvalidDataException("动画目录配置无效");
-            roots.Add(Safe(Path.GetFullPath(location),"light/"+id));
+            roots.Add(Safe(Plain(Path.GetFullPath(location)),"light/"+id));
         }
-        roots.Add(Safe(Path.Combine(local,"BailongEnhanced","materials"),"light/"+id));
+        roots.Add(Safe(data,"materials/light/"+id));
         foreach(var root in roots) {
             bool valid=true;
             try { foreach(var pair in media) if(!Matches(Safe(root,pair.Key.Substring(MediaPrefix.Length)),Dict(pair.Value))) {valid=false;break;} }
@@ -122,8 +211,8 @@ static class ProgramPatchBootstrap {
         if(!Regex.IsMatch(version,@"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$") || !Regex.IsMatch(payloadSha,"^[0-9a-f]{64}$")) throw new InvalidDataException("程序版本或校验值无效");
         var local=Environment.GetEnvironmentVariable("LOCALAPPDATA");
         if(String.IsNullOrWhiteSpace(local)) throw new InvalidOperationException("无法确定用户数据目录");
-        local=Path.GetFullPath(local);var old=InstalledSource(local,version);
-        var cache=Safe(Path.Combine(local,"BailongEnhanced","updates"),version+"/program");Directory.CreateDirectory(cache);
+        var layout=ResolveLayout(local,version);
+        var cache=Safe(layout.Data,"updates/"+version+"/program");Directory.CreateDirectory(cache);
         var archivePath=Safe(cache,"package.zip");
         if(!File.Exists(archivePath)) {
             var pending=Safe(cache,"package."+Guid.NewGuid().ToString("N")+".pending");
@@ -173,7 +262,7 @@ static class ProgramPatchBootstrap {
                     using(var input=entry.Open()) using(var output=File.Create(path)) input.CopyTo(output);
                     if(!Matches(path,record)) throw new InvalidDataException("程序文件 SHA-256 不匹配");
                 }
-                var oldMedia=FindMedia(local,old,id,media);
+                var oldMedia=FindMedia(layout.Data,layout.Source,id,media);
                 var staged=new Dictionary<string,object>(core,StringComparer.Ordinal);
                 if(oldMedia!=null) foreach(var pair in media) {
                     var input=Safe(oldMedia,pair.Key.Substring(MediaPrefix.Length));var path=Safe(pending,pair.Key);Directory.CreateDirectory(Path.GetDirectoryName(path));

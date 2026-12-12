@@ -4,7 +4,7 @@ from pathlib import Path
 from functools import lru_cache
 
 def paths_file():
-    from platform_paths import data_dir
+    from storage_locations import data_dir
     return data_dir()/'connection-paths.json'
 
 @lru_cache(maxsize=8)
@@ -195,7 +195,7 @@ def check_connection(query_quota=True,cancel=None):
             code=getattr(error,'code','unavailable');code=code if code in ('authentication','network','timeout','cli_missing','wsl_stopped') else 'unavailable'
             report['quota_error_code']=code;report['capabilities']['quota']=sample('unavailable',code)
     elif not report['cli_found']:report['capabilities']['quota']=sample('unavailable','cli_missing')
-    from platform_paths import data_dir
+    from storage_locations import data_dir
     root=data_dir()
     try:
         config=json.loads((root/'chat.json').read_text(encoding='utf-8'));report['chat_configured']=bool(config.get('providers'))

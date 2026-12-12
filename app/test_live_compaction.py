@@ -134,4 +134,67 @@ class ReducerCompactionTests(unittest.TestCase):
         event=self.r.apply(SID,dict(type='event_msg',payload=dict(type='task_started',turn_id='turn-two')))[-1]
         self.assertFalse(event['compacting'])
 
+class HookCompactionTests(unittest.TestCase):
+    def test_start_end_expiry_and_ipc_precedence(self):
+        import tempfile
+        from pathlib import Path
+        from compaction_hook import poll, record
+        from enhanced_core import Session
+        turn=OTHER
+        reducer=ActivityReducer()
+        reducer.sessions[SID]=Session(turn=turn,done=False,state='working',message='working')
+        reducer.sessions[OTHER]=Session(turn=turn,done=False,state='working',message='other')
+        degraded=dict(state='degraded',code='ipc_disconnected')
+        ready=dict(state='available',code='ipc_ready')
+        targets={SID:SID,OTHER:OTHER}
+        with tempfile.TemporaryDirectory() as location:
+            home=Path(location)
+            payload=dict(hook_event_name='PreCompact',session_id=SID,turn_id=turn,cwd='PRIVATE CANARY',transcript_path='PRIVATE CANARY')
+            self.assertEqual(poll(home,targets,reducer,degraded,1000),([],degraded))
+            record(home,payload,1000)
+            stored=list((home/'bailong-compaction').iterdir())
+            self.assertEqual(len(stored),1)
+            self.assertNotIn('PRIVATE',stored[0].read_text(encoding='utf-8'))
+            events,health=poll(home,targets,reducer,degraded,1001)
+            self.assertEqual(health['code'],'compaction_hook')
+            self.assertEqual([event['session'] for event in events],[SID])
+            self.assertTrue(events[0]['compacting'])
+            events,health=poll(home,targets,reducer,ready,1002)
+            self.assertEqual(health,ready)
+            self.assertFalse(events[0]['compacting'])
+            poll(home,targets,reducer,degraded,1003)
+            record(home,dict(payload,hook_event_name='PostCompact',turn_id=SID),1004)
+            self.assertEqual(poll(home,targets,reducer,degraded,1005)[0],[])
+            record(home,dict(payload,hook_event_name='PostCompact'),1006)
+            events,health=poll(home,targets,reducer,degraded,1007)
+            self.assertFalse(events[0]['compacting'])
+            self.assertEqual(health['success_at'],1006)
+            record(home,payload,1100)
+            self.assertTrue(poll(home,targets,reducer,degraded,1101)[0][0]['compacting'])
+            self.assertFalse(poll(home,targets,reducer,degraded,1281)[0][0]['compacting'])
+            self.assertEqual(poll(home,targets,reducer,degraded,1282),([],degraded))
+
+    def test_manual_hook_for_known_chat_keeps_completed_turn_and_reminder(self):
+        import tempfile
+        from pathlib import Path
+        from compaction_hook import poll, record
+        from enhanced_core import Session
+        reducer=ActivityReducer()
+        reducer.sessions[SID]=Session(state='complete',turn=SID,closed_turn=SID,done=True)
+        ipc=dict(state='degraded',code='ipc_disconnected')
+        with tempfile.TemporaryDirectory() as location:
+            home=Path(location)
+            data=dict(hook_event_name='PreCompact',session_id=SID,turn_id=OTHER,trigger='manual')
+            record(home,data,1000)
+            changes,_=poll(home,{SID:SID},reducer,ipc,1001)
+            self.assertTrue(changes[0]['compacting'])
+            self.assertEqual(changes[0]['turn'],SID)
+            self.assertTrue(reducer.sessions[SID].done)
+            record(home,dict(data,hook_event_name='PostCompact'),1002)
+            changes,_=poll(home,{SID:SID},reducer,ipc,1003)
+            self.assertEqual([change['kind'] for change in changes],['status'])
+            self.assertFalse(changes[0]['compacting'])
+            self.assertEqual(changes[0]['state'],'complete')
+
+
 if __name__=='__main__':unittest.main()

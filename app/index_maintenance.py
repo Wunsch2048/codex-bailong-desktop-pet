@@ -4,7 +4,7 @@ Runs in the existing serial index worker. Copy/verification checkpoints are
 resumable; the source stays unchanged until a verified compact copy and backup
 exist. No external programs, services, registry edits or arbitrary file scans.
 """
-import hashlib,json,os,shutil,sqlite3,sys,time,uuid
+import hashlib,json,os,shutil,sqlite3,time,uuid
 from contextlib import closing
 from pathlib import Path
 
@@ -59,14 +59,18 @@ def atomic(path,value):
             time.sleep(.01*(attempt+1))
 
 def plain(path):
-    path=Path(path).absolute()
-    if sys.platform=='darwin':
-        # Temporary and cache folders sit under Apple's fixed /var alias; user links are still rejected below.
-        from storage_locations import system_alias
-        path=system_alias(path)
-    if any(p.is_symlink() or p.is_junction() for p in (path,*path.parents)):
+    from storage_locations import reparse, system_alias
+    path=system_alias(Path(path).absolute())
+    if any(reparse(p) for p in (path,*path.parents)):
         raise ValueError('Database maintenance path is a link')
     return path
+
+def sqlite_path(path):
+    path=plain(path)
+    for suffix in ('-wal','-shm','-journal'):
+        plain(path.with_name(path.name+suffix))
+    return path
+
 
 def encode(row):
     def scalar(v):return {'blob':v.hex()} if isinstance(v,bytes) else v
@@ -108,7 +112,7 @@ def batch(db,table,cursor,live):
 
 class IndexMaintenance:
     def __init__(self,path,*,workspace=None,preview_only=False):
-        self.path=plain(path);self.folder=plain(workspace or (self.path.parent/'index-maintenance'))/self.path.name
+        self.path=sqlite_path(path);self.folder=plain(workspace or (self.path.parent/'index-maintenance'))/self.path.name
         self.journal=self.folder/'state.json';self.done=False;self.state=None
         self.preview_only=preview_only
 

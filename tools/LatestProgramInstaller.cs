@@ -124,9 +124,9 @@ internal sealed class ProgramDownload {
     }
     internal string Prepare(string local,Action<string> status,Action<long,long> progress) {
         status("正在获取最新程序…");var target=Resolve();Check();
-        ProgramPatchBootstrap.CheckInstalledVersion(local,target.Version);Check();
+        var data=ProgramPatchBootstrap.CheckedDataRoot(local,target.Version);Check();
         status("正在下载程序 "+target.Version+"…");
-        var archive=Download(target,Path.Combine(local,"BailongEnhanced","first-install"),progress);Check();
+        var archive=Download(target,Path.Combine(data,"first-install"),progress);Check();
         status("正在校验安装文件…");
         var source=ProgramPatchBootstrap.StageVerifiedPackage(archive,target.Version,target.Sha256);Check();
         return source;

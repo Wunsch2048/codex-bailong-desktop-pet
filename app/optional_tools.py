@@ -1,8 +1,9 @@
 """WebM import may use an explicitly selected or existing local converter."""
 import json,os,shutil,subprocess,sys
 from pathlib import Path
+from storage_locations import data_dir
 
-def settings_file():return __import__('platform_paths').data_dir()/'optional-tools.json'
+def settings_file():return data_dir()/'optional-tools.json'
 def find_ffmpeg():
     candidates=[os.environ.get('BAILONG_FFMPEG','')]
     try:candidates.append(json.loads(settings_file().read_text(encoding='utf-8')).get('ffmpeg',''))

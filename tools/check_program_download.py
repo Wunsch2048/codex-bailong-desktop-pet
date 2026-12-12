@@ -31,6 +31,29 @@ command=[str(compiler),'/nologo','/target:exe','/main:NetworkHarness','/platform
 compiled=subprocess.run(command,capture_output=True)
 (work/'compile.log').write_bytes(compiled.stdout+compiled.stderr)
 if compiled.returncode:print((compiled.stdout+compiled.stderr).decode(errors='replace'));raise SystemExit(compiled.returncode)
+# Keep actual NTFS junction fixtures for both deployment boundaries.
+def junction(alias,target):
+    alias.parent.mkdir(parents=True,exist_ok=True)
+    env=dict(os.environ,BAILONG_TEST_LINK=str(alias),BAILONG_TEST_TARGET=str(target))
+    subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',
+                    'New-Item -ItemType Junction -Path $env:BAILONG_TEST_LINK -Target $env:BAILONG_TEST_TARGET -ErrorAction Stop'],
+                   env=env,check=True,capture_output=True)
+moved=work/'moved';installed=moved/'program';retained=moved/'records'
+old_id='1.1.0-fixture';previous=installed/'versions'/old_id;previous.mkdir(parents=True)
+(previous/'BailongEnhanced.exe').write_bytes(b'old')
+(installed/'installations.json').write_text(json.dumps(dict(current=old_id,versions=[old_id])),encoding='utf-8')
+retained.mkdir();(retained/'settings.json').write_text(json.dumps(dict(schema=2,ui_animation_mode='quality',bubble_mode='auto',theme='saved')),encoding='utf-8')
+junction(work/'junctions/Programs/BailongEnhanced',installed)
+junction(work/'junctions/BailongEnhanced',retained)
+shadow=work/'shadow';shadow.mkdir()
+junction(work/'unverified/BailongEnhanced',shadow)
+junction(work/'unverified/Programs/BailongEnhanced',installed)
+unsafe=work/'unsafe-downloads';unsafe.mkdir()
+second=work/'moved/records-with-unsafe-cache';second.mkdir()
+(second/'settings.json').write_bytes((retained/'settings.json').read_bytes())
+junction(work/'unsafe/Programs/BailongEnhanced',installed)
+junction(work/'unsafe/BailongEnhanced',second)
+junction(second/'first-install',unsafe)
 done=subprocess.run([str(exe),str(work)],capture_output=True,timeout=40)
 data=json.loads((work/'native-checks.json').read_text(encoding='utf-8-sig'))
 if data.get('passed'):
@@ -39,6 +62,8 @@ if data.get('passed'):
     for name in ('fresh','existing','cache'):
         state=work/name/'BailongEnhanced/updates'
         verify_ready(state/'1.2.1/program/source',state,'1.2.1')
+    state=retained/'updates'
+    verify_ready(state/'1.2.1/program/source',state,'1.2.1')
     data['checks']['pythonInstallationReceiptAccepted']=True
 data['fixtures']=str(work)
 data['sourceHashes']={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in [TOOLS/'ProgramPatchBootstrap.cs',TOOLS/'LatestProgramInstaller.cs',HERE/'NetworkHarness.cs']}

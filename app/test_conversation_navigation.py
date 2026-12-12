@@ -1,6 +1,7 @@
 import os,unittest
 os.environ['QT_QPA_PLATFORM']='offscreen'
 from unittest.mock import patch
+from subprocess import CompletedProcess
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import Qt,QPoint,QPointF,QEvent
 from PySide6.QtGui import QMouseEvent
@@ -31,6 +32,19 @@ class NameNavigationTests(unittest.TestCase):
         self.assertEqual(opened,[OTHER])
         QTest.mouseClick(row,Qt.MouseButton.LeftButton,pos=QPoint(row.text_left()+10,9));self.b.size_transition.complete()
         self.assertTrue(self.b.expanded)
+    def test_store_shortcut_uses_app_identity_even_with_chatgpt_branding(self):
+        appid='OpenAI.Codex_2p2nqsd0c76g0!App'
+        result=CompletedProcess([],0,stdout='OpenAI.ChatGPT_fake!App\n'+appid+'\n')
+        with patch('codex_connection.is_wsl_source',return_value=False),patch('desktop_services.subprocess.run',return_value=result),patch('desktop_services.os.startfile') as launch:
+            open_codex()
+        launch.assert_called_once_with('shell:AppsFolder\\'+appid)
+
+    def test_missing_store_entry_never_launches_a_cli(self):
+        result=CompletedProcess([],0,stdout='OpenAI.Codex_fake!CodexCoreCommandRunner\n')
+        with patch('codex_connection.is_wsl_source',return_value=False),patch('desktop_services.subprocess.run',return_value=result),patch('desktop_services.os.startfile') as launch:
+            with self.assertRaises(OSError):open_codex()
+        launch.assert_not_called()
+
     def test_opening_conversation_uses_registered_deeplink_with_no_shell_or_fallback(self):
         self.assertEqual(codex_conversation_url('rollout-2026-10-18-'+SID),'codex://threads/'+SID)
         with patch('desktop_services.os.startfile') as launch:

@@ -12,7 +12,7 @@ class ActivityTargets:
             if state.source_subagent or getattr(state,'attached_parent',''):children.add(sid);continue
             item=self.entries.setdefault(sid,dict(alias=alias,active=False,unread=False,shown=False,touched=now))
             item['alias']=alias
-            if not state.done or state.compacting:active.add(sid)
+            if not state.done or state.compacting or getattr(state,'hook_compacting',False):active.add(sid)
         unread={session_id(k[0]) for k in pending if isinstance(k,(list,tuple)) and len(k)==2}
         shown={session_id(s) for s in displayed};seen={session_id(s) for s in visited}
         for sid in unread|shown|seen:

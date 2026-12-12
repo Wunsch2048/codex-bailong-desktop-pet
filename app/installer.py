@@ -12,13 +12,13 @@ from pathlib import Path
 from PySide6.QtCore import QThread,Signal,QTimer,QLockFile
 from PySide6.QtWidgets import QApplication,QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QCheckBox,QMessageBox,QLineEdit,QFileDialog
 
-from storage_locations import install_root
+from storage_locations import install_root,data_dir,deployment_program,deployment_data,plain,registered_data_entry
 ROOT=install_root()
-DATA=Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'BailongEnhanced'
+DATA=data_dir()
 from desktop_core import VERSION
 def read_manifest(root=ROOT):
     try:
-        value=json.loads((root/'installations.json').read_text(encoding='utf-8'))
+        value=json.loads(plain(root/'installations.json').read_text(encoding='utf-8'))
         if (not isinstance(value,dict) or not isinstance(value.get('current'),str) or
             not isinstance(value.get('versions'),list) or not all(isinstance(name,str) for name in value['versions'])):
             raise ValueError('invalid installation manifest')
@@ -44,19 +44,21 @@ def register(exe,maintenance,startup):
     root=exe.parent
     from storage_locations import registered_install_root
     from windows_entries import install_entries,startup_entry
-    previous_root=registered_install_root()
+    from storage_locations import program_aliases
+    previous_root=next(program_aliases(root.parent.parent),registered_install_root())
     install_entries(exe,previous_root=previous_root)
     startup_dir=Path(os.environ['APPDATA'])/'Microsoft/Windows/Start Menu/Programs/Startup'
     startup_entry(startup_dir/'白龙桌宠增强版.lnk',startup_dir/'BailongEnhanced.vbs',[str(exe)],startup,previous_root)
     from codex_startup import register as register_codex_startup
     register_codex_startup(exe,previous_root=previous_root)
+    data=registered_data_entry(deployment_data(DATA,exe.parent.parent.parent))
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER,r'Software\Microsoft\Windows\CurrentVersion\Uninstall\BailongEnhanced') as key:
-        for name,value in dict(DisplayName='白龙桌宠增强版',DisplayVersion=exe.parent.name.split('-')[0],Publisher='本地白龙桌宠项目',InstallLocation=str(exe.parent.parent.parent),DataLocation=str(DATA),UninstallString='"'+str(maintenance)+'" --manage').items():winreg.SetValueEx(key,name,0,winreg.REG_SZ,value)
+        for name,value in dict(DisplayName='白龙桌宠增强版',DisplayVersion=exe.parent.name.split('-')[0],Publisher='本地白龙桌宠项目',InstallLocation=str(exe.parent.parent.parent),DataLocation=str(data),UninstallString='"'+str(maintenance)+'" --manage').items():winreg.SetValueEx(key,name,0,winreg.REG_SZ,value)
         winreg.SetValueEx(key,'NoModify',0,winreg.REG_DWORD,1)
 
 def install(payload,root=ROOT,startup=False,copy_installer=True,before_commit=None,old_running=None,populate=None,data_backup=None,data_root=None,system=None):
     from deployment_state import capture_entries,restore_entries,owned_destination,atomic,recover,verify_payload,stop_version
-    root=Path(root).resolve();root.mkdir(parents=True,exist_ok=True);system=root==ROOT.resolve() if system is None else system
+    root=deployment_program(root);root.mkdir(parents=True,exist_ok=True);system=root==ROOT.resolve() if system is None else system
     recover(root,system)
     read_manifest(root)
     name=VERSION+'-'+time.strftime('%Y%m%d-%H%M%S')
@@ -119,10 +121,14 @@ def startup_preference(root=ROOT):
     from deployment_state import owned_destination
     # Reading a preference must still work after the current EXE disappears.
     # Keep the ownership/path guard; execution and rollback retain full checks.
-    command=[str(owned_destination(root,manifest['current'])/'BailongEnhanced.exe')]
-    if (folder/'白龙桌宠增强版.lnk').exists():return command_matches(folder/'白龙桌宠增强版.lnk',command)
+    from storage_locations import program_aliases
+    exe=owned_destination(root,manifest['current'])/'BailongEnhanced.exe'
+    relative=exe.relative_to(Path(root).resolve())
+    commands=[[str(Path(entry)/relative)] for entry in (root,*program_aliases(root))]
+    if (folder/'白龙桌宠增强版.lnk').exists():
+        return any(command_matches(folder/'白龙桌宠增强版.lnk',command) for command in commands)
     old=legacy_command(folder/'BailongEnhanced.vbs')
-    return old is not None and [os.path.normcase(x) for x in old]==[os.path.normcase(x) for x in command]
+    return old is not None and [os.path.normcase(x) for x in old] in [[os.path.normcase(x) for x in command] for command in commands]
 
 def stop_existing(root=ROOT):
     """Close only running binaries inside this user's registered versions."""
@@ -147,12 +153,12 @@ def stop_existing(root=ROOT):
 
 def deploy(payload,startup,root=ROOT,progress=lambda text:None,populate=None,after_stop=None,data_root=None,system=None):
     from deployment_state import recover,atomic,wait_ready
-    root=Path(root).resolve()
+    root=deployment_program(root)
     system=root==ROOT.resolve() if system is None else system
+    data_root=deployment_data(data_root or (DATA if root==ROOT.resolve() else root/'user-data'),root)
     if (root/'uninstall-pending.json').exists():raise OSError('卸载尚未结束，请先关闭维护窗口，等待清理后重新安装')
     recover(root,system)
     progress('正在关闭旧桌宠…');old=stop_existing(root)
-    data_root=Path(data_root or (DATA if root==ROOT.resolve() else root/'user-data'))
     data_backup=None;ready_receipt=None
     def launch_and_confirm(exe,journal):
         nonlocal ready_receipt
@@ -195,9 +201,9 @@ class InstallJob(QThread):
     def run(self):
         lock=None
         try:
-            DATA.mkdir(parents=True,exist_ok=True);lock=QLockFile(str(DATA/'deployment.lock'))
+            data=deployment_data(DATA,self.root);data.mkdir(parents=True,exist_ok=True);lock=QLockFile(str(data/'deployment.lock'))
             if not lock.tryLock(0):raise OSError('另一个安装程序正在运行，请等待完成后再试。')
-            self.done.emit(str(deploy(self.payload,self.startup,root=self.root,data_root=DATA,system=True,progress=self.progress.emit)))
+            self.done.emit(str(deploy(self.payload,self.startup,root=self.root,data_root=data,system=True,progress=self.progress.emit)))
         except Exception as error:self.failed.emit(str(error))
         finally:
             if lock and lock.isLocked():lock.unlock()
@@ -286,7 +292,7 @@ class Installer(QWidget):
     def maintenance_lock(self,allow_uninstall=False):
         if self.job and self.job.isRunning():raise OSError('安装正在运行，请等待完成')
         if not allow_uninstall and (ROOT/'uninstall-pending.json').exists():raise OSError('卸载尚未结束，请先关闭维护窗口')
-        DATA.mkdir(parents=True,exist_ok=True);lock=QLockFile(str(DATA/'deployment.lock'))
+        data=deployment_data(DATA,ROOT);data.mkdir(parents=True,exist_ok=True);lock=QLockFile(str(data/'deployment.lock'))
         if not lock.tryLock(0):raise OSError('另一个维护操作正在运行，请稍后重试')
         return lock
     def rollback(self):

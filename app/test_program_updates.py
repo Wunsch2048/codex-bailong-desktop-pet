@@ -146,6 +146,32 @@ class ProgramUpdateTests(unittest.TestCase):
             result=apply_update(source,install,data)
         self.assertTrue(Path(result['backup']).is_dir());self.assertEqual((Path(result['backup'])/'material-preferences.json').read_text(),'{"tier":"hd"}')
         self.assertTrue((install/'versions/old/BailongEnhanced.exe').is_file());self.assertTrue(Path(result['executable']).is_file())
+    @unittest.skipUnless(os.name=='nt','NTFS directory junctions')
+    def test_application_update_uses_physical_roots_in_transaction(self):
+        from program_update_apply import apply_update
+        from test_storage_locations import junction
+        data=self.cache.parent
+        source=stage_program(self.release,self.cache,self.old,opener=self.opener)
+        settings=json.dumps(dict(schema=2,ui_animation_mode='quality',bubble_mode='auto',custom=True))
+        (data/'settings.json').write_text(settings,encoding='utf-8')
+        install=self.root/'moved-program'
+        old_version='1.10.1-before'
+        old=install/'versions'/old_version/'BailongEnhanced.exe'
+        old.parent.mkdir(parents=True);old.write_bytes(b'old')
+        (install/'installations.json').write_text(json.dumps(dict(current=old_version,versions=[old_version])),encoding='utf-8')
+        local=self.root/'local'
+        program_entry=local/'Programs/BailongEnhanced'
+        data_entry=local/'BailongEnhanced'
+        junction(program_entry,install);junction(data_entry,data)
+        ready=dict(version=VERSION,pid=42,windowReady=True,serverReady=True)
+        with patch.dict(os.environ,LOCALAPPDATA=str(local),BAILONG_ISOLATED='0'),patch('storage_locations._registration',return_value=(program_entry,data_entry)),patch('installer.stop_existing',return_value=None) as stop,patch('installer.subprocess.Popen',return_value=Mock(pid=42)),patch('deployment_state.wait_ready',return_value=ready):
+            result=apply_update(source,program_entry,data_entry)
+        stop.assert_called_once_with(install)
+        self.assertEqual(Path(result['executable']).parent.parent.parent,install)
+        self.assertEqual((Path(result['backup'])/'settings.json').read_text(encoding='utf-8'),settings)
+        self.assertTrue(old.is_file())
+        self.assertTrue(program_entry.is_junction() and data_entry.is_junction())
+
     def test_corrupt_stage_rejected_before_stopping_old_or_backing_up(self):
         source=stage_program(self.release,self.cache,self.old,opener=self.opener);(source/'_internal/runtime.dll').write_bytes(b'bad')
         from program_update_apply import apply_update

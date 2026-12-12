@@ -22,7 +22,7 @@ def run(module):
   except subprocess.TimeoutExpired:result=dict(module=module,returncode='timeout')
   return result
 if __name__=='__main__':
- modules=sys.argv[1:] or ['test_source_checks', *MODULES]
+ modules=sys.argv[1:] or ['test_source_checks', *MODULES, 'test_conversation_navigation', 'test_live_compaction', 'test_connection_and_sessions', 'test_missing_program_maintenance']
  with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(run,modules))
  for item in results:print(json.dumps(item,ensure_ascii=True),flush=True)
  failed=[x['module'] for x in results if x['returncode']!=0]

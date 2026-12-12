@@ -11,7 +11,7 @@ import psutil
 POLL_SECONDS=2
 WATCH_FLAG='--watch-codex'
 
-def data_dir():return __import__('platform_paths').data_dir()
+from storage_locations import data_dir
 def install_root():return __import__('storage_locations').install_root()
 def preference_path():return data_dir()/'codex-startup.json'
 def startup_path():return Path(os.environ['APPDATA'])/'Microsoft/Windows/Start Menu/Programs/Startup/BailongCodexSync.lnk'
@@ -86,7 +86,7 @@ def desktop_executable(path):
     value=str(path).lower().replace('/','\\')
     name=value.rsplit('\\',1)[-1]
     if name not in ('chatgpt.exe','codex.exe'):return False
-    if '\\openai.codex_' in value:return True
+    if '\\openai.codex_' in value:return '\\resources\\' not in value
     # Codex++'s managed Store copy retains OpenAI.Codex_ in its path above.
     # Also accept a standalone Codex GUI only when its Electron bundle exists.
     return name=='codex.exe' and (Path(path).parent/'resources/app.asar').is_file()

@@ -4,6 +4,7 @@ import time
 from bisect import bisect_right
 from functools import lru_cache
 from pathlib import Path
+from storage_locations import data_dir
 from official_credit_rates import RateCache,OfficialCreditRates,empty_cache,validate_cache,validate_rates,MAX_BYTES
 
 SOURCE='https://developers.openai.com/api/docs/pricing'
@@ -96,7 +97,7 @@ class OfficialApiPrices(OfficialCreditRates):
 
 
 def cache_path():
-    return __import__('platform_paths').data_dir()/'official-api-prices.json'
+    return data_dir()/'official-api-prices.json'
 
 
 @lru_cache(maxsize=1)

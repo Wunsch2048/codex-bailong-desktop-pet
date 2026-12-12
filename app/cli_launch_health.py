@@ -1,6 +1,7 @@
 """Persist a failed CLI startup until manual retry or executable replacement."""
 import hashlib,json,os,threading,time
 from pathlib import Path
+from storage_locations import data_dir
 
 _LOCK=threading.RLock()
 _MEMORY={}
@@ -8,7 +9,7 @@ STARTUP_ERRORS={'cli_native_exit','cli_startup_failed','cli_startup_timeout','cl
 
 def state_path(path=None):
     if path is False:return None
-    return Path(path) if path is not None else __import__('platform_paths').data_dir()/'quota-cli-startup.json'
+    return Path(path) if path is not None else data_dir()/'quota-cli-startup.json'
 
 def identity(executable):
     path=Path(executable).resolve()

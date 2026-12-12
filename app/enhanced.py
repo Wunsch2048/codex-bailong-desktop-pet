@@ -1,5 +1,12 @@
 """Bailong desktop companion with Codex status and account data."""
-from storage_locations import configure_data_environment
+import sys
+
+if __name__=='__main__' and '--codex-compaction-hook' in sys.argv:
+    from compaction_hook import main as record_compaction
+    args=sys.argv[sys.argv.index('--codex-compaction-hook')+1:]
+    raise SystemExit(record_compaction(*args) if len(args)==1 else 0)
+
+from storage_locations import configure_data_environment,data_dir
 configure_data_environment()
 from theme_registry import color as theme_color
 import ctypes
@@ -7,7 +14,6 @@ import json
 import math
 import os
 import random
-import sys
 import threading
 import queue
 import time
@@ -38,7 +44,6 @@ from token_calendar import TokenUsageIndex
 from refresh_flow import RefreshCoordinator, RefreshRuns
 from hover_hints import TrayHints
 
-from platform_paths import data_dir
 STATE_DIR=data_dir(ROOT)
 STATE_DIR.mkdir(parents=True,exist_ok=True)
 CONFIG=STATE_DIR/'settings.json'
@@ -141,7 +146,8 @@ class ActivityThread(QThread):
                     ids=self.targets.choose('terminal',128,unfinished)
                     for sid,turn,status in terminal_conversations(self.tail.home,[(sid,unfinished[sid]) for sid in ids],self.tail.continuations):
                         batch.extend(self.tail.reducer.terminate(self.targets.alias(sid),status,turn))
-                self.live_reader.set_targets(self.targets.ipc_targets())
+                live_targets=self.targets.ipc_targets()
+                self.live_reader.set_targets(live_targets)
                 while not self.live_events.empty():
                     phase,sid,value,turn=self.live_events.get_nowait();target=self.targets.alias(sid)
                     if target in self.tail.reducer.sessions:
@@ -151,6 +157,13 @@ class ActivityThread(QThread):
                             batch.extend(self.tail.reducer.runtime_events(target,value,turn));continue
                         apply=self.tail.reducer.set_waiting if phase=='waiting' else self.tail.reducer.set_compacting
                         batch.extend(apply(target,value,turn))
+                compaction_health=self.live_reader.health_snapshot()
+                if not self.wsl:
+                    from compaction_hook import poll as poll_compaction_hooks
+                    changes,compaction_health=poll_compaction_hooks(
+                        self.tail.home,{sid:self.targets.alias(sid) for sid in live_targets},
+                        self.tail.reducer,compaction_health)
+                    batch.extend(changes)
                 if time.monotonic()-self.last_name_scan>=3:
                     self.last_name_scan=time.monotonic()
                     ids=self.targets.choose('names',128);names={} if self.wsl else conversation_names(self.tail.home,ids)
@@ -173,7 +186,7 @@ class ActivityThread(QThread):
                     from session_read_state import read_tracking_probe
                     read=read_tracking_probe(self.tail.home)
                     if self.desktop_open is False and read['state']=='available':read.update(state='degraded',code='codex_closed')
-                    values=dict(tasks=self.tail.health,completion=dict(self.tail.health),read=read,compaction=self.live_reader.health_snapshot())
+                    values=dict(tasks=self.tail.health,completion=dict(self.tail.health),read=read,compaction=compaction_health)
                     self.event.emit(dict(kind='connection_health',capabilities=values))
             except Exception:
                 self.event.emit({'kind':'monitor_error','text':'状态监听暂时不可用，稍后重试'})

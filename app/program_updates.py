@@ -32,9 +32,10 @@ def safe(root,name):
     parts=name.split('/');p=PurePosixPath(name)
     if p.is_absolute() or any(v in ('','.','..') or v[-1:] in ('.',' ') or any(ord(c)<32 for c in v) or v.split('.')[0].upper() in {'CON','PRN','AUX','NUL',*(f'COM{i}' for i in range(1,10)),*(f'LPT{i}' for i in range(1,10))} for v in parts):raise UpdateError('程序包路径无效')
     root=Path(root).absolute();target=root.joinpath(*parts)
+    from storage_locations import reparse
     for q in (target,*target.parents):
         if q==root.parent:break
-        if q.is_symlink() or q.is_junction():raise UpdateError('程序包路径不能是链接或联接')
+        if reparse(q):raise UpdateError('程序包路径不能是链接或联接')
     if not target.resolve().is_relative_to(root.resolve()):raise UpdateError('程序包路径越界')
     return target
 

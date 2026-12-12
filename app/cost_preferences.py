@@ -1,9 +1,10 @@
 """Local price overrides and display currency; accounting always remains USD."""
 import json,math,os,tempfile
 from pathlib import Path
+from storage_locations import data_dir
 _cached=None
 
-def path():return __import__('platform_paths').data_dir()/'cost-pricing.json'
+def path():return data_dir()/'cost-pricing.json'
 def defaults():return dict(currency='USD',mode='manual',fx=1.,prices={})
 def validate(value):
     result=defaults();result.update(value)

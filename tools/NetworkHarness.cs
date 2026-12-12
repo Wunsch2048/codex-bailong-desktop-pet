@@ -104,6 +104,25 @@ static class NetworkHarness {
                 var local=State("tampered");var d=Downloader(channel,archive,new List<string>());var source=d.Prepare(local,s=>{},(n,t)=>{});
                 File.WriteAllText(Path.Combine(source,"BailongEnhanced.exe"),"changed");Reject(()=>d.Prepare(local,s=>{},(n,t)=>{}));
             });
+            Run("verifiedJunctionsStageInExistingPhysicalDataDirectory",delegate {
+                var local=State("junctions");Environment.SetEnvironmentVariable("BAILONG_ISOLATED","0");
+                var records=Path.Combine(root,"moved","records");
+                var source=Downloader(channel,archive,new List<string>()).Prepare(local,s=>{},(n,t)=>{});
+                Assert(source.StartsWith(records+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase),"Staged by alias or in a different user's data");
+                Assert(File.ReadAllText(Path.Combine(records,"settings.json")).Contains("saved"),"Settings were replaced");
+                Assert(File.Exists(Path.Combine(root,"moved","program","versions","1.1.0-fixture","BailongEnhanced.exe")),"Existing program was changed");
+                Environment.SetEnvironmentVariable("BAILONG_ISOLATED","1");
+                Reject(()=>ProgramPatchBootstrap.CheckedDataRoot(local,"1.2.1"));
+            });
+            Run("unverifiedOrNestedJunctionsAreRejectedBeforeWriting",delegate {
+                var local=State("unverified");Environment.SetEnvironmentVariable("BAILONG_ISOLATED","0");
+                Reject(()=>ProgramPatchBootstrap.CheckedDataRoot(local,"1.2.1"));
+                local=State("unsafe");Environment.SetEnvironmentVariable("BAILONG_ISOLATED","0");
+                var calls=new List<string>();
+                Reject(()=>Downloader(channel,archive,calls).Prepare(local,s=>{},(n,t)=>{}));
+                Assert(calls.Count==1,"Downloaded into a linked cache");
+                Assert(Directory.GetFileSystemEntries(Path.Combine(root,"unsafe-downloads")).Length==0,"Wrote beyond the application data root");
+            });
             Run("noEmbeddedProgramResource",delegate {
                 foreach(var name in typeof(NetworkHarness).Assembly.GetManifestResourceNames()) Assert(name!="Bailong.Program","Old program embedded");
             });

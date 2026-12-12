@@ -63,7 +63,8 @@ class TokenUsageIndex:
         return result
 
     def connect(self):
-        db=sqlite3.connect(self.path,timeout=5)
+        from index_maintenance import sqlite_path
+        db=sqlite3.connect(sqlite_path(self.path),timeout=5)
         db.execute('CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, offset INTEGER, highwater INTEGER)')
         db.execute('CREATE TABLE IF NOT EXISTS usage (fingerprint TEXT PRIMARY KEY, stamp REAL, tokens INTEGER)')
         db.execute('CREATE INDEX IF NOT EXISTS usage_stamp ON usage(stamp)')
@@ -82,10 +83,12 @@ class TokenUsageIndex:
     def import_legacy(self,db):
         """Attribute retained history using file/session metadata; never move the old DB."""
         if __import__('codex_connection').is_wsl_source(self.home):return True
-        if not self.legacy_path.is_file():return True
+        from index_maintenance import sqlite_path
         savepoint=False
         try:
-            with closing(sqlite3.connect(self.legacy_path.resolve().as_uri()+'?mode=ro',uri=True,timeout=0.5)) as old:
+            legacy=sqlite_path(self.legacy_path)
+            if not legacy.is_file():return True
+            with closing(sqlite3.connect(legacy.resolve().as_uri()+'?mode=ro',uri=True,timeout=0.5)) as old:
                 columns=[r[1] for r in old.execute('PRAGMA table_info(files)')]
                 if not {'path','session'}<=set(columns):return True
                 db.execute('SAVEPOINT legacy_copy');savepoint=True

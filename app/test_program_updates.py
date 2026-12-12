@@ -13,7 +13,7 @@ from test_app_updates import Response,payload
 
 class ProgramUpdateTests(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name);self.source=self.root/'new';self.old=self.root/'old';self.cache=self.root/'data/updates'
+        self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name).resolve();self.source=self.root/'new';self.old=self.root/'old';self.cache=self.root/'data/updates'
         self.media={'idle.webp':b'light-asset-content','素材清单.json':b'{"fixture":true}'}
         from test_material_publication import fixture_catalog
         self.catalog=fixture_catalog(self.media);self.light=self.catalog['tiers']['light']

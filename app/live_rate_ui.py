@@ -232,16 +232,18 @@ class LiveRateCard(QWidget):
             # GUI transaction. Confirm visibility after that transaction instead
             # of destroying the hover lifetime on its temporary Hide event.
             QTimer.singleShot(0,self,self._confirm_hidden)
-        if not self.roll.rebuilding:self.roll.snap()
+        if not self.roll.rebuilding and not self.roll.on_surface:self.roll.snap()
         self.expiry.stop();self.alpha=1.;super().hideEvent(event)
     def _confirm_hidden(self):
         if not self._hold_hover_layout and not self._rebuilding and not self.isVisible():
             self._hide_hint()
     def paintEvent(self,event):
+        self.paint_footer(QPainter(self))
+    def paint_footer(self,p):
         expanded=getattr(self,'expanded',False);height=self.height();margin=7 if expanded else 6
-        p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing);p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(theme_color('#f5f2f7' if expanded else '#e8def0')))
+        p.setRenderHint(QPainter.RenderHint.Antialiasing);p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(theme_color('#f5f2f7' if expanded else '#e8def0')))
         p.drawPath(status_footer_path(QRectF(self.rect()),side=-1,alignment=0. if expanded else 1.))
-        p.setFont(font(11 if expanded else 10));p.setPen(theme_color(MUTED));p.drawText(QRectF(margin,0,22,height),Qt.AlignmentFlag.AlignVCenter,'实时')
+        p.setFont(font(11 if expanded else 10));p.setPen(theme_color(MUTED));p.drawText(QRectF(margin,0,22,height),Qt.AlignmentFlag.AlignVCenter,self._rate_label())
         if expanded:
             from typography import ui_font
             p.setFont(ui_font(10))

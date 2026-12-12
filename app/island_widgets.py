@@ -34,15 +34,17 @@ def selected_quota(windows,now=None):
     return chosen
 
 def short_status(icon):
-    if getattr(icon,'session_summary',''):return icon.session_summary
-    visual=icon.visual()
-    if visual=='attention':return '已完成，仍有任务' if icon.is_busy() else '已完成'
-    if visual=='complete':return '已确认' if icon.is_busy() else '已完成'
-    if visual=='busy':return {'thinking':'思考中','responding':'回复中'}.get(icon.state,'执行中')
-    if visual=='waiting':return '待操作'
-    if visual=='paused':return '已中断'
-    if visual=='warning':return '已中断' if icon.state=='interrupted' else '未连接'
-    return '待命'
+    from completion_badge import compact_count
+    key=icon.glyph_key()
+    count=compact_count(len(icon.unread))
+    if key=='done':return f'{count} 条待查看'
+    base={'think':'思考中','work':'执行中','reply':'回复中','other':'等待协作',
+          'pause':'已中断','offline':'未连接','idle':'待命'}.get(key)
+    if key=='ask':base=icon.request_text().replace('待你','待')
+    if icon.unread:return f'{base}  ✓{count}'
+    if key not in ('ask','pause','offline','other') and icon.session_summary:
+        return icon.session_summary
+    return base
 
 class IslandCaption(QLabel):
     """One clipped text viewport; semantic text is always the latest status."""

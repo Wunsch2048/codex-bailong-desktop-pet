@@ -8,14 +8,12 @@ from session_read_state import session_id,non_user_sessions
 from PySide6.QtCore import Qt,QTimer,Signal
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QWidget
-from status_motion import GlyphMotion,busy_ring_centers,BUSY_RING_RADIUS,BUSY_RING_STROKE,BUSY_BREATH_SECONDS,MORPH_SECONDS
-from status_paint import paint_liquid_glyph
+from status_ribbon import RibbonMotion,paint_ribbon
 
 ACTIVE={'thinking','working','responding'}
 
 class StatusIndicator(QWidget):
     changed=Signal()
-    ATTENTION_SECONDS=1.8
     def __init__(self,parent=None,clock=None):
         super().__init__(parent)
         self.setObjectName('codex_status_indicator');self.setFixedSize(16,16)
@@ -26,13 +24,14 @@ class StatusIndicator(QWidget):
         self.island=False;self._last_signature=None
         self.completion_times={};self.session_summary=''
         self._hidden_at=self.clock();self._motion_offset=0.;self._motion_holds={'hidden'}
-        self.motion=GlyphMotion(self._motion_now())
+        self.motion=RibbonMotion(self._motion_now())
+        self.roster=None;self.waiting_reason='';self.collaborating=False
         self._tick_at=None;self._paint_at=None
         # Retain ~19 seconds at the fast cadence, spanning the 10-second
         # runtime snapshot interval so a periodic pause cannot fall between samples.
         self._tick_gaps=deque(maxlen=1200);self._paint_gaps=deque(maxlen=1200);self._paint_costs=deque(maxlen=300)
         self.timer=QTimer(self);self.timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self.timer.setInterval(33);self.timer.timeout.connect(self._tick)
+        self.timer.setInterval(16);self.timer.timeout.connect(self._tick)
         self._sync()
 
     def is_busy(self):return self.state in ACTIVE or self.active>0
@@ -70,11 +69,18 @@ class StatusIndicator(QWidget):
             except OSError:pass
 
     def acknowledge(self,session=None):
-        before=len(self.unread)
-        self.unread=[] if session is None else [key for key in self.unread if key[0]!=session_id(session)]
-        if len(self.unread)==before:return False
-        self.completed=True;self.acknowledged_at=self.clock()
-        if not self.unread:self.completed_at=None
+        sid=session_id(session) if session is not None else None
+        return self.acknowledge_keys(k for k in self.unread if sid is None or k[0]==sid)
+
+    def acknowledge_keys(self,keys):
+        # A new completion arriving during a click must remain unread.
+        keys=set(keys)
+        if not keys.intersection(self.unread):return False
+        self.unread=[k for k in self.unread if k not in keys]
+        self.acknowledged_at=self.clock()
+        if not self.unread:
+            self.completed_at=None;self.completed=False
+            if self.state=='complete':self.state='idle'
         self._save();self._sync();self.update();return True
 
     def exclude_sessions(self,ids):
@@ -89,8 +95,6 @@ class StatusIndicator(QWidget):
         if not self.unread:self.completed_at=None
         self._save();self._sync();self.update();return True
 
-    def shaking(self,now=None):
-        return bool(self.unread) and self.completed_at is not None and self.motion.shaking(self._motion_now(now))
     def acknowledge_seen(self,keys):
         seen={(session_id(s),str(t)) for s,t in keys}
         before=len(self.unread)
@@ -101,15 +105,13 @@ class StatusIndicator(QWidget):
         if not self.is_busy() and self.state=='complete':self.state='idle'
         self._save();self._sync();self.update();return True
 
-    def ack_flash(self,now=None):
-        now=self.clock() if now is None else now
-        return self.acknowledged_at is not None and now-self.acknowledged_at<1.
-
     def observe(self,event):
         self._retire_resumed_notice(event)
         if event.get('user_message') and event.get('session'):self.acknowledge(event['session'])
         was_busy=self.is_busy()
         self.state=event.get('state','idle')
+        self.waiting_reason=event.get('waiting_reason','') if self.state=='waiting' else ''
+        self.collaborating=self.state=='working' and event.get('display')=='正在等待其他聊天'
         count=event.get('active',0)
         self.active=max(0,count) if isinstance(count,(int,float)) else 0
         count=event.get('waiting',0)
@@ -151,57 +153,83 @@ class StatusIndicator(QWidget):
         # Retain other running tasks, then reconcile with that status event.
         self.active=max(0,self.active-1)
         self.state='working' if self.active else 'complete'
+        # The receipt precedes the roster write on the desktop path. Avoid
+        # inserting a synthetic "work" frame before the next aggregate event.
+        self.collaborating=False
+        if self.active==1:
+            left=[v for v in self._sessions(ACTIVE) if v['session']!=key[0]]
+            if len(left)==1:
+                self.state=left[0]['state']
+                self.collaborating=self.state=='working' and left[0]['text']=='正在等待其他聊天'
+                self.waiting_reason=left[0].get('waiting_reason','')
         self.completed=True;self.completed_at=self.clock()
         self._save()
-        already_attention=self.motion.state=='attention'
-        self._sync()
-        if already_attention and (self.isVisible() or 'surface' in self._motion_holds):self.motion.notify_again(self._motion_now());self._sync()
-        self.update();return True
+        self._sync();self.update();return True
+
+    def _sessions(self,states):
+        if self.roster is None:return []
+        return [v for v in self.roster.items.values() if v['state'] in states]
+
+    def request_text(self):
+        reasons={v.get('waiting_reason','') for v in self._sessions({'waiting'})}
+        if self.state=='waiting':reasons.add(self.waiting_reason)
+        return '待你确认' if reasons=={'approval'} else '待你输入' if reasons=={'input'} else '待你操作'
+
+    def glyph_key(self):
+        # The most recent event can be a *different* session finishing.
+        # The aggregate counts are authoritative. A held short label such as
+        # "已等待聊天" is never evidence of a present wait or a user prompt.
+        if self.state=='waiting' or self.waiting>0:return 'ask'
+        if self.is_busy():
+            active=self._sessions(ACTIVE)
+            if self.active>1:
+                if len(active)==self.active and all(v['text']=='正在等待其他聊天' for v in active):return 'other'
+                return 'work'
+            state=self.state
+            if state not in ACTIVE and len(active)==1:
+                state=active[0]['state']
+                if active[0]['text']=='正在等待其他聊天':return 'other'
+            elif state=='working' and self.collaborating:return 'other'
+            return {'thinking':'think','responding':'reply'}.get(state,'work')
+        if self.state=='offline':return 'offline'
+        if self.state=='interrupted':return 'pause'
+        return 'done' if self.unread else 'idle'
 
     def visual(self,now=None):
-        now=self.clock() if now is None else now
-        if self.unread:return 'attention'
-        if self.ack_flash(now):return 'complete'
-        if self.state=='waiting' or self.waiting>0:return 'waiting'
-        if self.is_busy():return 'busy'
-        if self.state=='interrupted':return 'paused'
-        if self.state=='offline':return 'warning'
-        if self.completed or self.state=='complete':return 'complete'
-        return 'idle'
+        return {'ask':'waiting','done':'attention','offline':'warning','pause':'paused',
+                'idle':'idle'}.get(self.glyph_key(),'busy')
 
     def _sync(self):
-        visual=self.visual()
-        self.motion.set_state(visual,self._motion_now(),animate=self.isVisible() or 'surface' in self._motion_holds)
-        signature=(visual,self.state,self.active,self.waiting,len(self.unread))
+        key=self.glyph_key()
+        from settings_controls import motion_enabled
+        self.motion.set_state(key,self._motion_now(),animate=motion_enabled() and
+                              (self.isVisible() or 'surface' in self._motion_holds))
+        request=self.request_text() if key=='ask' else ''
+        signature=(key,request,self.state,self.active,self.waiting,len(self.unread))
         if signature==self._last_signature:
             self._sync_timer();return
-        labels={'attention':'Codex 任务完成 · 点击确认已读，或在对应对话中回复','busy':'Codex 正在执行任务','waiting':'Codex 等待你输入或确认操作','paused':'Codex 任务已中断','warning':'Codex 未连接或监听异常','complete':'Codex 任务已完成 · 已确认','idle':'Codex 待命'}
-        text=labels[visual]
-        if visual=='attention' and len(self.unread)>1:text+=f'\n{len(self.unread)} 条完成提醒待确认'
-        if visual=='attention' and self.is_busy():text+='，还有任务正在执行'
-        if self.toolTip()!=text:self.setToolTip(text);self.setAccessibleName(text)
-        self.setCursor(Qt.CursorShape.PointingHandCursor if self.unread else Qt.CursorShape.ArrowCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus if self.unread else Qt.FocusPolicy.NoFocus)
+        labels={'done':'任务已完成','work':'正在执行任务','think':'正在思考','reply':'正在回复',
+                'ask':request,'other':'等待其他会话，无需你操作','pause':'任务已中断',
+                'offline':'未连接或监听异常','idle':'待命'}
+        text='Codex '+labels[key]
+        if self.unread:text+=f'\n{len(self.unread)} 条完成提醒待查看'
+        self.setToolTip(text);self.setAccessibleName(text.replace('\n','，'))
         self._sync_timer()
         self._last_signature=signature;self.changed.emit()
 
     def _sync_timer(self):
         from settings_controls import motion_enabled
-        now=self._motion_now()
-        morphing=self.motion.started is not None and now-self.motion.started<MORPH_SECONDS
-        fast=self.motion.state=='busy' or morphing or self.motion.shaking(now) or self.ack_flash()
-        interval=16 if fast else 33
-        if self.timer.interval()!=interval:
-            self.timer.setInterval(interval)
-            self._tick_at=None;self._paint_at=None;self._tick_gaps.clear();self._paint_gaps.clear()
-        running=motion_enabled() and self.isVisible() and not self._motion_holds and (self.motion.moving(now) or self.ack_flash())
+        running=motion_enabled() and self.isVisible() and not self._motion_holds and self.motion.moving(self._motion_now())
         if running and not self.timer.isActive():self.timer.start()
         elif not running:
             self.timer.stop();self._tick_at=None;self._paint_at=None
 
     def set_island(self,value):self.island=value;self.update()
 
-    def motion_policy_changed(self):self._sync_timer();self.update()
+    def motion_policy_changed(self):
+        from settings_controls import motion_enabled
+        if not motion_enabled():self.motion.settle()
+        self._sync_timer();self.update()
 
     def _motion_now(self,now=None):
         now=self.clock() if now is None else now
@@ -222,10 +250,7 @@ class StatusIndicator(QWidget):
         now=time.perf_counter()
         if self._tick_at is not None:self._tick_gaps.append((now-self._tick_at)*1000)
         self._tick_at=now
-        # Only the acknowledgement deadline can change the semantic state
-        # without an incoming event. Ordinary frames must not reset UI props.
-        if self.motion.state!=self.visual():self._sync()
-        else:self._sync_timer()
+        self._sync_timer()
         if self.updatesEnabled():self.update()
 
     def timing_snapshot(self):
@@ -240,21 +265,12 @@ class StatusIndicator(QWidget):
                     displayFpsMeasured=False)
 
     def showEvent(self,event):
-        now=self.clock()
-        if 'surface' not in self._motion_holds and self.completed_at is not None and now-self.completed_at>=self.ATTENTION_SECONDS:self.motion.settle()
+        if 'surface' not in self._motion_holds and self._hidden_at is not None and self.clock()-self._hidden_at>.4:
+            self.motion.settle()
         super().showEvent(event);self.resume_motion('hidden')
 
     def hideEvent(self,event):
         self.freeze_motion('hidden');super().hideEvent(event)
-
-    def mouseReleaseEvent(self,event):
-        if event.button()==Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
-            if self.acknowledge():event.accept();return
-        super().mouseReleaseEvent(event)
-
-    def keyPressEvent(self,event):
-        if event.key() in (Qt.Key.Key_Space,Qt.Key.Key_Return,Qt.Key.Key_Enter) and self.acknowledge():event.accept();return
-        super().keyPressEvent(event)
 
     def paintEvent(self,event):
         started=time.perf_counter()
@@ -263,6 +279,6 @@ class StatusIndicator(QWidget):
         self._paint_at=started if animating else None
         p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
         from settings_controls import motion_enabled
-        pose=self.motion.sample(self._motion_now()) if motion_enabled() else self.motion.steady(self.motion.since)
-        paint_liquid_glyph(p,pose,self.island)
+        pose=self.motion.sample(self._motion_now(),still=not motion_enabled())
+        paint_ribbon(p,pose,island=self.island)
         p.end();self._paint_costs.append((time.perf_counter()-started)*1000)

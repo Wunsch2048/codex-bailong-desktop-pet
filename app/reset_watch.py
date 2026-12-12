@@ -103,8 +103,19 @@ class LocalResetEvidence:
         if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or not 0<=value<=100:return
         stamp=epoch(window.get('resetsAt'))
         if isinstance(old,dict) and observed<=old.get('observed',0):return
-        current=dict(name=window['name'],remaining=value,reset=stamp,observed=observed,plan=window.get('plan',''))
-        if isinstance(old,dict) and old.get('name')==window['name']:
+        current=dict(name=window['name'],remaining=value,reset=stamp,observed=observed,
+                     plan=str(window.get('plan') or '').strip().lower()[:40])
+        same_window=isinstance(old,dict) and old.get('name')==window['name']
+        previous_plan=str(old.get('plan') or '').strip().lower()[:40] if isinstance(old,dict) else ''
+        if not current['plan']:current['plan']=previous_plan
+        if previous_plan and current['plan']!=previous_plan:
+            # A different subscription is a new observation baseline, not
+            # evidence of a refill or of a public reset having been applied.
+            self.state.pop('reset',None)
+            # A plan switch is account-wide, even if this sample has only a
+            # five-hour window. The weekly reader must not backdate it.
+            self.state['switch']=dict(observed=observed,window='一周',plan=current['plan'])
+        elif same_window:
             increase=value-old.get('remaining',value)
             advanced=stamp and old.get('reset') and stamp>old['reset']+60
             refilled=value>=99 and increase>=10
@@ -120,7 +131,8 @@ class LocalResetEvidence:
                 (not old.get('plan') or old['plan']==current['plan']) and
                 capacity_doubled(old.get('remaining',value),value,current['plan']))
             if not expanded and (rolled or increase>1 and (advanced or refilled or announced_refill)):
-                self.state['reset']=dict(observed=observed,window=window['name'],remaining=value,
+                if window['name']=='一周':self.state.pop('switch',None)
+                self.state['reset']=dict(observed=observed,window=window['name'],remaining=value,plan=current['plan'],
                     kind='natural' if rolled else 'extra')
         self.state['window']=current
         from desktop_core import atomic_json

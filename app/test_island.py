@@ -98,7 +98,7 @@ class ModeTests(unittest.TestCase):
         choices=[];self.b.modeChanged.connect(choices.append);self.b.set_mode('mini');self.finish()
         self.b.task_updated(dict(state='working'));self.assertTrue(self.b.is_island());self.assertEqual(choices,['mini'])
         self.b.status_indicator.observe(dict(state='working',active=1));self.assertEqual(self.b.island.text.text(),'执行中')
-        self.b.status_indicator.notify_complete(dict(session='a',turn='1'));self.assertIn('已完成',self.b.island.text.text())
+        self.b.status_indicator.notify_complete(dict(session='a',turn='1'));self.assertEqual('1 条待查看',self.b.island.text.text())
         self.b.status_indicator.acknowledge();self.assertNotIn('正在检查',self.b.island.text.text())
         self.assertIsNone(self.b.findChild(QToolButton,'island_mode'))
         QTest.mouseClick(self.b.island,Qt.MouseButton.LeftButton,pos=QPoint(80,20));self.finish()

@@ -12,7 +12,7 @@ from contextlib import closing
 class LiveTodayTotal:
     def __init__(self,path):
         self.path=Path(path);self.lock=threading.RLock();self.water=OrderedDict();self.events=OrderedDict();self.base=None
-        self.generation=time.monotonic_ns();self.revision=0;self._membership=None;self._confirmed=set();self._day=None
+        self.generation=time.monotonic_ns();self.revision=0;self._membership=None;self._retired=OrderedDict();self._day=None
     def ingest(self,path,obj,historical=False):
         if not isinstance(obj,dict):return
         payload=obj.get('payload') or {}
@@ -35,6 +35,7 @@ class LiveTodayTotal:
             while len(self.water)>256:self.water.popitem(last=False)
             if historical or previous is None or total<=previous:return
             identity=json.dumps([obj['timestamp'],total,a,b],separators=(',',':'));key=hashlib.sha256(identity.encode()).hexdigest()
+            if key in self._retired:return
             self.events.setdefault(key,(stamp,total-previous))
             while len(self.events)>2048:self.events.popitem(last=False)
             self.revision+=1
@@ -48,6 +49,7 @@ class LiveTodayTotal:
         with self.lock:
             if self._day!=today:
                 self._day=today;self.revision+=1
+                self._retired.clear()
                 start=datetime.fromtimestamp(now).replace(hour=0,minute=0,second=0,microsecond=0)
                 self._day_start=start.timestamp();self._day_end=(start+timedelta(days=1)).timestamp()
             base=self.base
@@ -61,11 +63,21 @@ class LiveTodayTotal:
             if keys and signature!=self._membership:
                 try:
                     with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.03)) as db:
+                        db.execute('BEGIN')
                         confirmed=set()
                         for start in range(0,len(keys),128):
                             chunk=keys[start:start+128]
                             confirmed.update(r[0] for r in db.execute('SELECT fingerprint FROM usage WHERE rowid<=? AND stamp<=? AND fingerprint IN ('+','.join('?' for _ in chunk)+')',(base['rowid'],base['checked'],*chunk)))
-                    self._membership=signature;self._confirmed=confirmed
                 except (OSError,sqlite3.Error,ValueError):return None
-            overlay=sum(self.events[k][1] for k in keys if k not in self._confirmed)
+                # A verified delta now belongs to the ledger. A later source
+                # correction can remove its row without making it live again.
+                if confirmed:
+                    for key in keys:
+                        if key in confirmed:
+                            self.events.pop(key)
+                            self._retired[key]=None
+                    while len(self._retired)>2048:self._retired.popitem(last=False)
+                    keys=tuple(k for k in keys if k not in confirmed)
+                self._membership=(base['rowid'],base['checked'],keys)
+            overlay=sum(self.events[k][1] for k in keys)
             return dict(day=today,count=count+overlay,partial=base['partial'],generation=self.generation,revision=self.revision)

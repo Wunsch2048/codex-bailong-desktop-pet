@@ -45,7 +45,10 @@ class LocalWorkflowTests(unittest.TestCase):
         self.proof=dict(version=local.VERSION,executableSha256=local.sha(self.stage/'BailongEnhanced.exe'),tlsRuntime=dict(passed=True,**dict.fromkeys(local.TLS_ACCEPTANCE_FLAGS,True)))
         self.patch=patch.object(local,'ROOT',self.root);self.patch.start()
         receipt=self.root/'本地实装/回归验收/current-regressions.json';receipt.parent.mkdir(parents=True)
-        receipt.write_text(json.dumps(dict(passed=True,scope='full',expectedModules=['test_local_workflow','test_release_retention','test_release_version'],modules=3,tests=1,sourceHashes=local.source_hashes())),encoding='utf-8')
+        modules=local.expected_tests()
+        receipt.write_text(json.dumps(dict(passed=True,scope='full',expectedModules=modules,phase='current',modules=3,tests=3,
+            sourceHashes=local.source_hashes(),sourceUnchangedDuringTests=True,installationManifestUnchanged=True,
+            records=[dict(module=m,returncode=0,tests=1) for m in modules])),encoding='utf-8')
     def tearDown(self):self.patch.stop();self.tmp.cleanup()
     def test_acceptance_only_allows_a_matching_same_screen_activity_home_move(self):
         home=dict(screen='screen',rx=.2,ry=.3);new=dict(screen='screen',rx=.6,ry=.7)
@@ -62,7 +65,7 @@ class LocalWorkflowTests(unittest.TestCase):
         with patch('PySide6.QtCore.QLockFile',return_value=lock),patch('installer.DATA',self.root/'user-data'),patch('installer.startup_preference',return_value=False),patch('directory_deploy.deploy_directory',return_value=result) as deploy,patch.object(local,'verify_installed',return_value=dict(passed=True)) as verify:
             self.assertEqual(local.install_verified(self.proof,self.stage),0)
         deploy.assert_called_once_with(self.stage,False);verify.assert_called_once_with(result);lock.unlock.assert_called_once()
-        report=local.read(self.root/'本地实装/最终验收.json');self.assertEqual(report['regression']['tests'],1)
+        report=local.read(self.root/'本地实装/最终验收.json');self.assertEqual(report['regression']['tests'],3)
     def test_existing_same_version_package_does_not_fail_after_deploy(self):
         (self.root/'release'/('old-'+local.VERSION+'.zip')).write_bytes(b'previous')
         lock=Mock();lock.tryLock.return_value=True
@@ -91,6 +94,8 @@ class LocalWorkflowTests(unittest.TestCase):
         build.assert_not_called();install.assert_not_called()
     def test_default_build_calls_application_only_and_preserves_verified_handoff(self):
         plan=local.validation_plan(['test_local_workflow'])
+        path=self.root/'本地实装/回归验收/current-regressions.json';value=local.read(path)
+        local.atomic(path,dict(value,scope='targeted',modules=1,tests=1,records=value['records'][:1]))
         with patch.object(local.subprocess,'run') as run,patch.object(local,'verify_code',return_value=dict(passed=True)),patch.object(local,'verify_tls_runtime',return_value=self.proof['tlsRuntime']) as tls,patch.object(local,'native_matrix',return_value=[]) as native,patch.object(local,'snapshot_source',return_value=self.root/'snapshot'),patch.object(local,'install_verified',return_value=0) as deploy:
             self.assertEqual(local.build_and_deploy(SimpleNamespace(build_only=False,validation=plan)),0)
         tls.assert_not_called();native.assert_not_called()
@@ -101,7 +106,7 @@ class LocalWorkflowTests(unittest.TestCase):
     def test_targeted_scope_can_deploy_only_with_the_matching_plan_and_sources(self):
         plan=local.validation_plan(['test_local_workflow'])
         receipt=local.read(self.root/'本地实装/回归验收/current-regressions.json')
-        receipt.update(scope='targeted',modules=1,records=[dict(module='test_local_workflow',returncode=0,tests=1)])
+        receipt.update(scope='targeted',modules=1,tests=1,records=[dict(module='test_local_workflow',returncode=0,tests=1)])
         self.assertEqual(local.validate_regression(receipt,plan),plan)
         with self.assertRaises(ValueError):local.validate_regression(receipt)
         with self.assertRaises(ValueError):local.validate_regression(receipt,local.validation_plan(['test_release_version']))
@@ -117,6 +122,73 @@ class LocalWorkflowTests(unittest.TestCase):
     def test_release_gate_rejects_a_stale_receipt(self):
         with patch.object(local,'validate_regression') as validate:
             local.require_release_regression();validate.assert_called_once()
+    def test_full_gate_checks_individual_results_and_guard_flags(self):
+        receipt=local.read(self.root/'本地实装/回归验收/current-regressions.json')
+        for change in [dict(sourceUnchangedDuringTests=False),dict(installationManifestUnchanged=False),
+                       dict(tests=4),dict(records=[]),dict(records=receipt['records'][:1]*3)]:
+            with self.assertRaises(ValueError):local.validate_regression(dict(receipt,**change))
+        for change in [dict(returncode='timeout'),dict(returncode=False),dict(tests=0),dict(tests=True)]:
+            bad=copy.deepcopy(receipt);bad['records'][0].update(change)
+            with self.assertRaises(ValueError):local.validate_regression(bad)
+
+    def test_checkpoint_validates_identity_log_and_only_keeps_successes(self):
+        import quality_check as qa
+        log=self.root/'log';log.write_text('OK')
+        row=dict(module='demo',tests=3,returncode=0,logSha256=local.sha(log))
+        logs={'demo':log};rows={'demo':row}
+        checkpoint=dict(key='candidate',records=rows,checksum=qa.digest(['candidate',rows]))
+        self.assertEqual(qa.reusable(checkpoint,'candidate',logs),rows)
+        self.assertFalse(qa.reusable(checkpoint,'other',logs))
+        row['tests']=9
+        self.assertFalse(qa.reusable(checkpoint,'candidate',logs))
+        row['tests']=3;log.write_text('changed')
+        self.assertFalse(qa.reusable(checkpoint,'candidate',logs))
+
+    def test_uncaught_qt_exception_fails_an_otherwise_green_suite(self):
+        import quality_check as qa
+        module=self.root/'test_synthetic.py';log=self.root/'log'
+        module.write_text("import unittest\nfrom PySide6.QtCore import QObject,Signal\nclass S(QObject): sig=Signal()\n"
+                          "class T(unittest.TestCase):\n def test_slot(self):\n  s=S();s.sig.connect(lambda:1/0);s.sig.emit()\n")
+        row=qa.run(module,log)
+        self.assertEqual(row['tests'],1);self.assertNotEqual(row['returncode'],0)
+        self.assertIn('ZeroDivisionError',log.read_text())
+
+    def test_resume_cli_is_explicit(self):
+        lock=Mock();lock.tryLock.return_value=True
+        with patch('PySide6.QtCore.QLockFile',return_value=lock),patch.object(local.subprocess,'run') as run,patch.object(local,'build_and_deploy',return_value=0):
+            local.main(['--build-only','--resume-check','--tests','test_local_workflow'])
+        self.assertEqual(run.call_args.args[0][2:],['current','--resume-check','test_local_workflow'])
+
+    def test_resume_retries_failure_preserves_log_and_rejects_changed_guard(self):
+        import quality_check as qa
+        for name in ('test_one','test_two'):(self.root/'app'/f'{name}.py').write_text('')
+        called=[]
+        def fake(path,log):
+            called.append(path.stem)
+            failed=path.stem=='test_two' and called.count('test_two')==1
+            log.write_text('failure' if failed else 'success')
+            return dict(module=path.stem,returncode=int(failed),tests=1,logSha256=local.sha(log))
+        with patch.object(qa,'ROOT',self.root),patch.object(qa,'install_root',return_value=self.root),patch.object(qa,'run',side_effect=fake),patch('builtins.print'):
+            args=['current','test_one','test_two']
+            self.assertEqual(qa.main(args),1)
+            self.assertEqual(qa.main(args+['--resume-check']),0)
+            self.assertEqual(len(called),3);self.assertEqual(called[-1],'test_two')
+            folder=self.root/'本地实装/回归验收'
+            self.assertEqual(next(folder.glob('*failed*.log')).read_text(),'failure')
+            (self.root/'installations.json').write_text('{}')
+            self.assertEqual(qa.main(args+['--resume-check']),0)
+            self.assertEqual(len(called),5)
+            self.assertEqual(qa.main(args),0);self.assertEqual(len(called),7)
+
+    def test_module_timeout_is_never_a_success(self):
+        import quality_check as qa,subprocess
+        process=Mock();process.communicate.side_effect=[subprocess.TimeoutExpired('child',75),(b'BAILONG_TEST_COUNT 2\n',None)]
+        process.poll.return_value=None
+        with patch('subprocess.Popen',return_value=process),patch('psutil.Process') as owner:
+            owner.return_value.children.return_value=[]
+            row=qa.run(self.root/'test_fixture.py',self.root/'timeout.log')
+        process.kill.assert_called_once()
+        self.assertEqual(row['returncode'],'timeout');self.assertFalse(local.valid_result(row))
     def test_local_command_runs_only_declared_modules(self):
         lock=Mock();lock.tryLock.return_value=True
         with patch('PySide6.QtCore.QLockFile',return_value=lock),patch.object(local.subprocess,'run') as run,patch.object(local,'build_and_deploy',return_value=0) as build:

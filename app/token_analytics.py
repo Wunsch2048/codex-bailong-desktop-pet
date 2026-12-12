@@ -9,6 +9,13 @@ def migrate(db):
     from quota_workload import migrate as workload_migrate
     workload_migrate(db)
     db.execute('CREATE TABLE IF NOT EXISTS token_segment_repairs (path TEXT PRIMARY KEY, offset INTEGER NOT NULL, skipping INTEGER NOT NULL DEFAULT 0)')
+    db.execute('''CREATE TABLE IF NOT EXISTS token_sources (
+        id INTEGER PRIMARY KEY, path TEXT UNIQUE, signature TEXT, rebuilding INTEGER)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS token_members (
+        source INTEGER, kind INTEGER, event TEXT, PRIMARY KEY(source,kind,event))''')
+    db.execute('CREATE INDEX IF NOT EXISTS token_event_owners ON token_members(kind,event)')
+    db.execute('''CREATE TABLE IF NOT EXISTS token_pending (
+        source INTEGER, kind INTEGER, event TEXT, data TEXT, PRIMARY KEY(source,kind,event))''')
     if db.execute('PRAGMA user_version').fetchone()[0]>=2:return
     existing={r[1] for r in db.execute('PRAGMA table_info(usage)')}
     for name,kind in [('session','TEXT DEFAULT ""'),('model',f'TEXT DEFAULT "{UNKNOWN}"'),('input_tokens','INTEGER'),('output_tokens','INTEGER'),('known','INTEGER DEFAULT 0')]:
@@ -53,6 +60,19 @@ def initial_delta(info,total,a,b):
     if di is None or do is None or di+do!=delta or a is None or b is None or di>a or do>b:
         return delta,None,None,None
     return delta,di,do,cached if cached is not None and cached<=di else None
+
+
+def proven_fork_start(info,total,a,b,created,stamp):
+    """A new child can report its own usage as both total and last.
+
+    A copied counter, a missing creation time, or a partial breakdown is
+    insufficient evidence. Never charge the parent's baseline to the child.
+    """
+    if created is None or stamp<created or not total:return False
+    delta,di,do,cached=initial_delta(info,total,a,b)
+    cumulative=info.get('total_token_usage') or {}
+    return (delta==total and di is not None and (di,do)==(a,b)
+            and cached is not None and cached==counter(cumulative.get('cached_input_tokens')))
 
 
 def usage_fingerprint(obj,total,usage):
@@ -103,17 +123,196 @@ def repair_segment(db,path,key,limit,stop):
     db.execute('INSERT OR REPLACE INTO token_segment_repairs VALUES (?,?,?)',(key,offset,int(skipping)))
 
 
+def _signature(stat):
+    return [getattr(stat,k,None) for k in ('st_dev','st_ino','st_size','st_mtime_ns')]
+
+
+def _edge_digest(path,end):
+    # Compare the old boundary, not the new EOF of an append.
+    with path.open('rb') as stream:
+        head=stream.read(min(end,4096))
+        stream.seek(max(0,end-4096))
+        return hashlib.sha256(head+stream.read(min(end,4096))).hexdigest()
+
+
+def _publish(db,source,kind,event,fields):
+    db.execute('INSERT OR IGNORE INTO token_members VALUES(?,?,?)',(source,kind,event))
+    if kind==1:
+        db.execute('INSERT OR IGNORE INTO messages VALUES (?,?,?,?)',(event,*fields))
+        return
+    stamp,delta,sid,model,di,do,known,cached,speed,effort=fields
+    db.execute('''INSERT INTO usage (fingerprint,stamp,tokens,session,model,input_tokens,output_tokens,known) VALUES (?,?,?,?,?,?,?,?)
+        ON CONFLICT(fingerprint) DO UPDATE SET session=CASE WHEN usage.session='' THEN excluded.session ELSE usage.session END,
+        model=CASE WHEN usage.model=? THEN excluded.model ELSE usage.model END,
+        input_tokens=CASE WHEN usage.known=0 AND usage.tokens=excluded.tokens THEN excluded.input_tokens ELSE usage.input_tokens END,
+        output_tokens=CASE WHEN usage.known=0 AND usage.tokens=excluded.tokens THEN excluded.output_tokens ELSE usage.output_tokens END,
+        known=CASE WHEN usage.tokens=excluded.tokens THEN MAX(usage.known,excluded.known) ELSE usage.known END''',
+        (event,stamp,delta,sid,model,di,do,known,UNKNOWN))
+    from quota_workload import store
+    store(db,event,model,delta,cached,dict(speed=speed,effort=effort))
+
+
+def _adopt_verified_index(db,path,key,source,row,stat):
+    """Reuse the verified project index for unchanged, non-forked logs.
+
+    An older installation may have many GB of logs. The cost index already
+    links each event to a file revision. Bind only matching, unambiguous
+    records. Never infer ownership of a token by session alone.
+    """
+    offset,previous,sid,model,turn,pi,po=row
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='cost_source_active'").fetchone():return
+    active=db.execute('SELECT revision,state,fingerprint,offset FROM cost_source_active WHERE path=? AND session=?',
+                      (key,sid)).fetchone()
+    if not active:return
+    revision,state,fp,boundary=active
+    from project_cost_store import same_boundary
+    try:
+        state=json.loads(state);fp=json.loads(fp)
+        if (not state.get('header_seen') or state.get('fork') or not fp.get('digest')
+                or boundary<=0 or fp['boundary']!=boundary or stat.st_size<offset
+                or (stat.st_size==fp['size'] and stat.st_mtime_ns!=fp['mtime'])
+                or not same_boundary(path,fp)):return
+        if boundary<offset:
+            # The independent project worker can lag behind the Token reader.
+            # Resume at their verified common prefix, never at a guessed delta.
+            a,b,c,total=(counter(state.get(k)) for k in ('a','b','c','water'))
+            if (None in (a,b,c,total) or a+b!=total or c>a or
+                    a>pi or b>po or total>previous or state.get('unresolved_events')):return
+            model=model_name(state.get('model')) or UNKNOWN
+            turn=str(state.get('turn') or '')[:128]
+            row=(boundary,total,sid,model,turn,a,b)
+            from quota_workload import save
+            resume=dict(cached=c,speed='',effort='',header=True)
+            # Retain the old endpoint across scan slices. The independent
+            # cost index cannot establish ownership beyond its own boundary.
+            if previous>total and previous==pi+po and not state.get('history_base'):
+                resume['legacy_tail']=[offset,previous,pi,po]
+            save(db,key,boundary,resume)
+    except (ValueError,TypeError,KeyError,AttributeError):return
+    db.execute('''INSERT OR IGNORE INTO token_members
+        SELECT ?,0,u.fingerprint FROM cost_source_events r
+        CROSS JOIN cost_revision_events e ON e.id=r.event
+        CROSS JOIN usage u ON u.stamp=e.stamp AND u.session=e.session AND u.tokens=e.tokens
+        WHERE r.path=? AND r.revision=? AND e.session=?
+        AND NOT EXISTS (SELECT 1 FROM usage t WHERE t.stamp=u.stamp AND t.session=u.session
+            AND t.tokens=u.tokens AND t.fingerprint<>u.fingerprint)''',(source,key,revision,sid))
+    if not db.execute('SELECT 1 FROM cost_source_active WHERE session=? AND path<>?',(sid,key)).fetchone():
+        db.execute('INSERT OR IGNORE INTO token_members SELECT ?,1,fingerprint FROM messages WHERE session=?',(source,sid))
+    return row
+
+
+def _invalidate_cycles(db,first):
+    if first is not None and db.execute("SELECT 1 FROM sqlite_master WHERE name='quota_cycle_snapshots'").fetchone():
+        db.execute("""DELETE FROM quota_cycle_snapshots WHERE json_valid(record)
+            AND json_extract(record,'$.end')>=?""",(first,))
+
+
+def _retire_replaced_tail(db,key,sid,obj,stamp,tail,before):
+    # The old counters and the timestamp at the exact same byte boundary
+    # must reproduce one unowned, fully known delta from this source alone.
+    _,total,a,b=tail
+    event=usage_fingerprint(obj,total,dict(input_tokens=a,output_tokens=b))
+    removed=db.execute('''DELETE FROM usage WHERE fingerprint=? AND stamp=? AND session=?
+        AND known=1 AND tokens=? AND input_tokens=? AND output_tokens=?
+        AND NOT EXISTS (SELECT 1 FROM token_members WHERE kind=0 AND event=?)
+        AND NOT EXISTS (SELECT 1 FROM files WHERE session=? AND path<>?)
+        AND NOT EXISTS (SELECT 1 FROM cost_source_active WHERE session=? AND path<>?)''',
+        (event,stamp,sid,total-before[0],a-before[1],b-before[2],event,sid,key,sid,key))
+    if removed.rowcount:
+        db.execute('DELETE FROM quota_workload_events WHERE fingerprint=?',(event,))
+        db.execute('DELETE FROM quota_speed_evidence WHERE fingerprint=?',(event,))
+        _invalidate_cycles(db,stamp)
+
+
+def _replace_source(db,source):
+    # A temporarily truncated prefix is not evidence that its suffix was
+    # revoked. Same keys with changed fields are a complete replacement.
+    old=db.execute('SELECT COUNT(*) FROM token_members WHERE source=? AND kind=0',(source,)).fetchone()[0]
+    new=db.execute('SELECT COUNT(*) FROM token_pending WHERE source=? AND kind=0',(source,)).fetchone()[0]
+    if new<old and not db.execute('''SELECT 1 FROM token_pending p WHERE p.source=? AND p.kind=0
+        AND NOT EXISTS (SELECT 1 FROM token_members m WHERE m.source=p.source
+        AND m.kind=0 AND m.event=p.event) LIMIT 1''',(source,)).fetchone():return False
+    if not new and not db.execute('SELECT 1 FROM token_pending WHERE source=? LIMIT 1',(source,)).fetchone():return False
+    earliest=db.execute('''SELECT MIN(stamp) FROM (
+        SELECT u.stamp FROM token_members m JOIN usage u ON u.fingerprint=m.event WHERE m.source=? AND m.kind=0
+        UNION ALL SELECT json_extract(data,'$[0]') FROM token_pending WHERE source=? AND kind=0)''',(source,source)).fetchone()[0]
+    _invalidate_cycles(db,earliest)
+    row_floor=db.execute('SELECT COALESCE(MAX(rowid),0) FROM usage').fetchone()[0]
+    for table,kind in (('quota_workload_events',0),('quota_speed_evidence',0),('usage',0),('messages',1)):
+        db.execute(f'''DELETE FROM {table} WHERE fingerprint IN (
+            SELECT m.event FROM token_members m WHERE m.source=? AND m.kind=?
+            AND NOT EXISTS (SELECT 1 FROM token_members other WHERE other.kind=m.kind
+                AND other.event=m.event AND other.source<>m.source))''',(source,kind))
+    db.execute('DELETE FROM token_members WHERE source=?',(source,))
+    # Publish in sets inside the scan savepoint. Only shared records require
+    # per-event conflict resolution. Keep old totals visible until this point.
+    db.execute('''INSERT OR IGNORE INTO messages SELECT event,json_extract(data,'$[0]'),
+        json_extract(data,'$[1]'),json_extract(data,'$[2]') FROM token_pending WHERE source=? AND kind=1''',(source,))
+    for event,raw in db.execute('''SELECT p.event,p.data FROM token_pending p JOIN usage u
+            ON u.fingerprint=p.event WHERE p.source=? AND p.kind=0''',(source,)):
+        _publish(db,source,0,event,json.loads(raw))
+    # LiveToday reconciles against the last committed rowid. A replacement
+    # must not appear in that snapshot by reusing recently removed rowids.
+    columns=','.join(f"json_extract(data,'$[{i}]')" for i in range(7))
+    db.execute(f'''INSERT OR IGNORE INTO usage(rowid,fingerprint,stamp,tokens,session,model,input_tokens,output_tokens,known)
+        SELECT ?+ROW_NUMBER() OVER (),event,{columns} FROM token_pending WHERE source=? AND kind=0''',(row_floor,source))
+    columns=','.join(f"json_extract(data,'$[{i}]')" for i in (3,1,7,8,9))
+    db.execute(f'INSERT OR IGNORE INTO quota_workload_events SELECT event,{columns} FROM token_pending WHERE source=? AND kind=0',(source,))
+    db.execute('INSERT OR IGNORE INTO token_members SELECT source,kind,event FROM token_pending WHERE source=?',(source,))
+    db.execute('DELETE FROM token_pending WHERE source=?',(source,))
+    return True
+
+
 def scan_file(index,db,path,stop):
-    key=str(path.resolve());size=path.stat().st_size
+    key=str(path.resolve());stat=path.stat()
+    old=db.execute('SELECT id,signature,rebuilding FROM token_sources WHERE path=?',(key,)).fetchone()
     row=db.execute('SELECT offset,highwater,session,model,turn,input_water,output_water FROM files WHERE path=?',(key,)).fetchone()
+    if not db.in_transaction:db.execute('BEGIN')
+    db.execute('SAVEPOINT token_read')
+    try:
+        result=_scan(index,db,path,stop,key,stat,old,row)
+    except Exception:
+        db.execute('ROLLBACK TO token_read')
+        index.format_known.pop(key,None)
+        raise
+    finally:db.execute('RELEASE token_read')
+    return result
+
+
+def _scan(index,db,path,stop,key,stat,old,row):
+    size=stat.st_size;sig=_signature(stat)
     offset,previous,sid,model,turn,pi,po=row or (0,0,path.stem,UNKNOWN,'',0,0)
     segments=index.__dict__.setdefault('continued_logs',set())
-    if size<offset:
+    if old:
+        source,raw,rebuilding=old
+        prior,edge=json.loads(raw)
+        changed=(size<offset or sig[:2]!=prior[:2] or
+            (size==offset and sig[3]!=prior[3]) or
+            ((sig!=prior or sig[3] is None) and size>=offset and _edge_digest(path,offset)!=edge))
+    else:
+        # Reuse stable non-forked offsets. Replay other logs in budgeted
+        # slices, preserving unmatched history and unavailable sources.
+        source=db.execute('INSERT INTO token_sources(path) VALUES(?)',(key,)).lastrowid
+        verified=_adopt_verified_index(db,path,key,source,row,stat) if offset else None
+        if verified:offset,previous,sid,model,turn,pi,po=verified
+        changed=bool(offset) and not verified
+        rebuilding=False
+    if changed:
+        rebuilding=bool(old)
+        db.execute('DELETE FROM token_pending WHERE source=?',(source,))
         offset,previous,sid,model,turn,pi,po=0,0,path.stem,UNKNOWN,'',0,0
         index.format_known.pop(key,None);segments.discard(key)
         db.execute('DELETE FROM token_segment_repairs WHERE path=?',(key,))
+    def record(kind,event,fields):
+        if rebuilding:
+            db.execute('INSERT OR REPLACE INTO token_pending VALUES(?,?,?,?)',
+                       (source,kind,event,json.dumps(fields,separators=(',',':'))))
+        else:_publish(db,source,kind,event,fields)
     import quota_workload as workload
-    condition=workload.resume(db,key,offset,pi)
+    condition=workload.resume(db,key,offset,pi) if offset else dict(cached=0,speed='',effort='')
+    if not old and row and row[0]:
+        if changed:condition['legacy_session']=row[2]
+        else:condition['header']=True
     # The saved offset survives a restart; the in-memory format cache does not.
     # A newly appended tail may contain only progress/completion events that
     # the token scanner deliberately skips. Validate the header independently
@@ -124,21 +323,22 @@ def scan_file(index,db,path,stop):
             if continuation(meta):segments.add(key)
             index.format_known[key]=isinstance(meta,dict) and meta.get('type') in ('session_meta','event_msg','response_item','turn_context')
         except (ValueError,UnicodeError):index.format_known[key]=False
-    if previous and key in segments:repair_segment(db,path,key,offset,stop)
-    if size==offset and row:
+    if previous and key in segments and not rebuilding:repair_segment(db,path,key,offset,stop)
+    if size==offset and old and row and not changed:
         return index.format_known[key]
     recognized=index.format_known.get(key,False)
     if not sid:sid=path.stem
     with path.open('rb') as stream:
         stream.seek(offset)
-        while not stop():
-            line=stream.readline(4*1024*1024)
+        while offset<size and not stop():
+            line=stream.readline(min(4*1024*1024,size-offset))
             from performance_metrics import METRICS
             METRICS.add('token_bytes',bytes_read=len(line))
             if not line:break
             if not line.endswith(b'\n'):
                 if len(line)<4*1024*1024:break
-                while line and not line.endswith(b'\n') and not stop():line=stream.readline(4*1024*1024)
+                while line and not line.endswith(b'\n') and not stop():
+                    line=stream.readline(min(4*1024*1024,size-stream.tell()))
                 if not line.endswith(b'\n'):break
                 offset=stream.tell();continue
             offset=stream.tell()
@@ -148,7 +348,13 @@ def scan_file(index,db,path,stop):
             if not isinstance(p,dict):continue
             if kind in ('session_meta','event_msg','response_item','turn_context'):recognized=True
             if kind=='session_meta':
-                if isinstance(p.get('id'),str):sid=p['id'][:128]
+                if condition.get('header'):continue
+                ident=p.get('id') or p.get('session_id')
+                if isinstance(ident,str) and ident:
+                    sid=ident[:128];condition['header']=True
+                if p.get('forked_from_id'):
+                    condition['fork']=True;condition['created']=stamp_of(obj)
+                    condition['parent']=str(p['forked_from_id'])[:128]
                 model=model_name(p.get('model')) or model
             elif kind=='turn_context':
                 model=model_name(p.get('model')) or model
@@ -156,6 +362,8 @@ def scan_file(index,db,path,stop):
             elif kind=='event_msg' and typ in ('task_started','turn_started'):turn=str(p.get('turn_id') or obj.get('timestamp',''))[:128]
             stamp=stamp_of(obj)
             if stamp is None:continue
+            inherited=condition.get('fork') and stamp<(condition.get('created') or 0)
+            if inherited and typ!='token_count':continue
             role=text=None
             if kind=='event_msg' and typ in ('user_message','agent_message'):
                 role='user' if typ=='user_message' else 'assistant';text=message_text(p.get('message'))
@@ -170,7 +378,7 @@ def scan_file(index,db,path,stop):
                 # Same logical message is often emitted as an event and an item.
                 identity=json.dumps([turn or obj.get('timestamp'),role,digest],separators=(',',':'))
                 fingerprint=hashlib.sha256(identity.encode()).hexdigest()
-                db.execute('INSERT OR IGNORE INTO messages VALUES (?,?,?,?)',(fingerprint,stamp,sid,role))
+                record(1,fingerprint,(stamp,sid,role))
             if kind!='event_msg' or typ!='token_count':continue
             try:
                 info=p.get('info') or {};usage=info.get('total_token_usage') or {}
@@ -182,28 +390,54 @@ def scan_file(index,db,path,stop):
             except (TypeError,AttributeError):continue
             workload.event_context(condition,model,p,info)
             first_in_segment=not previous and key in segments
+            first_in_fork=not previous and condition.get('fork') and not condition.get('baseline')
             delta=max(0,total-previous);previous=max(previous,total)
             di=max(0,a-pi) if a is not None else None;do=max(0,b-po) if b is not None else None
             if a is not None:pi=max(pi,a)
             if b is not None:po=max(po,b)
             known=di is not None and do is not None and di+do==delta
             cached=workload.observe(condition,usage,di,known)
+            if inherited:
+                condition['baseline']=True
+                continue
+            if first_in_fork and not proven_fork_start(info,total,a,b,condition.get('created'),stamp):
+                condition['baseline']=True
+                if condition.get('legacy_session')==sid and condition.get('created') and total:
+                    event=usage_fingerprint(obj,total,usage)
+                    removed=db.execute('''DELETE FROM usage WHERE fingerprint=? AND session=? AND tokens=?
+                        AND NOT EXISTS(SELECT 1 FROM token_members WHERE kind=0 AND event=?)''',(event,sid,total,event))
+                    if removed.rowcount:
+                        db.execute('DELETE FROM quota_workload_events WHERE fingerprint=?',(event,))
+                        db.execute('DELETE FROM quota_speed_evidence WHERE fingerprint=?',(event,))
+                        _invalidate_cycles(db,stamp)
+                continue
             if first_in_segment:
                 delta,di,do,cached=initial_delta(info,total,a,b)
                 known=di is not None
                 if total:
-                    correct_segment_sample(db,obj,usage,total,delta,di,do,cached)
+                    if not rebuilding:correct_segment_sample(db,obj,usage,total,delta,di,do,cached)
                     db.execute('INSERT OR REPLACE INTO token_segment_repairs VALUES (?,-1,0)',(key,))
             if not delta:continue
             fingerprint=usage_fingerprint(obj,total,usage)
-            db.execute('''INSERT INTO usage (fingerprint,stamp,tokens,session,model,input_tokens,output_tokens,known) VALUES (?,?,?,?,?,?,?,?)
-                ON CONFLICT(fingerprint) DO UPDATE SET session=CASE WHEN usage.session='' THEN excluded.session ELSE usage.session END,
-                model=CASE WHEN usage.model=? THEN excluded.model ELSE usage.model END,
-                input_tokens=CASE WHEN usage.known=0 AND usage.tokens=excluded.tokens THEN excluded.input_tokens ELSE usage.input_tokens END,
-                output_tokens=CASE WHEN usage.known=0 AND usage.tokens=excluded.tokens THEN excluded.output_tokens ELSE usage.output_tokens END,
-                known=CASE WHEN usage.tokens=excluded.tokens THEN MAX(usage.known,excluded.known) ELSE usage.known END''',
-                (fingerprint,stamp,delta,sid,model,di if known else None,do if known else None,int(known),UNKNOWN))
-            workload.store(db,fingerprint,model,delta,cached,condition)
+            if (condition.get('fork') and condition.get('created') and
+                    condition.get('legacy_session')==condition.get('parent') and not rebuilding):
+                db.execute('''UPDATE usage SET session=? WHERE fingerprint=? AND session=? AND tokens=?
+                    AND NOT EXISTS(SELECT 1 FROM token_members WHERE kind=0 AND event=? AND source<>?)''',
+                    (sid,fingerprint,condition['parent'],delta,fingerprint,source))
+            record(0,fingerprint,(stamp,delta,sid,model,di if known else None,do if known else None,
+                                   int(known),cached,condition.get('speed',''),condition.get('effort','')))
+            tail=condition.get('legacy_tail')
+            if tail and offset==tail[0] and known and not rebuilding and [total,a,b]!=tail[1:]:
+                _retire_replaced_tail(db,key,sid,obj,stamp,tail,(total-delta,a-di,b-do))
+    end_stat=_signature(path.stat())
+    if end_stat[:2]!=sig[:2] or end_stat[2]<size or (end_stat[2]==size and sig[3]!=end_stat[3]):
+        raise OSError('Token 日志读取期间已变化，稍后重试')
+    if rebuilding and offset>=size and recognized and _replace_source(db,source):
+        rebuilding=False
+    if offset>=size:condition.pop('legacy_session',None)
+    if condition.get('legacy_tail') and offset>=condition['legacy_tail'][0]:condition.pop('legacy_tail')
+    signature=json.dumps([sig,_edge_digest(path,offset)])
+    db.execute('UPDATE token_sources SET signature=?,rebuilding=? WHERE id=?',(signature,int(rebuilding),source))
     db.execute('INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?)',(key,offset,previous,sid,model,turn,pi,po))
     workload.save(db,key,offset,condition)
     index.format_known[key]=recognized

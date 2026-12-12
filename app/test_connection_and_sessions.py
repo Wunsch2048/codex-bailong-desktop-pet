@@ -59,6 +59,65 @@ class ReadReceiptTests(unittest.TestCase):
         db.close();active=active_conversations(self.home);self.assertEqual([x['session'] for x in active],['a']);self.assertEqual(active[0]['active'],1)
 
 class RosterTests(unittest.TestCase):
+    def assert_slots(self,roster,unread,expected,page,extra):
+        # The card may probe layout before rendering the same selection again.
+        for _ in range(2):
+            chosen,remaining=roster.selection(unread)
+            self.assertEqual([item['session'] for item in chosen],list(expected))
+            self.assertEqual(roster.pinned,list(expected))
+            self.assertEqual((roster.page,remaining),(page,extra))
+    def test_three_sessions_wrap_in_the_existing_two_slot_order(self):
+        r=ConversationRoster()
+        for sid in 'abc':r.observe(dict(session=sid,state='working'))
+        self.assert_slots(r,[],'ab',0,1)
+        for page,expected in ((1,'ca'),(2,'bc'),(0,'ab')):
+            r.cycle()
+            r.observe(dict(session='c',state='thinking',display='正在思考'))
+            self.assert_slots(r,[],expected,page,1)
+    def test_mixed_pages_cover_every_session_then_restore_the_priority_pair(self):
+        r=ConversationRoster()
+        unread=[('b','tb'),('a','ta')]
+        for sid,turn in unread:r.observe(dict(kind='complete',session=sid,turn=turn))
+        for sid in 'cd':r.observe(dict(session=sid,state='working'))
+        self.assert_slots(r,unread,'ac',0,2)
+        for _ in range(2):
+            r.cycle()
+            self.assert_slots(r,unread,'bd',1,2)
+            r.observe(dict(session='a',state='complete',turn='ta'))
+            r.observe(dict(kind='complete',session='b',turn='tb'))
+            self.assert_slots(r,unread,'bd',1,2)
+            r.cycle()
+            self.assert_slots(r,unread,'ac',0,2)
+        r.cycle()
+        self.assert_slots(r,unread,'bd',1,2)
+        r.observe(dict(kind='complete',session='b',turn='new'))
+        self.assert_slots(r,unread+[('b','new')],'bd',0,2)
+    def test_repeated_wait_preserves_page_but_a_new_request_returns_home(self):
+        r=ConversationRoster()
+        for sid in 'abcd':r.observe(dict(session=sid,state='working'))
+        self.assert_slots(r,[],'ab',0,2)
+        event=dict(session='c',state='waiting',turn='t1',waiting_reason='approval')
+        r.observe(event)
+        self.assert_slots(r,[],'ca',0,2)
+        r.cycle()
+        r.observe(dict(event,display='等待你的批准'))
+        self.assert_slots(r,[],'bd',1,2)
+        r.observe(dict(event,waiting_reason='input'))
+        self.assert_slots(r,[],'cb',0,2)
+        r.cycle()
+        self.assert_slots(r,[],'ad',1,2)
+        r.observe(dict(event,turn='t2',waiting_reason='input'))
+        self.assert_slots(r,[],'ca',0,2)
+    def test_return_to_two_sessions_clears_paging_without_a_hidden_reset_button(self):
+        r=ConversationRoster()
+        for sid in 'abcd':r.observe(dict(session=sid,state='working'))
+        self.assert_slots(r,[],'ab',0,2)
+        r.cycle()
+        self.assert_slots(r,[],'cd',1,2)
+        for sid in 'ab':r.observe(dict(session=sid,state='idle'))
+        self.assert_slots(r,[],'cd',0,0)
+        r.observe(dict(session='e',state='working'))
+        self.assert_slots(r,[],'cd',0,1)
     def test_unread_completion_and_running_conversation_take_one_slot_each(self):
         r=ConversationRoster()
         for sid,state in [('a','complete'),('b','working'),('c','thinking')]:r.observe(dict(session=sid,state=state,title=sid))

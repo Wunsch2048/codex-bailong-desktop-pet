@@ -41,7 +41,7 @@ class NameNavigationTests(unittest.TestCase):
 
     def test_missing_store_entry_never_launches_a_cli(self):
         result=CompletedProcess([],0,stdout='OpenAI.Codex_fake!CodexCoreCommandRunner\n')
-        with patch('codex_connection.is_wsl_source',return_value=False),patch('desktop_services.subprocess.run',return_value=result),patch('desktop_services.os.startfile') as launch:
+        with patch('codex_connection.is_wsl_source',return_value=False),patch('desktop_services.subprocess.run',return_value=result),patch('desktop_services.os.startfile') as launch,patch('desktop_services._standalone_candidates',return_value=[]):
             with self.assertRaises(OSError):open_codex()
         launch.assert_not_called()
 

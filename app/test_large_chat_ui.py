@@ -130,6 +130,71 @@ class LargeChatUiTests(unittest.TestCase):
         self.assertTrue(self.chat.session_actions.isVisible())
         self.chat.session_actions_button.click()
         self.assertFalse(self.chat.session_actions.isVisible())
+    def test_service_echo_preserves_motion_and_reverses_without_duplicating_forms(self):
+        config=copy.deepcopy(CHAT_DEFAULT);chat=self.chat;chat.chatgpt_models={'demo':'演示模型'}
+        def switch(root,source,model=None):config.update(service=source)
+        with patch('chat_window.load_chat_config',return_value=config),patch('chat_window.select_chat_service',side_effect=switch),patch('chatgpt_oauth.ChatGPTAccount.record',return_value={'subject':'demo'}),patch('settings_controls.motion_enabled',return_value=True):
+            chat.open_chat_settings();chat.page_motion.clear();APP.processEvents()
+            s=chat.settings_page;slide=s.service_slide;clock=s.service.animation
+            old_x=s.service.pill.x();old_h=s.service_group.height()
+            s.service.buttons['chatgpt'].click();clock.setCurrentTime(42)
+            self.assertEqual(clock.state(),clock.State.Running)
+            self.assertTrue(slide.isVisible())
+            self.assertTrue(s.service.buttons['chatgpt'].x()<s.service.pill.x()<old_x)
+            self.assertGreater(s.service_group.height(),old_h)
+            pose=(s.service.pill.x(),s.service_group.height())
+            outgoing=slide.after
+            s.service.buttons['custom'].click()
+            self.assertEqual((s.service.pill.x(),s.service_group.height()),pose)
+            self.assertIs(slide.before,outgoing)
+            clock.setCurrentTime(clock.duration());APP.processEvents()
+            self.assertTrue(slide.isHidden());self.assertIsNone(slide.after)
+            self.assertEqual(s.service_group.height(),old_h)
+            with patch('settings_controls.motion_enabled',return_value=False):
+                s.service.buttons['chatgpt'].click()
+                self.assertEqual(clock.state(),clock.State.Stopped)
+                self.assertTrue(slide.isHidden())
+            s.service.buttons['custom'].click();clock.setCurrentTime(50)
+            chat.return_to_chat();APP.processEvents()
+            self.assertIsNone(slide.before);self.assertIsNone(slide.after)
+            self.assertEqual(self.host.size().toTuple(),(334,386))
+
+    def test_switch_out_of_pending_authorization_never_replays_old_selection(self):
+        from types import SimpleNamespace
+        from threading import Event
+        config=copy.deepcopy(CHAT_DEFAULT);config['service']='chatgpt';chat=self.chat
+        def switch(root,source,model=None):config.update(service=source)
+        with patch('chat_window.load_chat_config',return_value=config),patch('chat_window.select_chat_service',side_effect=switch),patch('chatgpt_oauth.ChatGPTAccount.record',return_value=None),patch('settings_controls.motion_enabled',return_value=True):
+            chat.open_chat_settings();chat.page_motion.clear();APP.processEvents()
+            s=chat.settings_page
+            job=chat.account_job=SimpleNamespace(cancelled=Event())
+            chat.refresh_service_summary();APP.processEvents()
+            s.service.buttons['custom'].click()
+            self.assertTrue(job.cancelled.is_set())
+            self.assertIsNone(chat.account_job)
+            self.assertEqual(s.service.currentData(),'custom')
+            self.assertTrue(s.service_slide.isVisible())
+            s.service.animation.setCurrentTime(170);APP.processEvents()
+            self.assertTrue(s.custom.isVisible());self.assertTrue(s.account.isHidden())
+
+    def test_long_endpoint_and_model_stay_within_card_and_show_both_names(self):
+        config=copy.deepcopy(CHAT_DEFAULT)
+        config.update(active='a',providers=[dict(id='a',name='a'*112,model='b'*75,base_url='https://'+'d'*100+'.invalid/v1',timeout=90)])
+        with patch('chat_window.load_chat_config',return_value=config):
+            self.chat.refresh_service_summary();APP.processEvents()
+            label=self.chat.service_model
+            self.assertTrue(label.text().startswith('a') and label.text().endswith('b'))
+            self.assertLessEqual(label.fontMetrics().horizontalAdvance(label.text()),label.width())
+            self.assertEqual(self.chat.service_button.accessibleDescription(),'a'*112+' / '+'b'*75)
+            self.chat.open_chat_settings();APP.processEvents()
+            settings=self.chat.settings_page
+            self.assertEqual(settings.scroll.horizontalScrollBar().maximum(),0)
+            self.assertLessEqual(settings.connection.width(),settings.scroll.viewport().width())
+            self.chat.provider(from_settings=True)
+            editor=self.chat.provider_page
+            editor.advanced_toggle.setChecked(True);editor.connection_disclosure.complete();APP.processEvents()
+            self.assertEqual(editor.body_scroll.horizontalScrollBar().maximum(),0)
+            self.assertEqual(self.host.width(),334)
     def test_chat_notice_never_maps_a_window_while_waiting_to_be_parented(self):
         notice=ChatNotice('连接状态')
         self.assertFalse(notice.isVisible())

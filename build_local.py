@@ -44,17 +44,29 @@ def validation_plan(tests=None,release=False,native=False,tls=False):
     return dict(mode='release' if release else 'targeted',modules=modules,native=bool(release or native),tls=bool(release or tls))
 
 def validate_regression(regression,plan=None):
-    known=expected_tests();plan=plan or dict(mode='release',modules=known,tls=True,native=True)
+    known=expected_tests()
+    if plan is None:plan=dict(mode='release',modules=known,tls=True,native=True)
     modules=plan.get('modules',[])
-    if (not regression.get('passed') or regression.get('expectedModules')!=known
+    if (any(regression.get(k) is not True for k in ('passed','sourceUnchangedDuringTests','installationManifestUnchanged'))
+            or regression.get('expectedModules')!=known or regression.get('phase')!='current'
             or regression.get('sourceHashes')!=source_hashes()):raise ValueError('本轮检查未通过或源码已变化')
-    if not modules or set(modules)-set(known):raise ValueError('构建缺少有效检查范围')
-    if plan.get('mode')=='release':
-        if regression.get('scope')!='full' or regression.get('modules')!=len(known) or sorted(modules)!=known:raise ValueError('发布前必须完成完整回归')
-    else:
-        records=regression.get('records',[])
-        if sorted(r.get('module') for r in records)!=sorted(modules) or regression.get('modules')!=len(modules) or any(r.get('returncode')!=0 or r.get('tests',0)<=0 for r in records):raise ValueError('检查凭据与本轮指定范围不一致')
+    if (plan.get('mode') not in ('release','targeted') or not modules or len(set(modules))!=len(modules)
+            or set(modules)-set(known)):raise ValueError('构建缺少有效检查范围')
+    full=sorted(modules)==known
+    if plan['mode']=='release' and (not full or plan.get('tls') is not True or plan.get('native') is not True):
+        raise ValueError('发布前必须完成完整回归')
+    records=regression.get('records')
+    if (regression.get('scope')!=('full' if full else 'targeted') or not isinstance(records,list)
+            or type(regression.get('modules')) is not int or regression['modules']!=len(modules)
+            or not all(valid_result(r) for r in records) or sorted(r['module'] for r in records)!=sorted(modules)
+            or type(regression.get('tests')) is not int or regression['tests']!=sum(r['tests'] for r in records)):
+        raise ValueError('检查凭据与本轮指定范围不一致')
     return plan
+
+def valid_result(row):
+    return (isinstance(row,dict) and isinstance(row.get('module'),str)
+            and type(row.get('returncode')) is int and row['returncode']==0
+            and type(row.get('tests')) is int and row['tests']>0)
 
 def require_release_regression():
     validate_regression(read(ROOT/'本地实装/回归验收/current-regressions.json'))
@@ -181,9 +193,11 @@ def main(argv=None):
     args.add_argument('--deploy-verified',action='store_true',help='Deploy the exact unchanged build that already passed --build-only')
     args.add_argument('--tests',nargs='+',help='Only the test modules related to this local change')
     args.add_argument('--release-check',action='store_true',help='Full regression, TLS and four-scale checks before publishing')
+    args.add_argument('--resume-check',action='store_true',help='Reuse only matching successful modules from this candidate')
     args.add_argument('--native-check',action='store_true',help='Include native four-scale checks when affected')
     args.add_argument('--tls-check',action='store_true',help='Include frozen TLS checks when affected')
     options=args.parse_args(argv)
+    if options.resume_check and options.deploy_verified:args.error('--resume-check requires a regression run')
     if options.build_only and options.deploy_verified:args.error('choose either --build-only or --deploy-verified')
     if not options.deploy_verified:
         try:options.validation=validation_plan(options.tests,options.release_check,options.native_check,options.tls_check)
@@ -204,6 +218,7 @@ def main(argv=None):
             safe_print('运行发布完整回归…' if options.release_check else '运行本轮相关检查：'+', '.join(options.validation['modules']),flush=True)
             with (ROOT/'本地实装/回归检查.log').open('w',encoding='utf-8') as log:
                 command=[sys.executable,str(ROOT/'quality_check.py'),'current']
+                if options.resume_check:command.append('--resume-check')
                 if not options.release_check:command+=options.validation['modules']
                 subprocess.run(command,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,check=True)
             return build_and_deploy(options)
@@ -220,6 +235,7 @@ def build_and_deploy(options):
     tls=verify_tls_runtime(folder/'BailongEnhanced.exe') if plan['tls'] else dict(skipped=True,reason='本轮未涉及TLS')
     probes=native_matrix(folder/'BailongEnhanced.exe','构建') if plan['native'] else []
     snapshot=snapshot_source()
+    validate_regression(read(ROOT/'本地实装/回归验收/current-regressions.json'),plan)
     proof=dict(version=VERSION,validation=plan,executableSha256=sha(folder/'BailongEnhanced.exe'),compiledCode=code,tlsRuntime=tls,nativeMatrix=[{k:p[k] for k in ('passed','dpr','actions','sampledFrames','bodyPoints','transparentPoints','nativePressDragRelease')} for p in probes],sourceSnapshot=str(snapshot),fullInstallerGenerated=False,githubUploaded=False)
     atomic(ROOT/'本地实装/构建验收.json',proof)
     if options.build_only:return 0

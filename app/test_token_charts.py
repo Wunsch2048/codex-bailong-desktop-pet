@@ -53,6 +53,16 @@ class SeriesTests(unittest.TestCase):
         self.assertFalse(stale['available']);self.assertEqual(stale['total'],0)
 
 class ChartTests(unittest.TestCase):
+    def test_expanded_plot_baseline_clears_native_axis_text(self):
+        from PySide6.QtGui import QFontMetrics
+        from token_charts import font
+        chart=TokenChartCard({},period='day',expanded=True)
+        try:
+            for h in (70,87):
+                chart.plot.resize(160,h)
+                self.assertLess(chart.plot.chart_rect().bottom(),h-QFontMetrics(font(10)).height()-2)
+        finally:chart.close();chart.deleteLater()
+
     def test_seven_day_usage_tracks_model_breakdown_and_rate(self):
         now=datetime(2026,10,18,13,40).timestamp()
         snapshot=dict(history_days={'2026-10-17':100},report={'daily_models':[

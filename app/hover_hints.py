@@ -298,7 +298,8 @@ class HeaderHints(QObject):
     def _hint(self,widget):
         detail=widget.property('quotaComparisonHint')
         if detail:return str(widget.property('quotaComparisonTitle') or '额度对照'),str(detail)
-        return str(widget.property('headerActionHint') or '')[:4],''
+        title=str(widget.property('headerActionHint') or '')[:4]
+        return title,str(widget.property('headerActionDetail') or '') if title else ''
 
     def refresh_target(self,widget):
         if not self.target or self.target() is not widget:return

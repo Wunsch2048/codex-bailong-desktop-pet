@@ -113,9 +113,10 @@ class CyclePlot(QWidget,RasterChart,ComboChart):
         self.ensure_layers();self._resume_time=None
         self.reveal.prepare()
     def freeze_reveal(self):
-        self._resume_time=self.reveal.animation.currentTime() if self.reveal.animation.state()==QAbstractAnimation.State.Running else None
+        if self.reveal.animation.state()==QAbstractAnimation.State.Running:self._resume_time=self.reveal.animation.currentTime()
         self.reveal.stop()
     def start_reveal(self):
+        if getattr(self.window(),'chart_covered',False):return
         if not motion_enabled():self._resume_time=None;self.reveal.prepare();return
         if self._resume_time is not None and self.isVisible():
             value=self._resume_time;self._resume_time=None;self.reveal.animation.start();self.reveal.animation.setCurrentTime(value)
@@ -131,6 +132,10 @@ class CycleChoice(ChoiceCombo):
     calendar_enabled=False
     title='选择额度周期'
     def display_text(self):return self.title
+    def fitted_title(self,metrics):
+        if self.isEnabled() and metrics.horizontalAdvance(self.title)>self.width()-26:
+            return getattr(self,'short_title',self.title)
+        return self.title
     def showPopup(self):
         if self.count() and self.isEnabled():
             if self.calendar_enabled:self.calendarRequested.emit()
@@ -139,8 +144,8 @@ class CycleChoice(ChoiceCombo):
         p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setBrush(QColor(theme_color(PANEL)));p.setPen(Qt.PenStyle.NoPen)
         p.drawRoundedRect(QRectF(self.rect()).adjusted(0,1,0,-1),7,7)
-        p.setFont(font(11));p.setPen(QColor(theme_color(INK if self.isEnabled() else MUTED)))
-        self.draw_caption(p,self.rect().adjusted(13,0,-13,0),Qt.AlignmentFlag.AlignCenter,self.title)
+        p.setFont(font(12));p.setPen(QColor(theme_color(INK if self.isEnabled() else MUTED)))
+        self.draw_caption(p,self.rect().adjusted(13,0,-13,0),Qt.AlignmentFlag.AlignCenter,self.fitted_title(p.fontMetrics()))
         x=self.width()-8;y=self.height()/2
         p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(theme_color(MUTED)))
         p.drawPolygon(QPolygonF([QPointF(x-3,y-2),QPointF(x+3,y-2),QPointF(x,y+2)]))
@@ -222,15 +227,15 @@ class QuotaCompareView(QWidget):
         layout.addWidget(self.metrics)
         self.estimate_hint=text_label();self.estimate_hint.setWordWrap(True);layout.addWidget(self.estimate_hint)
         comparison,box=self.section('quota_comparison_section')
-        heading=text_label('周期容量对照',12);set_theme_style(heading,FONT_CSS+f'font-size:12px;font-weight:500;color:{PRIMARY};background:transparent;');box.addWidget(heading)
+        heading=text_label('周期容量对照',12,True);box.addWidget(heading)
         self.capacity_pair=QWidget();pair=QHBoxLayout(self.capacity_pair)
-        pair.setContentsMargins(0,0,0,0);pair.setSpacing(8)
+        pair.setContentsMargins(0,0,0,0);pair.setSpacing(12)
         for title,name in [('本轮用法','current_capacity'),('上一轮用法','previous_capacity')]:
             column=QVBoxLayout();column.setSpacing(1);label=text_label(title);column.addWidget(label)
             if name=='previous_capacity':self.baseline_title=label
-            value=text_label('—',14,True);setattr(self,name,value);column.addWidget(value);pair.addLayout(column,1)
+            value=text_label('—',16,True);setattr(self,name,value);column.addWidget(value);pair.addLayout(column,1)
         box.addWidget(self.capacity_pair)
-        self.reference=text_label('',12,True);self.reference.setObjectName('quota_reference_change');self.reference.setWordWrap(True);box.addWidget(self.reference)
+        self.reference=text_label('',12);self.reference.setObjectName('quota_reference_change');self.reference.setWordWrap(True);box.addWidget(self.reference)
         self.comparison=text_label('',12,True);self.comparison.setWordWrap(True);box.addWidget(self.comparison)
         self.comparison_reason=text_label();self.comparison_reason.setWordWrap(True);box.addWidget(self.comparison_reason)
         self.coverage_text=text_label();box.addWidget(self.coverage_text)
@@ -308,7 +313,9 @@ class QuotaCompareView(QWidget):
         try:self.update_selected()
         finally:
             if enabled:self.setUpdatesEnabled(True)
-    def select_id(self,key):self.choice.setCurrentIndex(self.choice.findData(key))
+    def select_id(self,key):
+        index=self.choice.findData(key)
+        if index>=0:self.choice.setCurrentIndex(index)
     def update_selected(self):
         c=next((c for c in self.cycles if c['id']==self.selected_id),None)
         self.choice.setEnabled(bool(self.cycles));self.plot.set_data(self.cycles,self.selected_id)
@@ -345,9 +352,10 @@ class QuotaCompareView(QWidget):
         self.coverage.setVisible(presentation['show_coverage']);self.coverage_text.setVisible(presentation['show_coverage'])
         self.coverage.setValue(round(min(20,presentation['coverage'])*10));self.coverage_text.setText(f"已观察 {presentation['coverage']:g} / 20 个百分点")
         if not c:
-            self.choice.title='暂无额度周期';self.choice.animate_caption(self.choice.title,False);self.period_line.setText('重置后开始记录新一轮')
+            self.choice.title='暂无额度周期';self.choice.setAccessibleDescription('');self.choice.animate_caption(self.choice.title,False);self.period_line.setText('重置后开始记录新一轮')
             self.metrics.set_values('—','—');self.quality='缺少额度记录，无法只靠 Token 还原总量。';return
-        self.choice.title=quota_text(c);self.choice.animate_caption(self.choice.title,False)
+        self.choice.title=quota_text(c);self.choice.short_title=quota_text(c,compact=True)
+        self.choice.setAccessibleDescription(self.choice.title);self.choice.animate_caption(self.choice.title,False)
         kind={'natural':'自然重置','extra':'额外补充','inferred':'起点推定','changed':'套餐或窗口变化'}.get(c['kind'],'起点推定')
         self.period_line.setText(kind);self.period_line.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.metrics.set_values(compact_tokens(c['used']),compact_tokens(c['estimated_total']) if c['estimated_total'] else '—')

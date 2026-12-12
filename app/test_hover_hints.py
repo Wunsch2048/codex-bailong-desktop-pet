@@ -48,6 +48,7 @@ class HoverHintTests(unittest.TestCase):
         self.assertIs(self.h.popup,popup);self.assertIn('+21.0%',popup.subtitle)
         card.set_anomaly(None)
         self.assertFalse(popup.isVisible())
+    @patch('public_status.PublicStatus.request',new=lambda self:None)
     def test_week_comparison_and_realtime_share_scaled_normal_width_on_large_card(self):
         from weakref import ref
         from quota_summary import QuotaSummary

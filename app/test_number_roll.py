@@ -100,11 +100,51 @@ class RollTests(unittest.TestCase):
             b.set_live_today(dict(receipt,count=1,revision=1));self.assertEqual(card.data['count'],90530000)
         b.expanded=True;b.redraw();APP.processEvents();self.assertIs(b.today_tokens_card,card);self.assertEqual(card.data['count'],90530000)
         b.close();b.deleteLater();APP.processEvents()
-    def test_narrow_partial_footer_elides_end_instead_of_cutting_leading_digits(self):
-        from datetime import datetime
-        day=datetime.now().strftime('%Y-%m-%d');card=TodayTokens(dict(month=day[:7],days={day:90520000},partial=True));card.compact=True;card.resize(121,20);card.show();APP.processEvents();card.grab()
-        slots=card.roll._slots;self.assertEqual(slots[0][0],'…');text=''.join(a for a,b,rect in reversed(slots));self.assertTrue(text.startswith('90.5'))
-        self.assertGreaterEqual(min(rect.left() for a,b,rect in slots),card.roll._paint_rect.left());card.close();card.deleteLater()
+    def test_partial_footer_keeps_full_numbers_across_widths_and_carries(self):
+        from datetime import date
+        day=date.today().isoformat()
+        def snapshot(count,partial=True):
+            return dict(month=day[:7],days={day:count},partial=partial)
+        for expanded,width in ((False,121),(False,124),(False,139),(False,158),(True,168),(True,212)):
+            with self.subTest(expanded=expanded,width=width):
+                card=TodayTokens(snapshot(949330000));card.compact=True;card.expanded=expanded
+                card.setFixedSize(width,24 if expanded else 22);card.show();APP.processEvents()
+                try:
+                    card.grab()
+                    self.assertEqual(''.join(a for a,b,rect in reversed(card.roll._slots)),'949.33M')
+                    self.assertIn('部分日志暂不可读',card.accessibleDescription())
+                    for count,text in ((999990000,'999.99M'),(1000000000,'1000.00M'),(9999990000,'9999.99M')):
+                        card.set_data(snapshot(count))
+                        self.assertEqual(card.roll.animation.state(),QAbstractAnimation.State.Running)
+                        card.roll.animation.setCurrentTime(130)
+                        card.set_data(snapshot(count,False))
+                        self.assertEqual(card.roll.animation.currentTime(),130)
+                        self.assertFalse(card.toolTip())
+                        card.grab()
+                        slots=card.roll._slots
+                        self.assertEqual(''.join(b for a,b,rect in reversed(slots)),text)
+                        self.assertGreaterEqual(min(rect.left() for a,b,rect in slots),card.roll._paint_rect.left())
+                        card.roll.animation.setCurrentTime(card.roll.animation.duration())
+                    card.set_data(snapshot(949330000))
+                    self.assertEqual(card.roll.current,'949.33M')  # corrections still settle immediately
+                finally:card.close();card.deleteLater()
+
+    def test_partial_footer_uses_the_custom_hint_and_clears_it_on_recovery(self):
+        from compact_bubble import CompactBubble
+        from datetime import date
+        import weakref
+        day=date.today().isoformat()
+        b=CompactBubble();b.token_snapshot=dict(month=day[:7],days={day:949330000},partial=True)
+        b.redraw();b.show();b.size_transition.complete();APP.processEvents()
+        try:
+            card=b.today_tokens_card;hints=b.inline_explanations
+            hints.target=weakref.ref(card);hints._show()
+            self.assertTrue(hints.popup.isVisible())
+            self.assertIn('部分日志暂不可读',hints.popup.subtitle)
+            card.set_data(dict(b.token_snapshot,partial=False))
+            self.assertFalse(hints.popup.isVisible())
+            self.assertNotIn('部分日志',card.accessibleDescription())
+        finally:b.close();b.deleteLater();APP.processEvents()
     def test_digit_layout_matches_natural_text_width_even_for_narrow_ones(self):
         from PySide6.QtGui import QImage,QPainter,QFontMetricsF
         from typography import ui_font

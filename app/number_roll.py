@@ -13,6 +13,7 @@ class NumberRoll(QObject):
     def __init__(self,widget,digits=False,allow_decrease=False):
         super().__init__(widget);self.widget=widget;self.digits=digits;self.current='';self.target='';self.value=None;self.target_value=None
         self.progress=1.;self.direction=1;self.pending=None;self.allow_decrease=allow_decrease;self.digit_tracks={}
+        self.on_surface=False
         self._font_key=None;self._slots_key=None;self._slots=();self._old_slots=();self._paint_rect=None;self.rebuilding=False;self._rebuild_ticket=0
         self.animation=QVariantAnimation(self);self.animation.setDuration(180);self.animation.setStartValue(0.);self.animation.setEndValue(1.)
         self.animation.setEasingCurve(QEasingCurve.Type.OutCubic);self.animation.valueChanged.connect(self.advance);self.animation.finished.connect(self.finish)
@@ -22,7 +23,7 @@ class NumberRoll(QObject):
         except OverflowError:return False
     def set(self,text,value,animate=True):
         text=str(text)
-        if (not animate and not self.rebuilding) or not motion_enabled() or not self.current or not self.numeric(value) or not self.numeric(self.target_value):
+        if (not animate and not self.rebuilding and not self.on_surface) or not motion_enabled() or not self.current or not self.numeric(value) or not self.numeric(self.target_value):
             self.snap(text,value);return
         if self.animation.state()==QAbstractAnimation.State.Running:
             self.pending=(text,value) if text!=self.target else None;self.target_value=value if text==self.target else self.target_value;return
@@ -78,12 +79,12 @@ class NumberRoll(QObject):
         if pending:self.set(*pending,animate=self.widget.isVisible())
     def begin_rebuild(self,preserve):
         self._rebuild_ticket+=1;ticket=self._rebuild_ticket;self.rebuilding=bool(preserve)
-        if not preserve:self.snap()
+        if not preserve and not self.on_surface:self.snap()
         QTimer.singleShot(0,self,lambda:self.end_rebuild(ticket))
     def end_rebuild(self,ticket):
         if ticket!=self._rebuild_ticket:return
         self.rebuilding=False
-        if not self.widget.isVisible():self.snap()
+        if not self.widget.isVisible() and not self.on_surface:self.snap()
     def metrics(self,font,device=None):
         device=self.widget if device is None else device
         key=(font.toString(),device.logicalDpiX(),device.logicalDpiY())

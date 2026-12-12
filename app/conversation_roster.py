@@ -13,7 +13,9 @@ def title_keywords(title):
     return re.split(r'[，。！？\n]',text,maxsplit=1)[0].strip(' ：:') or str(title)
 
 class ConversationRoster:
-    def __init__(self):self.items={};self.serial=0;self.page=0;self.pinned=[];self.names={};self.pending=set()
+    def __init__(self):
+        self.items={};self.serial=0;self.page=0;self.pinned=[];self.names={};self.pending=set()
+        self._first_page=()
     def update_names(self,names):
         changed=False
         for sid,title in names.items():
@@ -41,7 +43,9 @@ class ConversationRoster:
             elif old.get('turn')==event.get('turn','') and not event.get('turn_started') and not event.get('user_message'):
                 held=old.get('short_status')
                 if held and held[1]>now:self.items[sid]['short_status']=held
-        if state in ('complete','waiting'):self.page=0
+        if state in ('complete','waiting') and any(old.get(key)!=self.items[sid][key]
+                                                    for key in ('state','turn','waiting_reason')):
+            self.page=0
         # Bound old in-memory details; pending IDs remain available separately.
         disposable=sorted((s for s,v in self.items.items() if v['state'] not in ACTIVE and s not in self.pending),key=lambda s:self.items[s]['updated'],reverse=True)
         for sid in disposable[64:]:self.items.pop(sid,None)
@@ -51,16 +55,27 @@ class ConversationRoster:
         active=sorted([v for v in self.items.values() if v['state'] in ACTIVE and v['session'] not in pending],key=lambda v:(v['state']!='waiting',v['start'],v['session']))
         waiting=[v for v in active if v['state']=='waiting']
         pool=done+active
-        if self.page and pool:
-            start=(self.page*2)%len(pool);chosen=(pool+pool)[start:start+min(2,len(pool))]
-        elif done and active:
-            keep=waiting[0] if waiting else next((v for sid in self.pinned for v in active if v['session']==sid),active[0]);chosen=[done[0],keep]
+        if len(pool)<=2:self.page=0
+        # Keep the priority pair stable while pinned tracks the page on screen.
+        pins=self._first_page if self.page else self.pinned
+        if done and active:
+            keep=waiting[0] if waiting else next((v for sid in pins for v in active if v['session']==sid),active[0]);chosen=[done[0],keep]
         elif active:
-            kept=[v for sid in self.pinned for v in active if v['session']==sid and v not in waiting]
+            kept=[v for sid in pins for v in active if v['session']==sid and v not in waiting]
             chosen=(waiting+kept+[v for v in active if v not in kept and v not in waiting])[:2]
         else:chosen=done[:2]
+        if self.page:
+            # A two-slot stride visits every pair in an odd pool (AB, CA, BC).
+            # Returning to offset zero must also restore the card's first-page layout.
+            count=len(pool)
+            self.page%=count if count%2 else count//2
+            order=chosen+[v for v in pool if v not in chosen]
+            start=(self.page*2)%count
+            chosen=[order[start],order[(start+1)%count]]
         self.pinned=[v['session'] for v in chosen]
         now=time.monotonic() if now is None else now
         chosen=[dict(v,text=v['short_status'][0]) if 'short_status' in v and v['short_status'][1]>now and v['state']!='complete' else v for v in chosen]
         return chosen,max(0,len(pool)-len(chosen))
-    def cycle(self):self.page+=1
+    def cycle(self):
+        if not self.page:self._first_page=tuple(self.pinned)
+        self.page+=1

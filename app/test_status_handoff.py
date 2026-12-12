@@ -18,6 +18,8 @@ def alpha(pixmap):
 
 class StatusHandoffTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch('settings_controls._system_motion_enabled',return_value=True))
+        self.enterContext(patch('settings_controls._motion_mode','quality'))
         self.now=100.
         with patch('compact_bubble.StatusIndicator',side_effect=lambda parent:StatusIndicator(parent,clock=lambda:self.now)):
             self.b=CompactBubble()
@@ -48,6 +50,7 @@ class StatusHandoffTests(unittest.TestCase):
             t=self.b.size_transition;t.animation.pause()
             self.assertEqual(captured,[before]*4)
             self.assertEqual(alpha(t.morph.start.icon),alpha(t.morph.end.icon))
+            self.assertGreater(max(alpha(t.morph.start.icon)),200)
             self.assertFalse(icon.timer.isActive())
             self.now+=.4
             self.assertEqual(icon._motion_now(),before)
@@ -69,40 +72,68 @@ class StatusHandoffTests(unittest.TestCase):
             self.assertFalse(icon.isVisible())
             self.now+=.15;icon.observe(dict(state='waiting',active=1,waiting=1))
             self.assertEqual(icon.visual(),'waiting')
-            self.assertIsNotNone(icon.motion.started)
+            self.assertEqual(icon.motion.state,'ask')
+            self.assertTrue(icon.motion.transitioning(icon._motion_now()))
             self.assertEqual(icon.motion.sample(icon._motion_now()),source)
             self.now+=.5
             self.assertEqual(icon.motion.sample(icon._motion_now()),source)
             self.land()
             self.assertEqual(icon.motion.sample(icon._motion_now()),source)
             self.assertTrue(icon.timer.isActive())
-            self.now+=.2;icon._tick()
+            self.now+=.065;icon._tick()
             self.assertNotEqual(icon.motion.sample(icon._motion_now()),source)
+            self.assertTrue(icon.timer.isActive())
             self.now+=.4;icon._tick()
-            self.assertEqual([round(p.y,6) for p in icon.motion.sample(icon._motion_now())],[8,8,8])
-    def test_old_completion_hidden_then_new_completion_restarts_wiggle(self):
+            pose=icon.motion.sample(icon._motion_now())
+            self.assertEqual(pose,icon.motion.sample(icon._motion_now(),still=True))
+            self.assertEqual([p.p[0] for p in pose],[(8,2.3),(8,12.45)])
+            self.assertFalse(icon.timer.isActive())
+    def test_hidden_and_new_completion_preserve_static_envelope(self):
         icon=self.icon;icon.notify_complete(dict(session='a',turn='one'))
         self.b.hide();self.now+=3;self.b.show();APP.processEvents()
         self.assertFalse(icon.timer.isActive())
+        pose=icon.motion.sample(icon._motion_now());since=icon.motion.since
+        self.assertEqual(icon.motion.state,'done')
         icon.notify_complete(dict(session='b',turn='two'))
-        self.assertTrue(icon.timer.isActive())
-        self.assertTrue(icon.motion.shaking(icon._motion_now()))
+        self.assertFalse(icon.timer.isActive())
+        self.assertEqual(icon.motion.since,since)
         self.now+=1.5;icon._tick()
+        self.assertEqual(icon.motion.sample(icon._motion_now()),pose)
         self.assertFalse(icon.timer.isActive())
         self.assertEqual(icon.visual(),'attention')
-        self.assertEqual(len(icon.unread),2)
-    def test_new_completion_during_navigation_restarts_wiggle_after_landing(self):
+        self.assertEqual(icon.unread,[('a','one'),('b','two')])
+    def test_second_completion_during_navigation_keeps_envelope_after_landing(self):
         icon=self.icon;icon.notify_complete(dict(session='a',turn='one'))
         self.now+=3;icon._tick();self.assertFalse(icon.timer.isActive())
+        pose=icon.motion.sample(icon._motion_now());since=icon.motion.since
         self.b.set_mode('mini');t=self.b.size_transition;t.animation.pause()
         self.assertFalse(icon.isVisible())
         icon.notify_complete(dict(session='b',turn='two'))
         self.assertFalse(icon.timer.isActive())
         self.now+=.6;self.land()
-        self.assertTrue(icon.timer.isActive())
-        self.assertTrue(icon.motion.shaking(icon._motion_now()))
+        self.assertTrue(icon.isVisible())
+        self.assertEqual(icon.unread,[('a','one'),('b','two')])
+        self.assertEqual(icon.motion.sample(icon._motion_now()),pose)
+        self.assertEqual(icon.motion.since,since)
+        self.assertFalse(icon.timer.isActive())
         self.now+=1.5;icon._tick()
         self.assertFalse(icon.timer.isActive())
+        self.assertEqual(icon.motion.sample(icon._motion_now()),pose)
+    def test_fast_input_then_reply_while_covered_uses_only_latest_target(self):
+        self.working();icon=self.icon
+        source=icon.motion.sample(icon._motion_now())
+        self.b.set_mode('mini');self.b.size_transition.animation.pause()
+        for event in (dict(state='waiting',active=1,waiting=1,waiting_reason='input'),
+                      dict(state='responding',active=1,waiting=0)):
+            self.now+=.3;icon.observe(event)
+            self.assertEqual(icon.motion.sample(icon._motion_now()),source)
+            self.assertFalse(icon.timer.isActive())
+        self.land()
+        self.assertEqual(icon.motion.state,'reply')
+        self.assertEqual(icon.motion.sample(icon._motion_now()),source)
+        self.assertTrue(icon.timer.isActive())
+        self.now+=.3;icon._tick()
+        self.assertEqual([round(p.p[0][1],2) for p in icon.motion.sample(icon._motion_now())],[5.15,10.85])
     def test_no_resize_and_cancelled_preparation_release_only_surface_hold(self):
         self.working();icon=self.icon;t=self.b.size_transition
         for end in (t.commit,t.cancel):

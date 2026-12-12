@@ -150,6 +150,25 @@ class SurfaceUiTests(unittest.TestCase):
         self.assertEqual(p.settings['scale'],1.2)
         self.assertIsNone(p._surface_preview)
 
+    def test_preview_retry_does_not_slow_the_next_drag_or_run_after_exit(self):
+        p=self.pet;p.open_settings();fixture.settle(p)
+        view=p.settings_dialog;view.tabs.setCurrentIndex(1);fixture.settle(p)
+        view.fields['scale'].setValue(116)
+        timer=view._size_preview_timer
+        self.assertTrue(timer.isActive())
+        with patch.object(p.bubble.size_transition,'preparing',True):
+            view.preview_size_draft()
+        self.assertEqual(timer.interval(),32)
+        timer.stop()
+        view.request_size_preview()
+        self.assertEqual(timer.interval(),16)
+        self.assertTrue(timer.isActive())
+        with patch.object(p,'preview_surface_sizes') as preview:
+            self.assertTrue(p.close())
+            self.assertFalse(timer.isActive())
+            QTest.qWait(40)
+            preview.assert_not_called()
+
     def test_card_grows_before_releasing_slider_handle(self):
         from PySide6.QtWidgets import QStyleOptionSlider
         p=self.pet;p.open_settings();fixture.settle(p)

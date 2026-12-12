@@ -12,6 +12,8 @@ from panel_transition import PanelTransition
 from surface_morph import PANEL_RADIUS
 from codex_wordmark import CodexWordmarkButton
 from status_indicator import StatusIndicator
+from completion_badge import CompletionBadge,tones
+from slot_motion import SlotMotion
 from refresh_indicator import RefreshButton
 from hover_hints import HeaderHints
 from pet import Bubble
@@ -160,9 +162,10 @@ class StatusScroller(QLabel):
         self.setCursor(Qt.CursorShape.PointingHandCursor);self.line_height=max(18,QFontMetrics(self.font()).height()+2)
         self.full=False;self.current='';self.incoming='';self.pending=None;self.progress=1.;self.initialized=False
         self.conversation_rows=False;self.extra=0;self.single_line=False;self.rows={};self.row_positions={}
+        self.slot=SlotMotion(self)
         self.expanded_row=False;self.conversation_state=''
         self.conversation_title='';self.conversation_id='';self.completed=False;self.short_title='';self.title_width=0;self.title_suffix=''
-        self.name_hovered=False;self.name_pressed=False;self.setMouseTracking(True)
+        self.name_hovered=False;self.name_pressed=False;self._blocked_press=False;self.setMouseTracking(True)
         self.overflow=QToolButton(self);self.overflow.setObjectName('conversation_overflow');self.overflow.setFixedSize(26,20);self.overflow.setFocusPolicy(Qt.FocusPolicy.NoFocus);self.overflow.hide()
         set_theme_style(self.overflow,'QToolButton{'+FONT_CSS+'color:#514360;background:#eee8f3;border:0;border-radius:5px;font-size:11px;}QToolButton:hover{background:#e4dbea;}')
         self.animation=QVariantAnimation(self);self.animation.setDuration(300);self.animation.setStartValue(0.);self.animation.setEndValue(1.)
@@ -196,17 +199,36 @@ class StatusScroller(QLabel):
         for row in self.rows.values():row.setFixedWidth(max(1,self.width()-(30 if self.extra else 0)))
         self.layout_title()
         super().resizeEvent(event)
-    def text_left(self):return self.title_width+14 if self.conversation_title else 0
+    def text_left(self):return max(self.title_width,getattr(self,'column_width',0))+14 if self.conversation_title else 0
+    def _align_titles(self):
+        # Share the divider only for similar lengths. Never reserve a long blank
+        # column beside a short name on the compact surface.
+        widths=[r.title_width for r in self.rows.values()]
+        shared=max(widths) if len(widths)==2 and max(widths)-min(widths)<=24 else 0
+        for row in self.rows.values():
+            if shared!=getattr(row,'column_width',0):row.column_width=shared;row.update()
     def layout_title(self):
         if not self.conversation_title:self.title_width=0;return
         from conversation_roster import title_keywords
         metrics=QFontMetrics(font(12,not self.expanded_row));budget=max(40,self.width()-76) if self.expanded_row else min(112,round(self.width()*.42))
         self.short_title=metrics.elidedText(self.conversation_title if self.expanded_row else title_keywords(self.conversation_title),Qt.TextElideMode.ElideMiddle,max(1,budget-metrics.horizontalAdvance(self.title_suffix)))+self.title_suffix
         self.title_width=metrics.horizontalAdvance(self.short_title)
+        if not self.expanded_row and isinstance(self.parentWidget(),StatusScroller):self.parentWidget()._align_titles()
     def set_conversations(self,items,extra=0,full=False,metadata=None):
         """Each session owns its text clock; the parent animates only row layout."""
         items=items[:2];keys=[sid for sid,text in items]
         old_keys=list(self.rows);changed_mode=self.full!=full or not self.conversation_rows
+        outgoing={}
+        if not self.conversation_rows and self.initialized and not full and not self.full and len(keys)==1 and self.height()==self.line_height:
+            outgoing[keys[0]]=self.slot.snapshot(self._draw_row)
+            self.slot.finish()
+        if not changed_mode and self.isVisible() and len(old_keys)==len(keys) and old_keys!=keys:
+            # Capture each displaced slot before reusing/removing its widgets.
+            # A quick second page turn starts from the actual in-flight image.
+            for i,old in enumerate(old_keys):
+                if old!=keys[i]:
+                    row=self.rows[old]
+                    outgoing[keys[i]]=row.slot.snapshot(row._draw_row)
         self.conversation_rows=True;self.full=full;self.extra=extra
         metadata=metadata or {}
         joined='\n'.join((metadata.get(sid,{}).get('title','')+' · '+text).strip(' ·') for sid,text in items);super().setText(joined)
@@ -234,6 +256,12 @@ class StatusScroller(QLabel):
         for sid,row in self.rows.items():
             if row.conversation_title and names.count(row.short_title)>1:
                 row.title_suffix=' '+sid[-3:];row.layout_title()
+        self._align_titles()
+        for sid,frame in outgoing.items():
+            row=self.rows[sid]
+            row._blocked_press |= row.name_pressed
+            row.name_pressed=row.name_hovered=False
+            row.slot.start(frame,205 if full else 180)
         self.current=self.incoming=joined;self.pending=None;self.initialized=True
         target=max(1,len(items))*(43 if full else self.line_height)+(9 if full else 0)
         if old_keys!=keys or changed_mode or not self.isVisible():
@@ -252,6 +280,9 @@ class StatusScroller(QLabel):
         self.overflow.raise_();self.update()
     def clear_conversations(self):
         if not self.conversation_rows:return
+        if not self.full and not self.expanded_row and len(self.rows)==1 and self.height()==self.line_height:
+            row=next(iter(self.rows.values()))
+            self.slot.start(row.slot.snapshot(row._draw_row),direction=-1)
         self.animation.stop()
         for row in self.rows.values():row.animation.stop();row.hide();row.deleteLater()
         self.rows={};self.row_positions={};self.conversation_rows=False;self.initialized=False
@@ -291,20 +322,32 @@ class StatusScroller(QLabel):
         distance=self._scroll_distance
         return -self.progress*distance,(1-self.progress)*distance
     def hideEvent(self,event):
+        self.slot.finish()
         self.name_hovered=False;self.name_pressed=False
         for row in self.rows.values():
             row.animation.stop();row.current=row.incoming=row.text();row.pending=None;row.progress=1.
         super().hideEvent(event)
     def paintEvent(self,event):
-        p=QPainter(self);p.setClipRect(0,0,self.width()-(30 if self.extra else 0),self.height());p.setFont(self.font());p.setPen(theme_color(INK))
-        # Expanded status uses the card surface too; only completion and name
-        # interaction below need their own background, not the whole viewport.
         if self.conversation_rows:return
+        p=QPainter(self)
+        self.slot.paint(p,self._draw_row)
+        if self.expanded_row and not getattr(self,'row_last',False):
+            from theme_registry import palette
+            p.setPen(QColor(palette()['track']))
+            p.drawLine(1,self.height()-1,self.width()-1,self.height()-1)
+        p.end()
+    def _draw_row(self,p):
+        p.setClipRect(0,0,self.width()-(30 if self.extra else 0),self.height(),Qt.ClipOperation.IntersectClip)
+        p.setFont(self.font());p.setPen(theme_color(INK))
         if self.expanded_row:
             self._paint_expanded_row(p);return
-        if self.completed:
-            p.setRenderHint(QPainter.RenderHint.Antialiasing);p.setPen(QPen(QColor(theme_color('#dacee6')),1));p.setBrush(QColor(theme_color('#eee7f4')))
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(.5,.5,-.5,-.5),5,5)
+        # Session titles are the link. Only the status text carries urgency.
+        from theme_registry import palette
+        colors=palette()
+        if self.completed or self.conversation_state=='waiting':
+            role='success' if self.completed else 'warning'
+            detail=tones(role)[0]
+        else:detail=colors['ink'] if self.conversation_title else colors['muted']
         left=self.text_left()
         if self.conversation_title:
             if self.name_hovered or self.name_pressed:
@@ -312,11 +355,10 @@ class StatusScroller(QLabel):
                 p.setBrush(QColor(theme_color('#c5add9' if self.name_pressed else '#dfcfeb')));p.drawRoundedRect(QRectF(1,1,left-4,self.height()-2),4,4)
             offset=1 if self.name_pressed else 0
             title_font=font(12,True);title_font.setUnderline(self.name_hovered or self.name_pressed)
-            from theme_registry import palette
-            p.setFont(title_font);p.setPen(QColor(palette()['ink' if self.name_pressed else 'accentText']))
+            p.setFont(title_font);p.setPen(QColor(colors['ink' if self.name_pressed else 'accentText']))
             p.drawText(QRectF(5+offset,offset,self.title_width,self.height()),Qt.AlignmentFlag.AlignVCenter,self.short_title)
-            p.setPen(QColor(theme_color('#c1b4cc')));p.drawLine(left-5,5,left-5,self.height()-5)
-        p.setFont(self.font());p.setPen(theme_color(INK));p.setClipRect(left,0,max(0,self.width()-left-(30 if self.extra else 0)),self.height())
+            p.setPen(QColor(theme_color('#c1b4cc')));p.drawLine(left-5,4,left-5,self.height()-4)
+        p.setFont(self.font());p.setPen(QColor(detail));p.setClipRect(left,0,max(0,self.width()-left-(30 if self.extra else 0)),self.height(),Qt.ClipOperation.IntersectClip)
         def draw(text,y):
             for i,line in enumerate(self.lines_for(text)):p.drawText(QRectF(left,y+i*self.line_height,self.width()-left,self.line_height),Qt.AlignmentFlag.AlignVCenter,line)
         if self.animation.state()==QAbstractAnimation.State.Running:
@@ -344,13 +386,15 @@ class StatusScroller(QLabel):
             p.drawRoundedRect(QRectF(self.rect()),5,5)
         bounds=self.transition_regions();p.setFont(font(12));p.setPen(QColor(colors['ink']))
         p.drawText(bounds['title'],Qt.AlignmentFlag.AlignVCenter,self.short_title)
-        tag=LABELS.get(self.conversation_state,'待命')
+        tag='等待协作' if self.incoming=='正在等待其他聊天' else LABELS.get(self.conversation_state,'待命')
         if self.completed:tag='待查看'
-        p.setFont(ui_font(10));tw=min(58,QFontMetrics(p.font()).horizontalAdvance(tag)+10)
+        p.setFont(ui_font(11,True));tw=min(58,QFontMetrics(p.font()).horizontalAdvance(tag)+10)
         tagrect=QRectF(self.width()-tw,5,tw,16)
-        p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(colors['selected']));p.drawRoundedRect(tagrect,4,4)
-        p.setPen(QColor(colors['accentText']));p.drawText(tagrect,Qt.AlignmentFlag.AlignCenter,tag)
-        p.save();p.setClipRect(bounds['detail']);p.setFont(font(11));p.setPen(QColor(colors['muted']))
+        role='success' if self.completed else 'warning' if self.conversation_state=='waiting' else 'accentText'
+        fg,bg=tones(role)
+        p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(bg));p.drawRoundedRect(tagrect,6,6)
+        p.setPen(QColor(fg));p.drawText(tagrect,Qt.AlignmentFlag.AlignCenter,tag)
+        p.save();p.setClipRect(bounds['detail'],Qt.ClipOperation.IntersectClip);p.setFont(font(11));p.setPen(QColor(colors['muted']))
         def draw(text,offset):
             text=QFontMetrics(p.font()).elidedText(text.replace('\n',' '),Qt.TextElideMode.ElideRight,max(1,self.width()-2))
             p.drawText(bounds['detail'].translated(0,offset),Qt.AlignmentFlag.AlignVCenter,text)
@@ -358,8 +402,6 @@ class StatusScroller(QLabel):
             old_y,new_y=self.offsets();draw(self.current,old_y);draw(self.incoming,new_y)
         else:draw(self.current,0)
         p.restore()
-        if not getattr(self,'row_last',False):
-            p.setPen(QColor(colors['track']));p.drawLine(1,self.height()-1,self.width()-1,self.height()-1)
     def mouseMoveEvent(self,event):
         hovered=self._on_name(event.position())
         if hovered!=self.name_hovered:self.name_hovered=hovered;self.update()
@@ -367,11 +409,16 @@ class StatusScroller(QLabel):
     def leaveEvent(self,event):
         self.name_hovered=False;self.update();super().leaveEvent(event)
     def mousePressEvent(self,event):
+        self._blocked_press=self.slot.previous is not None
+        if self._blocked_press:
+            self.name_pressed=False;event.accept();return
         if event.button()==Qt.MouseButton.LeftButton and self._on_name(event.position()):
             self.name_pressed=True;self.name_hovered=True;self.update();event.accept();return
         super().mousePressEvent(event)
     def mouseReleaseEvent(self,event):
         was_pressed=self.name_pressed;self.name_pressed=False;self.update()
+        if self._blocked_press or self.slot.previous is not None:
+            self._blocked_press=False;event.accept();return
         if event.button()==Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
             if self._on_name(event.position()) and was_pressed:
                 self.conversationRequested.emit(self.conversation_id)
@@ -488,6 +535,8 @@ class CompactBubble(Bubble):
             palette.setColor(role,QColor(theme_color(color)))
         self.editor_stack.setPalette(palette)
         self.status_indicator=StatusIndicator(self.content)
+        self.status_indicator.roster=self.roster
+        self._completion_badge=None
         self.island=None;self.minimal_quota=None;self.shortcut_button=None;self.capsule_action='chatgpt';self._quota_reset_requested=None;self._card_press=None;self._card_dragged=False
         self.status_indicator.changed.connect(self._refresh_island_status)
         self.size_transition=PanelTransition(self)
@@ -500,7 +549,7 @@ class CompactBubble(Bubble):
         self.status_view.animation.finished.connect(self._status_height_finished)
         self.size_transition.animation.finished.connect(self._refresh_today)
         self.setWindowTitle('白龙增强版 · 状态气泡');self.redraw()
-    def clear(self):
+    def clear(self,keep_header=None):
         # The compact shared widgets must outlive a small-screen scroll wrapper.
         self._status_body_layout=None;self._status_scroll=None
         self._task_count=None;self._task_dot=None
@@ -531,13 +580,14 @@ class CompactBubble(Bubble):
                 self._plot_resume=widget.reveal.animation.currentTime()
         for deck in self._deck_cache.values():
             deck.setParent(self.content);deck.hide()
-        self.island=None;self._island_quota=None;self._island_layout_key=None;self.minimal_quota=None;self._status_title=None;self._header=None;self.status_indicator.set_island(False)
-        self.status_indicator.hide();self.status_indicator.setParent(self.content)
-        self.refresh_button.hide();self.refresh_button.setParent(self.content)
+        self.island=None;self._island_quota=None;self._island_layout_key=None;self.minimal_quota=None;self._status_title=None;self._header=None;self._completion_badge=None;self.status_indicator.set_island(False)
+        if keep_header is None:
+            self.status_indicator.hide();self.status_indicator.setParent(self.content)
+            self.refresh_button.hide();self.refresh_button.setParent(self.content)
         while self.layout.count():
             widget=self.layout.takeAt(0).widget()
             if widget is self.editor_stack:widget.hide()
-            elif widget and widget is not self.status_view:
+            elif widget and widget is not self.status_view and widget is not keep_header:
                 widget.hide()
                 if widget is not self._details_cache and widget is not live and widget not in self._status_headers.values() and widget is not self._navigation_widget:widget.deleteLater()
     def add(self,widget):
@@ -668,7 +718,11 @@ class CompactBubble(Bubble):
             self.clear();self.details_tabs=None;self.status_view.hide()
             header=QWidget(self.content);header.setFixedHeight(27);row=QHBoxLayout(header);row.setContentsMargins(0,0,0,0);row.setSpacing(6)
             row.addWidget(self.status_indicator);self.status_indicator.show()
-            self.editor_title=QLabel();row.addWidget(self.editor_title,1)
+            self.editor_title=QLabel();self.editor_title.setFont(font(13,True))
+            set_theme_style(self.editor_title,FONT_CSS+'font-size:13px;font-weight:600;color:#393343;background:transparent;')
+            row.addWidget(self.editor_title)
+            self._completion_badge=CompletionBadge(self.status_indicator,header)
+            row.addWidget(self._completion_badge);row.addStretch(1)
             codex=action_button('external','打开 Codex',keyboard=True,hit_size=25);codex.setObjectName('open_codex');codex.clicked.connect(lambda:self.codexRequested.emit());row.addWidget(codex)
             self.editor_codex_button=codex
             close=action_button('collapse','收起到正常卡片',keyboard=True,hit_size=26);close.clicked.connect(self.collapse_to_normal);row.addWidget(close)
@@ -756,14 +810,13 @@ class CompactBubble(Bubble):
         if changed:self.dataBusyChanged.emit('token',self.token_busy)
     def _status_heading(self):
         indicator=self.status_indicator
-        if indicator.unread:return f'{len(indicator.unread)}条待查看'
-        waiting=[v for v in self.roster.items.values() if v['state']=='waiting']
-        if waiting or indicator.state=='waiting' or indicator.waiting:
-            reasons={v.get('waiting_reason','') for v in waiting}
-            return '待你确认' if reasons=={'approval'} else '待你输入' if reasons=={'input'} else '待你操作'
-        if indicator.state=='interrupted' and not indicator.is_busy():return '已中断'
-        if indicator.state=='offline' and not indicator.is_busy():return '未连接'
-        return 'Codex'
+        key=indicator.glyph_key()
+        if key=='ask':return indicator.request_text()
+        return {'done':'待查看','pause':'已中断','offline':'未连接'}.get(key,'Codex')
+    def _refresh_badge(self):
+        if self._completion_badge is not None:
+            self._completion_badge.refresh()
+            self.inline_explanations.refresh_target(self._completion_badge)
     def _update_header(self):
         """Use the actual header width for both first layout and live updates."""
         title=getattr(self,'_status_title',None);header=getattr(self,'_header',None)
@@ -772,20 +825,23 @@ class CompactBubble(Bubble):
         active=sum(v['state'] in ('thinking','working','responding','waiting') for v in self.roster.items.values())
         active=max(active,int(self.status_indicator.active))
         count=f'{active} 个会话正在进行' if heading=='Codex' and active>1 else ''
-        # Four 28px actions and their five layout gaps are reserved before
+        # Up to four header actions and the layout gaps are reserved before
         # measuring the title. This stays identical across first paint/update.
         margins=self.layout.contentsMargins();inner=self.content.width()-margins.left()-margins.right()
         actions=sum(button.width() for button in self._header_actions)
         gap=header.layout().spacing();available=inner-actions-gap*(len(self._header_actions)+1)
         cluster=title.parentWidget();item_gap=cluster.layout().spacing()
         icon_width=self.status_indicator.width()+item_gap
-        text_budget=max(1,available-icon_width-2)
+        self._refresh_badge()
+        badge_space=self._completion_badge.width()+item_gap
+        text_budget=max(1,available-icon_width-badge_space-2)
+        role={'ask':'warning','offline':'danger','done':'success'}.get(self.status_indicator.glyph_key(),'accentText')
         wordmark=heading=='Codex' and text_budget>=CodexWordmarkButton.MARK_WIDTH
-        if title.property('codexWordmark')!=wordmark:title.setProperty('codexWordmark',wordmark);title.update()
         metrics=QFontMetrics(font(12,True));text=metrics.elidedText(heading,Qt.TextElideMode.ElideRight,text_budget)
-        title.setText(text)
-        title.setFixedWidth(CodexWordmarkButton.MARK_WIDTH if wordmark else metrics.horizontalAdvance(text)+2)
-        cluster.setFixedSize(icon_width+title.width(),28)
+        # Permanent title and badge slots keep the icon and actions anchored.
+        title.setFixedWidth(min(text_budget+2,CodexWordmarkButton.SLOT_WIDTH))
+        title.set_heading(text,wordmark,role)
+        cluster.setFixedSize(icon_width+title.width()+badge_space,26)
         title.setToolTip('\n'.join(filter(None,(heading,count,'点击打开 Codex'))))
         title.setAccessibleName('；'.join(filter(None,(heading,count,'点击打开 Codex'))))
         header.layout().activate()
@@ -794,7 +850,14 @@ class CompactBubble(Bubble):
         if self.expanded and getattr(self,'_task_count',None) is not None:
             active=sum(v['state'] in ('thinking','working','responding','waiting') for v in self.roster.items.values())
             self._task_count.setText(f'{active} 个进行中' if active else '暂无进行中任务')
-            if getattr(self,'_task_dot',None) is not None:self._task_dot.setVisible(bool(active))
+            if self.status_indicator.glyph_key()=='ask':
+                self._task_count.setText(f'{max(1,int(self.status_indicator.waiting))} 个待操作')
+            if getattr(self,'_task_dot',None) is not None:
+                self._task_dot.setVisible(bool(active))
+                color='#b18e62' if self.status_indicator.glyph_key()=='ask' else '#506e66'
+                if self._task_dot.property('dotColor')!=color:
+                    self._task_dot.setProperty('dotColor',color)
+                    set_theme_style(self._task_dot,f'background:{color};border-radius:3px;')
         self.status_view.expanded_row=self.expanded
         if self._speech_text:
             self.status_view.clear_conversations();self.status_view.extra=0;self.status_view.overflow.hide()
@@ -809,6 +872,8 @@ class CompactBubble(Bubble):
         self.status_view.overflow.setAccessibleName(f'另有 {extra} 个会话，点击切换显示')
         from conversation_roster import LABELS
         if selected:
+            if not self.roster.page and len(selected)==2 and selected[0]['state']=='complete' and selected[1]['state']!='complete':
+                selected=selected[::-1]
             rows=[(v['session'],'已完成' if v['state']=='complete' else clean_text(v['text'],80)) for v in selected]
             metadata={v['session']:dict(title=clean_text(v['title'],160),state=v['state']) for v in selected}
             self.status_view.set_conversations(rows,extra,self.expanded,metadata)
@@ -820,20 +885,18 @@ class CompactBubble(Bubble):
         """Keep static cards and chart clocks alive for text-only changes."""
         if self.size_transition.running or self.size_transition.preparing:
             self.size_transition.status_deferred=True;return
-        if self.panel_page!='status':return
+        if self.panel_page!='status':self._refresh_badge();return
         if self.is_minimal():return
         if self.is_island():
             if self.island is None:self.redraw();return
-            from conversation_roster import LABELS
-            selected,extra=self.roster.selection(self.status_indicator.unread)
-            self.status_indicator.session_summary='/'.join('压缩' if v.get('compacting') and v['state']!='waiting' else LABELS.get(v['state'],'待命').removesuffix('中') for v in selected)+(' +'+str(extra) if extra else '')
-            self.island.refresh();return
+            self._refresh_island_caption();return
         title=getattr(self,'_status_title',None)
         if title is None or not self.status_view.isVisible():
             self.redraw();return
         if not self.size_transition.preparing and self._task_layout_changed():
             self.size_transition.begin(status_layout=True)
-            self._update_header();self._refresh_conversation_rows();self._fit_height();self.size_transition.commit();return
+            self._update_header();self._refresh_conversation_rows();self._fit_height()
+            self.size_transition.commit(preserve_reveals=True);return
         self._update_header()
         self._refresh_conversation_rows()
         self.setAccessibleName(self.heading+'；'+self.status)
@@ -855,6 +918,9 @@ class CompactBubble(Bubble):
             name_group=QWidget(header);name_group.setObjectName('codex_heading');name_group.setFixedHeight(26)
             name_row=QHBoxLayout(name_group);name_row.setContentsMargins(0,0,0,0);name_row.setSpacing(4)
             name_row.addWidget(title,0,Qt.AlignmentFlag.AlignVCenter)
+            header.completions=CompletionBadge(self.status_indicator,name_group)
+            name_row.addWidget(header.completions,0,Qt.AlignmentFlag.AlignVCenter)
+            name_row.addStretch(1)
             row.addWidget(name_group);row.addStretch(1)
             self.refresh_button.setFixedSize(26,26);self.quota_refresh_button=self.refresh_button;row.addWidget(self.refresh_button);self.refresh_button.show()
             report_button=action_button('report','打开 / 收起数据面板',hit_size=26);report_button.setObjectName('bubble_report')
@@ -870,6 +936,7 @@ class CompactBubble(Bubble):
             header._status_parts=(title,name_group,report_button,mini,button)
             self._status_headers[self.expanded]=header
         title,name_group,report_button,mini,button=header._status_parts
+        self._completion_badge=header.completions
         name_group.layout().insertWidget(0,self.status_indicator,0,Qt.AlignmentFlag.AlignVCenter);self.status_indicator.show()
         header.layout().insertWidget(2,self.refresh_button);self.refresh_button.show()
         self.quota_refresh_button=self.refresh_button
@@ -890,7 +957,7 @@ class CompactBubble(Bubble):
     def redraw(self):
         if self.size_transition.running:self.size_transition.deferred=True;return
         if not self.size_transition.preparing and self._task_layout_changed():
-            self.size_transition.begin(status_layout=True);self.redraw();self.size_transition.commit();return
+            self.size_transition.begin(status_layout=True);self.redraw();self.size_transition.commit(preserve_reveals=True);return
         plot=self.status_hover_plot()
         retained=None
         if plot is not None and (not self.size_transition.preparing or plot in self.size_transition.status_hovers):
@@ -943,15 +1010,20 @@ class CompactBubble(Bubble):
         width=self.card_width(EXPANDED_WIDTH) if self.expanded else self.normal_card_width()
         self.content.setFixedWidth(width)
         self.status_view.setFixedWidth(width-(26 if self.expanded else 20))
-        self.clear();self.quota_refresh_button=None;self.reset_refresh_buttons=[];self.token_refresh_buttons=[]
+        # An ordinary data rebuild reuses this exact header. Taking it out
+        # of the layout needn't hide its controls or end a pending press.
+        header=self._status_headers.get(self.expanded)
+        reuse=header is not None and header is self._header and not self.size_transition.preparing
+        self.clear(keep_header=header if reuse else None)
+        self.quota_refresh_button=None;self.reset_refresh_buttons=[];self.token_refresh_buttons=[]
         self._status_header()
         if self.expanded:
             self.add(self.navigation())
             self._begin_status_body()
             caption=QWidget();caption.setObjectName('detail_status_title');caption.setFixedHeight(22)
             caption_row=QHBoxLayout(caption);caption_row.setContentsMargins(0,0,0,5);caption_row.setSpacing(3)
-            label=QLabel('当前任务');set_theme_style(label,FONT_CSS+'font-size:11px;color:#393343;background:transparent;');caption_row.addWidget(label,1)
-            self._task_dot=QWidget();self._task_dot.setFixedSize(5,5)
+            label=QLabel('当前任务');set_theme_style(label,FONT_CSS+'font-size:12px;font-weight:600;color:#393343;background:transparent;');caption_row.addWidget(label,1)
+            self._task_dot=QWidget();self._task_dot.setFixedSize(6,6)
             set_theme_style(self._task_dot,'background:#506e66;border-radius:2px;');caption_row.addWidget(self._task_dot,0,Qt.AlignmentFlag.AlignVCenter)
             self._task_count=QLabel();set_theme_style(self._task_count,FONT_CSS+'font-size:11px;color:#706879;background:transparent;');caption_row.addWidget(self._task_count)
             self.add(caption)
@@ -1085,6 +1157,13 @@ class CompactBubble(Bubble):
         today=getattr(self,'today_tokens_card',None)
         if today is not None:today.set_data(self.token_snapshot,live=self.live_today_value)
     def owner_pet(self):return self._owner or self.parentWidget()
+    @staticmethod
+    def _independent_card(owner):
+        # Match DesktopPet.position_bubble even while the character is enabled
+        # but its animation tier has not been downloaded yet.
+        settings=getattr(owner,'settings',{})
+        return (settings.get('panel_detached') or getattr(owner,'_materials_missing',False)
+                or not settings.get('character_visible',True))
     def card_pixels(self,pixels):
         owner=self.owner_pet()
         scale=owner.display_card_scale() if getattr(owner,'_visibility_ready',False) else 1.
@@ -1107,8 +1186,7 @@ class CompactBubble(Bubble):
         owner=self.owner_pet();screen=self.screen() or QApplication.primaryScreen()
         if owner:screen=QApplication.screenAt(owner.frameGeometry().center()) or screen
         area=screen.availableGeometry();height=area.height()-24
-        settings=getattr(owner,'settings',{}) if owner else {}
-        if owner and not settings.get('panel_detached') and settings.get('character_visible',True):
+        if owner and not self._independent_card(owner):
             room=max(owner.y()-area.top()-8,area.bottom()-owner.y()-owner.height()-7)
             height=min(height,max(320,room))
         return height
@@ -1196,11 +1274,17 @@ class CompactBubble(Bubble):
         compact=now>=self._manual_grace_until and (now-self.last_task_update>=90 or self.codex_open is False)
         if compact==self.auto_compact:return
         self.size_transition.begin();self.auto_compact=compact;self.redraw();self.size_transition.commit()
+    def _refresh_island_caption(self):
+        from conversation_roster import LABELS
+        selected,extra=self.roster.selection(self.status_indicator.unread)
+        self.status_indicator.session_summary='/'.join('压缩' if v.get('compacting') and v['state']!='waiting' else LABELS.get(v['state'],'待命').removesuffix('中') for v in selected)+(' +'+str(extra) if extra else '')
+        self.island.refresh()
     def _refresh_island_status(self):
         if self.size_transition.running or self.size_transition.preparing:
             self.size_transition.status_deferred=True;return
-        if self.island:self.island.refresh()
-        if (self.roster.items or self.status_indicator.unread) and not self._roster_pending:
+        if self.island and self.is_island() and self.panel_page=='status':
+            self._refresh_island_caption();return
+        if not self._roster_pending:
             self._roster_pending=True;QTimer.singleShot(0,self,self._apply_roster)
     def _apply_roster(self):self._roster_pending=False;self.refresh_status()
     def cycle_conversations(self):self.roster.cycle();self.refresh_status()
@@ -1239,10 +1323,7 @@ class CompactBubble(Bubble):
         if key=='refresh':shortcut.set_busy(self.refresh_busy)
         self.status_indicator.set_island(True);self.island=StatusIsland(self.status_indicator,cluster)
         self.island.setFixedSize(island_width,circle)
-        from conversation_roster import LABELS
-        selected,extra=self.roster.selection(self.status_indicator.unread)
-        self.status_indicator.session_summary='/'.join('压缩' if v.get('compacting') and v['state']!='waiting' else LABELS.get(v['state'],'待命').removesuffix('中') for v in selected)+(' +'+str(extra) if extra else '')
-        self.island.refresh()
+        self._refresh_island_caption()
         self.island.expand.connect(lambda:self.set_mode('auto'));row.addWidget(self.island)
         if self.show_quota:
             quota=QuotaSatellite(self.windows,self.quota_caption,cluster);quota.clicked.connect(self.toggle_details)
@@ -1362,7 +1443,8 @@ class CompactBubble(Bubble):
     def content_geometry(self,size=None,docked=True):
         owner=self.owner_pet();size=self.content.size() if size is None else size
         if owner is None:return QRectF(self.x(),self.y(),size.width(),size.height()).toRect()
-        if hasattr(owner,'card_geometry') and (owner.settings.get('panel_detached') or not owner.settings.get('character_visible',True)):return owner.card_geometry(size)
+        if hasattr(owner,'card_geometry') and getattr(owner,'_visibility_ready',True) and self._independent_card(owner):
+            return owner.card_geometry(size)
         edge=getattr(owner,'edge_dock',None)
         if docked and edge and self.is_minimal() and (edge.active or edge.amount>0):
             return edge.card_geometry(size,edge.target_amount if self.size_transition.preparing else None)
@@ -1420,7 +1502,7 @@ class CompactBubble(Bubble):
         else:super().contextMenuEvent(event)
     def card_pointer_press(self,event):
         owner=self.owner_pet()
-        if event.button()==Qt.MouseButton.LeftButton and owner and (owner.settings.get('panel_detached') or not owner.settings.get('character_visible',True)) and not self.size_transition.running:
+        if event.button()==Qt.MouseButton.LeftButton and owner and self._independent_card(owner) and not self.size_transition.running:
             self._card_press=(event.globalPosition().toPoint(),self.pos());self._card_dragged=False;return True
         return False
     def card_pointer_move(self,event):

@@ -123,9 +123,30 @@ def validate(values):
 
 def state_dir(default,home):
     parsed=unc_parts(home)
-    if not parsed:return Path(default)
-    key=hashlib.sha256(identity(home).encode()).hexdigest()[:20]
-    root=Path(default)/'wsl-sources'/key;root.mkdir(parents=True,exist_ok=True);return root
+    default=Path(default)
+    key=hashlib.sha256(identity(home).encode()).hexdigest()
+    if parsed:
+        root=default/'wsl-sources'/key[:20]
+    else:
+        # Bind the legacy directory once. Do not reassign existing notices
+        # to a newly selected home when an old installation has no marker.
+        default.mkdir(parents=True,exist_ok=True)
+        marker=default/'native-session-source'
+        try:
+            with _lock:
+                if not marker.exists():
+                    legacy=any((default/name).exists() for name in ('task-notifications.json','task-notifications.sqlite3','local-reset-evidence.json'))
+                    owners=[p.stem[-16:] for p in default.glob('token-usage-source-*.sqlite3')
+                            if re.fullmatch(r'token-usage-source-[0-9a-f]{16}\.sqlite3',p.name)]
+                    owner=key if not legacy else owners[0] if len(owners)==1 else 'unassigned'
+                    try:
+                        with marker.open('x',encoding='ascii') as f:f.write(owner)
+                    except FileExistsError:pass
+                if marker.read_text(encoding='ascii').strip() in (key,key[:16]):return default
+        except (OSError,UnicodeError):pass  # Isolate unreadable or ambiguous legacy state.
+        root=default/'native-sources'/key[:20]
+    root.mkdir(parents=True,exist_ok=True)
+    return root
 
 class LogOnlyLiveReader:
     connected=False

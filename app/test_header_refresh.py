@@ -78,7 +78,8 @@ class HeaderRefreshTests(unittest.TestCase):
             image=name.grab().toImage()
             tint=QColor(color('#8b78a6' if name.underMouse() else '#75618d'))
             self.assertTrue(any(image.pixelColor(x,y)==tint for y in range(image.height()) for x in range(image.width())))
-            self.assertEqual(name.width(),46)
+            self.assertEqual(name.width(),52)
+            self.assertEqual(name.MARK_WIDTH,46)
             self.assertEqual(name.y()+name.height()/2,indicator.y()+indicator.height()/2)
             self.assertEqual(name.x()-indicator.geometry().right()-1,4)
             self.assertIn('3 个会话正在进行',name.toolTip())
@@ -87,8 +88,10 @@ class HeaderRefreshTests(unittest.TestCase):
             if expanded:self.assertEqual(b._task_count.text(),'3 个进行中')
             self.assert_header_fits()
         b.status_indicator.unread=[('done-a','t'),('done-b','t')];b.refresh_status();settle(b)
-        self.assertEqual(b._status_title.text(),'2条待查看');self.assert_header_fits()
-        self.assertFalse(b._status_title.property('codexWordmark'))
+        self.assertEqual(b._status_title.text(),'Codex');self.assert_header_fits()
+        self.assertTrue(b._status_title.property('codexWordmark'))
+        self.assertEqual(b._completion_badge.text(),'2')
+        self.assertTrue(b._completion_badge.isVisible())
     def test_each_dashboard_page_has_one_refresh_and_click_does_not_rebuild_chart(self):
         b=self.bubble;calls=[];b.refreshAllRequested.connect(lambda:calls.append('all'))
         for expanded in (False,True):

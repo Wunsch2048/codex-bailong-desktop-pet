@@ -1,12 +1,92 @@
 """Compact settings presentation; persistence stays with SettingsDialog."""
-from PySide6.QtCore import Qt,QRectF,QSize,QPointF
+from PySide6.QtCore import Qt,QRectF,QSize,QPointF,QVariantAnimation,QEasingCurve
 from PySide6.QtGui import QPainter,QColor,QFontMetrics,QPen,QPainterPath
-from PySide6.QtWidgets import QWidget,QHBoxLayout,QLabel,QToolButton,QPushButton,QStyleOptionToolButton,QStyle
-from settings_controls import SwitchRow
+from PySide6.QtWidgets import QWidget,QHBoxLayout,QLabel,QToolButton,QPushButton,QStyleOptionToolButton,QStyle,QSizePolicy
+from settings_controls import SwitchRow,play_animation
 from theme_controls import ThemeChoices,ThemeDot,ORDER
 from theme_registry import palette,values
 from typography import ui_font
 from theme_runtime import set_theme_style
+from slot_motion import SlotMotion
+
+
+class CategoryTitle(QLabel):
+    """Scroll the title on the category page's clock, clear of the reset button."""
+    def __init__(self,text):
+        super().__init__(text)
+        self.roll=SlotMotion(self)
+    def select(self,text,direction):
+        old=self.roll.snapshot(self._draw) if direction else None
+        self.setText(text)
+        self.roll.prepare(old,direction=direction)
+    def _draw(self,p):
+        p.setFont(self.font())
+        p.setPen(QColor(palette()['ink']))
+        p.drawText(self.rect(),Qt.AlignmentFlag.AlignVCenter|Qt.AlignmentFlag.AlignLeft,self.text())
+    def paintEvent(self,event):
+        p=QPainter(self)
+        self.roll.paint(p,self._draw)
+        p.end()
+    def hideEvent(self,event):
+        self.roll.finish()
+        super().hideEvent(event)
+
+
+class CategoryRail(QWidget):
+    """Move only the selection background, on the body transition's clock."""
+    def __init__(self):
+        super().__init__();self.target=None;self.origin=0.;self.progress=1.
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+    def highlight(self):
+        if self.target is None:return QRectF()
+        rect=QRectF(self.target.geometry())
+        rect.moveTop(self.origin+(rect.y()-self.origin)*self.progress)
+        return rect
+    def select(self,button,animate):
+        self.origin=self.highlight().top()
+        self.target=button;self.advance(0. if animate else 1.)
+    def advance(self,value):
+        self.progress=float(value);self.update()
+    def settle(self):self.advance(1.)
+    def paintEvent(self,event):
+        if self.target is None:return
+        p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        key='border' if self.progress==1. and self.target.underMouse() else 'selected'
+        p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(palette()[key]));p.drawRoundedRect(self.highlight(),7,7)
+
+
+class SettingsInlineForm(QWidget):
+    """Clip a form at its natural width, without rescaling or rebuilding it."""
+    def __init__(self,body):
+        super().__init__();self.body=body;body.setParent(self);self.expanded=False
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(0);self.hide()
+        self.animation=QVariantAnimation(self);self.animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.animation.valueChanged.connect(self.setFixedHeight);self.animation.finished.connect(self.settle)
+    def set_expanded(self,value,animate=True):
+        if self.expanded==value:return
+        self.expanded=value;self.animation.stop()
+        self.body.ensurePolished();self._fit()
+        if not animate or not self.parentWidget().isVisible():self.settle();return
+        start=self.height();end=self.body.height() if value else 0
+        if start==end:self.settle();return
+        self.show()
+        blocked=self.animation.blockSignals(True)
+        try:
+            self.animation.setDuration(max(110,round(180*abs(end-start)/max(1,self.body.height()))))
+            self.animation.setStartValue(start);self.animation.setEndValue(end);self.animation.setCurrentTime(0)
+        finally:self.animation.blockSignals(blocked)
+        play_animation(self.animation)
+    def _fit(self):self.body.setGeometry(0,0,self.width(),self.body.sizeHint().height())
+    def settle(self):
+        self.animation.stop();self._fit();self.setFixedHeight(self.body.height() if self.expanded else 0)
+        self.setVisible(self.expanded)
+    def hideEvent(self,event):
+        if self.animation.state()==self.animation.State.Running:self.settle()
+        super().hideEvent(event)
+    def resizeEvent(self,event):
+        if event.oldSize().width()!=self.width():self._fit()
+        super().resizeEvent(event)
 
 
 class SettingsSwitchRow(SwitchRow):
@@ -22,7 +102,7 @@ class SettingsSwitchRow(SwitchRow):
         p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing);colors=palette()
         if self.property('separated'):
             p.setPen(QPen(QColor(colors['track']),1));p.drawLine(QPointF(0,.5),QPointF(self.width(),.5))
-        if self.hasFocus():
+        if self.hasFocus() or (self.isEnabled() and self.underMouse()):
             p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(colors['panel']));p.drawRoundedRect(QRectF(self.rect()),5,5)
         p.setFont(self.font());p.setPen(QColor(colors['ink'] if self.isEnabled() else colors['muted']))
         p.drawText(QRectF(0,5,self.width()-41,self.height()-10),int(Qt.AlignmentFlag.AlignVCenter|Qt.TextFlag.TextWordWrap),self.text())
@@ -79,12 +159,18 @@ class SettingsResetButton(QToolButton):
 
 
 class SettingsDisclosureButton(QPushButton):
+    def bind(self,disclosure):
+        self.disclosure=disclosure
+        self.toggled.connect(disclosure.set_expanded)
+        disclosure.animation.valueChanged.connect(lambda _:self.update())
+        disclosure.settled.connect(lambda _:self.update())
     def paintEvent(self,event):
         super().paintEvent(event)
         p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing);p.translate(self.width()-13,self.height()/2)
         p.setPen(QPen(QColor(palette()['accentText']),1.25,Qt.PenStyle.SolidLine,Qt.PenCapStyle.RoundCap,Qt.PenJoinStyle.RoundJoin))
-        direction=-1 if self.isChecked() else 1
-        p.drawLine(QPointF(-3,-1.5*direction),QPointF(0,1.5*direction));p.drawLine(QPointF(0,1.5*direction),QPointF(3,-1.5*direction));p.end()
+        progress=self.disclosure.progress if hasattr(self,'disclosure') else float(self.isChecked())
+        p.rotate(-180*min(1.,max(0.,progress)))
+        p.drawLine(QPointF(-3,-1.5),QPointF(0,1.5));p.drawLine(QPointF(0,1.5),QPointF(3,-1.5));p.end()
 
 
 class SettingsFooterButton(QPushButton):
@@ -94,9 +180,10 @@ class SettingsFooterButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
     def paintEvent(self,event):
         colors=palette();p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if not self.isEnabled():p.setOpacity(.42)
-        background=colors['accent'] if self.primary else colors['panel']
+        if not self.isEnabled():p.setOpacity(.74)
+        background=colors['accent'] if self.primary and self.isEnabled() else colors['panel']
         if self.isEnabled() and (self.underMouse() or self.isDown()):background=colors['primaryPressed'] if self.primary else colors['selected']
-        p.setPen(QPen(QColor(colors['accent'] if self.primary or self.hasFocus() else colors['border']),1));p.setBrush(QColor(background))
+        p.setPen(QPen(QColor(colors['accent']),1) if self.hasFocus() else Qt.PenStyle.NoPen);p.setBrush(QColor(background))
         p.drawRoundedRect(QRectF(.5,.5,self.width()-1,self.height()-1),6,6)
-        p.setFont(self.font());p.setPen(QColor(colors['accentOn'] if self.primary else colors['accentText']));p.drawText(self.rect(),int(Qt.AlignmentFlag.AlignCenter),self.text());p.end()
+        ink=colors['accentOn' if self.primary else 'accentText'] if self.isEnabled() else colors['muted']
+        p.setFont(self.font());p.setPen(QColor(ink));p.drawText(self.rect(),int(Qt.AlignmentFlag.AlignCenter),self.text());p.end()

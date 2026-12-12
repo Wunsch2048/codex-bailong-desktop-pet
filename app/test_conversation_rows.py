@@ -61,7 +61,7 @@ class ConversationIdentityTests(unittest.TestCase):
             db=sqlite3.connect(home/'state_5.sqlite');db.execute('CREATE TABLE threads(id TEXT,name TEXT,title TEXT)')
             db.executemany('INSERT INTO threads VALUES(?,?,?)',[('a','实际对话名','首次提示词'),('b',None,'已有标题'),('c','无关对话','无关')]);db.commit();db.close()
             self.assertEqual(conversation_names(home,['a','b']),{'a':'实际对话名','b':'已有标题'})
-    def test_title_stays_fixed_and_completion_has_its_own_background(self):
+    def test_title_stays_fixed_and_completion_has_its_own_state(self):
         v=StatusScroller(248);v.show();APP.processEvents()
         meta={'a':dict(title='白龙桌宠',state='working'),'b':dict(title='额度统计',state='complete')}
         v.set_conversations([('a','正在编辑文件'),('b','已完成')],metadata=meta)

@@ -1,8 +1,8 @@
 """Non-modal settings, live controls and character diagnostics."""
 from theme_runtime import set_theme_style,theme_style_source
 import copy
-import os,sys
 import threading
+import os,sys
 from PySide6.QtCore import Qt,QThread,Signal,QTimer
 from PySide6.QtGui import QShortcut,QKeySequence
 from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QFormLayout,QTabWidget,QWidget,
@@ -19,6 +19,7 @@ from number_controls import DecimalField as QDoubleSpinBox
 from card_motion import AnimatedDisclosure
 from theme_controls import ThemeChoices
 from settings_presentation import SettingsSwitchRow,SettingsThemeChoices,SettingsStatusLabel,SettingsResetButton,SettingsDisclosureButton,SettingsFooterButton
+from settings_presentation import CategoryRail,CategoryTitle,SettingsInlineForm
 
 class ConnectionJob(QThread):
     report=Signal(object)
@@ -62,16 +63,18 @@ class SettingsDialog(QDialog):
         super().__init__(pet,Qt.WindowType.Widget if embedded else Qt.WindowType.Dialog);self.pet=pet;self.embedded=embedded;self.fields={};self.job=None;self.connection_job=None
         self.field_tabs={};self.field_titles={};self.factors={};self._writing_widgets=True;self.draft=None;self.path_job=None;self._saving=False;self._visit_active=False
         self._size_preview_timer=QTimer(self);self._size_preview_timer.setSingleShot(True)
-        self._size_preview_timer.setInterval(16);self._size_preview_timer.timeout.connect(self.preview_size_draft)
+        self._size_preview_timer.timeout.connect(self.preview_size_draft)
+        pet.destroyed.connect(self.stop_size_preview)
         if embedded:self.setWindowFlags(Qt.WindowType.Widget)
         self.setWindowTitle('白龙桌宠设置');self.resize(590,680)
         set_theme_style(self,editor_stylesheet(FONT_CSS)+
-            f'QPushButton{{background:{SELECTED};color:{PRIMARY};border:0;border-radius:7px;padding:6px 10px;}}'
+            f'QPushButton{{background:{PANEL};color:{PRIMARY};border:0;border-radius:7px;padding:6px 10px;}}'
+            f'QLineEdit,QPlainTextEdit,QAbstractSpinBox{{background:{PANEL};border:1px solid {PANEL};border-radius:7px;padding:6px;}}'
+            f'QLineEdit:focus,QPlainTextEdit:focus,QAbstractSpinBox:focus{{border:1px solid {ACCENT};}}'
             f'QToolButton{{background:{PANEL};border-radius:6px;}}QToolButton:hover{{background:{SELECTED};}}'
-            # The inherited hover used PANEL, identical to the settings page.
-            # Keep a visible filled action on hover across all lazy-built tabs.
-            f'QPushButton:hover{{background:{BORDER};}}QPushButton:checked{{background:{BORDER};}}'
+            f'QPushButton:hover{{background:{SELECTED};}}QPushButton:checked{{background:{BORDER};}}'
             f'QPushButton:pressed,QPushButton:checked:hover{{background:{BORDER};}}'
+            f'QPushButton:disabled,QPushButton[role="primary"]:disabled,QPushButton[role="danger"]:disabled{{background:{PANEL};color:{MUTED};}}'
             f'QTabWidget::pane{{border:0;background:transparent;}}QTabBar::tab{{background:{SELECTED};color:{MUTED};border:0;border-radius:6px;padding:7px 10px;margin:2px;}}'
             f'QTabBar::tab:selected{{background:{SURFACE};color:{INK};}}'
             f'QScrollBar:vertical{{background:{SELECTED};width:12px;margin:0;border:0;border-radius:6px;}}'
@@ -85,24 +88,28 @@ class SettingsDialog(QDialog):
         outer.setSpacing(9);self.tabs.setDocumentMode(True);self.tabs.tabBar().setExpanding(True)
         self.category_buttons=[];self.page_titles=['外观与显示','人物与活动','状态与联动','角色与素材','自动台词','更新与维护']
         body=QWidget();body_row=QHBoxLayout(body);body_row.setContentsMargins(0,0,0,0);body_row.setSpacing(11)
-        sidebar=QWidget();sidebar.setObjectName('settings_sidebar');sidebar.setFixedWidth(57)
+        sidebar=self.category_rail=CategoryRail();sidebar.setObjectName('settings_sidebar');sidebar.setFixedWidth(57)
         nav=QVBoxLayout(sidebar);nav.setContentsMargins(0,0,8,0);nav.setSpacing(4)
         set_theme_style(sidebar,'QWidget#settings_sidebar{border:0;border-right:1px solid #e4dfea;background:transparent;}')
         for index,label in enumerate(('面板','人物','Codex','素材','闲聊','维护')):
-            button=QPushButton(label);button.setObjectName('settings_category_'+str(index));button.setCheckable(True);button.setFixedHeight(33)
+            button=QPushButton(label);button.setObjectName('settings_category_'+str(index));button.setCheckable(True);button.setAutoExclusive(True);button.setFixedHeight(33)
             button.setAccessibleName(self.page_titles[index]);button.setCursor(Qt.CursorShape.PointingHandCursor)
-            set_theme_style(button,'QPushButton{'+FONT_CSS+f'font-size:11px;min-height:33px;max-height:33px;border:0;border-radius:6px;background:{PANEL};color:{MUTED};padding:0;}}QPushButton:hover{{background:{SELECTED};color:{INK};}}QPushButton:checked,QPushButton:checked:hover{{background:{SELECTED};color:{PRIMARY};}}')
+            set_theme_style(button,'QPushButton{'+FONT_CSS+f'font-size:11px;min-height:33px;max-height:33px;border:0;border-radius:7px;background:transparent;color:{MUTED};padding:0;}}QPushButton:hover,QPushButton:focus{{background:{PANEL};color:{INK};}}QPushButton:checked,QPushButton:checked:hover,QPushButton:checked:focus{{background:transparent;color:{PRIMARY};font-weight:600;}}')
             button.clicked.connect(lambda checked=False,i=index:self.tabs.setCurrentIndex(i));nav.addWidget(button);self.category_buttons.append(button)
         nav.addStretch();body_row.addWidget(sidebar)
         right=QWidget();right.setMinimumWidth(0);right_row=QVBoxLayout(right);right_row.setContentsMargins(0,0,1,0);right_row.setSpacing(9)
         heading=QHBoxLayout();heading.setContentsMargins(0,0,0,0);heading.setSpacing(4)
-        self.category_title=QLabel(self.page_titles[0]);set_theme_style(self.category_title,FONT_CSS+f'font-size:12px;color:{INK};background:transparent;');heading.addWidget(self.category_title,1)
+        self.category_title=CategoryTitle(self.page_titles[0]);set_theme_style(self.category_title,FONT_CSS+f'font-size:14px;font-weight:600;color:{INK};background:transparent;');heading.addWidget(self.category_title,1)
         self.defaults_button=SettingsResetButton();self.defaults_button.setFixedSize(22,22);self.defaults_button.setAccessibleName('本页恢复默认');self.defaults_button.setToolTip('本页默认');self.defaults_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.category_title.setFixedHeight(24)
         set_theme_style(self.defaults_button,f'QToolButton{{font-size:18px;border:0;border-radius:7px;background:{PANEL};color:{PRIMARY};}}QToolButton:hover{{background:{SELECTED};}}QToolButton:disabled{{color:{MUTED};}}')
         self.defaults_button.clicked.connect(self.defaults);heading.addWidget(self.defaults_button);right_row.addLayout(heading);right_row.addWidget(self.tabs,1);body_row.addWidget(right,1);outer.addWidget(body,1)
-        from data_page_motion import PageFade
-        self._category_motion=PageFade(self.tabs);self._category_index=0;self._category_ticket=0
+        from data_page_motion import BodyPageFade
+        self._category_motion=BodyPageFade(self.tabs);self._category_index=0;self._category_ticket=0
+        self._category_motion.animation.valueChanged.connect(sidebar.advance)
+        self._category_motion.animation.finished.connect(sidebar.settle)
+        self._category_motion.animation.valueChanged.connect(self.category_title.roll.advance)
+        self._category_motion.animation.finished.connect(self.category_title.roll.finish)
         self._page_forms={};self._built_pages=set();self._building_index=0;self.refresh_buttons={}
         for title in ['面板与显示', '人物与动作', 'Codex 联动', '角色与素材', '闲聊与台词', '更新与维护']:self.tab(title)
         self.build_page(0)
@@ -112,7 +119,7 @@ class SettingsDialog(QDialog):
         self.status=SettingsStatusLabel();self.status.setWordWrap(True);set_theme_style(self.status,FONT_CSS+f'font-size:11px;color:{MUTED};');self.status.hide();outer.addWidget(self.status)
         footer=QWidget();footer.setObjectName('settings_footer');set_theme_style(footer,'QWidget#settings_footer{background:transparent;border:0;border-top:1px solid #e4dfea;}')
         row=QHBoxLayout(footer);row.setContentsMargins(0,10,0,0);row.setSpacing(7)
-        self.draft_status=QLabel();self.draft_status.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Preferred);set_theme_style(self.draft_status,FONT_CSS+f'font-size:10px;color:{MUTED};border:0;');row.addWidget(self.draft_status,1)
+        self.draft_status=QLabel();self.draft_status.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Preferred);set_theme_style(self.draft_status,FONT_CSS+f'font-size:11px;color:{MUTED};border:0;');row.addWidget(self.draft_status,1)
         self.discard_button=SettingsFooterButton('放弃');self.discard_button.setAccessibleName('放弃修改');self.discard_button.clicked.connect(self.reload);row.addWidget(self.discard_button)
         self.apply_button=SettingsFooterButton('保存',primary=True);self.apply_button.clicked.connect(self.apply);row.addWidget(self.apply_button)
         if not embedded:
@@ -146,16 +153,20 @@ class SettingsDialog(QDialog):
         self.build_page(index)
         if index==2:self.sync_from_pet(read_startup=True)
         for i,button in enumerate(self.category_buttons):button.setChecked(i==index)
-        self.category_title.setText(self.page_titles[index]);self.tabs.widget(index).verticalScrollBar().setValue(0);self.update_draft_state()
+        self.category_rail.select(self.category_buttons[index],frame is not None)
+        direction=1 if index>previous else -1
+        self.category_title.select(self.page_titles[index],direction if frame is not None else 0)
+        self.tabs.widget(index).verticalScrollBar().setValue(0);self.update_draft_state()
         self._category_index=index
         if frame is not None:
             motion.hold(frame,self.tabs.widget(index).geometry())
-            QTimer.singleShot(0,self,lambda:self.present_category(ticket,index,frame,1 if index>previous else -1))
+            QTimer.singleShot(0,self,lambda:self.present_category(ticket,index,frame,direction))
     def present_category(self,ticket,index,frame,direction):
         if ticket!=self._category_ticket:return
         motion=self._category_motion
         from settings_controls import motion_enabled
-        if not self.isVisible() or not self.updatesEnabled() or not motion_enabled():motion.clear();return
+        if not self.isVisible() or not self.updatesEnabled() or not motion_enabled():
+            motion.clear();self.category_rail.settle();self.category_title.roll.finish();return
         from panel_transition import settle_visible
         page=self.tabs.widget(index);settle_visible(page)
         motion.present(frame,motion.snapshot(page),page.geometry(),direction=direction,axis='vertical')
@@ -165,16 +176,20 @@ class SettingsDialog(QDialog):
         self._visit_active=True
         area=self.tabs.currentWidget();area.verticalScrollBar().setValue(0);area.horizontalScrollBar().setValue(0)
         self.request_size_preview()
+    def stop_size_preview(self):
+        # The embedded editor is reparented to the card and can outlive
+        # the pet. Shutdown must not apply an outstanding size draft.
+        self._visit_active=False;self._size_preview_timer.stop()
     def end_visit(self):
         if not self._visit_active:return
-        self._visit_active=False;self._size_preview_timer.stop()
+        self.stop_size_preview()
         if hasattr(self.pet,'preview_surface_sizes'):self.pet.preview_surface_sizes()
     def showEvent(self,event):
         if not self.embedded:self.begin_visit()
         super().showEvent(event)
     def hideEvent(self,event):
         if hasattr(self,'_category_motion'):
-            self._category_ticket+=1;self._category_motion.clear()
+            self._category_ticket+=1;self._category_motion.clear();self.category_rail.settle()
         if not self.embedded:self.end_visit()
         super().hideEvent(event)
     def build_page_0(self):
@@ -189,17 +204,17 @@ class SettingsDialog(QDialog):
         self.field_tabs['theme']=0;self.field_titles['theme']='颜色主题'
         themes.currentIndexChanged.connect(lambda:self.edited('theme'))
         theme_group.addSpacing(4)
-        note=QLabel('选择后预览，保存后保留');note.setFixedHeight(17);note.setAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignTop);set_theme_style(note,FONT_CSS+f'font-size:10px;color:{MUTED};');theme_group.addWidget(note)
+        theme_actions=QHBoxLayout();theme_actions.setSpacing(6);theme_group.addLayout(theme_actions)
+        note=QLabel('选择后预览，保存后保留');set_theme_style(note,FONT_CSS+f'font-size:11px;color:{MUTED};');theme_actions.addWidget(note,1)
         custom_button=QPushButton('自定义颜色');custom_button.clicked.connect(lambda:themes.setCurrentIndex(themes.findData('custom')))
-        theme_group.addSpacing(4);theme_group.addWidget(custom_button,0,Qt.AlignmentFlag.AlignLeft)
+        theme_actions.addWidget(custom_button)
         custom=QWidget();custom_form=QFormLayout(custom);custom_form.setContentsMargins(0,4,0,0)
         for key,title in (('theme_accent','强调色'),('theme_surface','背景色'),('theme_ink','文字色')):
             field=QLineEdit();field.setMaxLength(7);field.setPlaceholderText('#RRGGBB');field.setAccessibleName(title)
             custom_form.addRow(title,field);self.fields[key]=field;self.field_tabs[key]=0;self.field_titles[key]=title
             field.textChanged.connect(lambda text,key=key:self.edited(key))
-        self.theme_custom=custom;theme_group.addWidget(custom)
-        custom.hide()
-        themes.currentIndexChanged.connect(lambda:self.theme_custom.setVisible(themes.currentData()=='custom'))
+        self.theme_custom=SettingsInlineForm(custom);theme_group.addWidget(self.theme_custom)
+        themes.currentIndexChanged.connect(lambda:self.theme_custom.set_expanded(themes.currentData()=='custom',not self._writing_widgets))
         themes.currentIndexChanged.connect(lambda:self.refresh_disclosure_layout(self.theme_custom))
         shape_group=group('卡片形态')
         self.mode=self.presentation_segments([('自动','auto'),('胶囊','mini'),('极简','minimal')])
@@ -252,7 +267,7 @@ class SettingsDialog(QDialog):
         self.section(behavior,'自主活动',None)
         self.check(behavior,'wandering','允许自主走动')
         self.roaming_button=QPushButton('走动设置  ›');self.roaming_button.setObjectName('open_roaming_settings');behavior.addRow(self.roaming_button)
-        set_theme_style(self.roaming_button,'QPushButton#open_roaming_settings{background:#e8dff0;color:#75618d;border:0;border-radius:7px;padding:6px 9px;}QPushButton#open_roaming_settings:hover{background:#ded2e7;}QPushButton#open_roaming_settings:pressed{background:#d6c5ed;}QPushButton#open_roaming_settings:disabled{background:#efebf2;color:#706879;}')
+        set_theme_style(self.roaming_button,'QPushButton#open_roaming_settings{background:#f5f2f7;color:#75618d;border:0;border-radius:7px;padding:6px 9px;}QPushButton#open_roaming_settings:hover{background:#e8dff0;}QPushButton#open_roaming_settings:pressed{background:#ded2e7;}QPushButton#open_roaming_settings:disabled{background:transparent;color:#706879;}')
         self.check(behavior,'edge_docking','允许贴边')
         self.check(behavior,'no_move','锁定人物位置')
         self.check(behavior,'drag_physics','松手后惯性滑行')
@@ -325,7 +340,7 @@ class SettingsDialog(QDialog):
         self.path_status=QLabel();self.path_status.setWordWrap(True);paths.addRow(self.path_status)
         self.connection_text=hide_scrollbars(QPlainTextEdit());self.connection_text.setReadOnly(True);self.connection_text.setMaximumHeight(140);self.connection_text.setAccessibleName('最近一次连接检测报告')
         self.connection_text.setPlainText('点击“检测连接与额度”生成只读报告；不会发送对话或消耗 Token。');paths.addRow(self.connection_text)
-        self.paths_card=AnimatedDisclosure(path_body);connection.addRow(self.paths_card);self.path_toggle.toggled.connect(self.paths_card.set_expanded)
+        self.paths_card=AnimatedDisclosure(path_body);connection.addRow(self.paths_card);self.path_toggle.bind(self.paths_card)
         self.path_source.currentIndexChanged.connect(self.path_source_changed);self.path_source_changed()
 
     def open_pricing(self):
@@ -341,6 +356,8 @@ class SettingsDialog(QDialog):
             self.section(library,'内置动画画质',None)
             from material_controller import MaterialPanel
             self.material_panel=MaterialPanel(pet.materials);library.addRow(self.material_panel)
+            self.material_panel.action.setProperty('role','primary')
+            self.material_panel.choice.setProperty('largeCardPalette',True)
             # Quality choices and download controls share a row in the wide
             # dialog. Stack them here without replacing controller behavior.
             layout=self.material_panel.layout();choice=self.material_panel.choice
@@ -355,14 +372,16 @@ class SettingsDialog(QDialog):
         tool=QPushButton('WebM 转换工具…');tool.clicked.connect(self.select_converter);library.addRow(tool)
         self.section(library,'动作预览与检查',None)
         self.actions=QComboBox();library.addRow('动作分类与预览',self.actions)
-        button=QPushButton('静音预览所选动作');button.clicked.connect(self.preview);library.addRow(button)
-        button=QPushButton('检查所有素材');button.clicked.connect(self.validate);library.addRow(button)
+        tools=QHBoxLayout();tools.setSpacing(6)
+        button=QPushButton('静音预览所选动作');button.clicked.connect(self.preview);tools.addWidget(button)
+        button=QPushButton('检查所有素材');button.clicked.connect(self.validate);tools.addWidget(button)
+        library.addRow(tools)
         self.library_status=QLabel();self.library_status.setWordWrap(True);library.addRow(self.library_status)
 
     def build_page_4(self):
         pet=self.pet
         chat=self.tab('闲聊与台词')
-        self.section(chat,'自动台词',None)
+        self.section(chat,'说话时机',None)
         self.check(chat,'self_talk','启用自动台词')
         self.check(chat,'talk_quiet','Codex 工作时不自言自语')
         self.number(chat,'talk_min','最短间隔',5,3600,5,suffix=' 秒');self.number(chat,'talk_max','最长间隔',5,7200,5,suffix=' 秒')
@@ -371,11 +390,10 @@ class SettingsDialog(QDialog):
         self.field_tabs['talk_lines']=self._building_index;self.field_titles['talk_lines']='自定义台词';self.lines.textChanged.connect(lambda:self.edited('talk_lines'))
 
     def build_page_5(self):
-        """维护页保留当前平台可执行的更新、安装和数据入口"""
-        from app_updates import program_updates_supported
         pet=self.pet
-        program_supported=program_updates_supported()
         maintenance=self.tab('更新与维护')
+        from app_updates import program_updates_supported
+        program_supported=program_updates_supported()
         self.section(maintenance,'软件更新' if program_supported else '动画更新',None)
         if program_supported:self.check(maintenance,'update_checks','自动检查更新（不自动下载）')
         if hasattr(pet,'updates'):
@@ -383,23 +401,27 @@ class SettingsDialog(QDialog):
             self.update_panel=UpdatePanel(pet.updates);maintenance.addRow(self.update_panel)
         else:
             maintenance.addRow(QLabel('当前版本 '+VERSION))
-        self.section(maintenance,'诊断与安装',None)
-        button=QPushButton('导出诊断');button.setToolTip('导出诊断报告，不含对话和密钥');button.clicked.connect(pet.export_diagnostics);maintenance.addRow(button)
+        self.section(maintenance,'诊断与安装' if program_supported else '诊断',None)
+        tools=QHBoxLayout();tools.setSpacing(6)
+        button=QPushButton('导出诊断');button.setToolTip('导出诊断报告，不含对话和密钥');button.clicked.connect(pet.export_diagnostics);tools.addWidget(button)
         if program_supported and hasattr(pet,'open_install_manager'):
-            button=QPushButton('程序位置与安装管理');button.clicked.connect(pet.open_install_manager);maintenance.addRow(button)
+            button=QPushButton('程序位置与安装管理');button.clicked.connect(pet.open_install_manager);tools.addWidget(button)
+        maintenance.addRow(tools)
         self.section(maintenance,'数据与恢复',None)
-        actions=[('打开数据目录','打开配置与聊天记录目录',pet.open_data),('备份设置','不含密钥与对话',pet.backup_settings),('恢复设置','恢复设置备份',pet.restore_settings)]
-        if program_supported:actions.append(('查看可清理内容','清理历史版本与备份，先预览',pet.cleanup_installations))
-        for title,hint,slot in actions:
-            button=QPushButton(title);button.setToolTip(hint);button.clicked.connect(slot);maintenance.addRow(button)
+        for actions in ((('备份设置','备份不含密钥与对话',pet.backup_settings),('恢复设置','从设置备份恢复',pet.restore_settings)),
+                        (('打开数据目录','打开配置与聊天记录目录',pet.open_data),)+((('查看可清理内容','预览可清理的历史版本与备份',pet.cleanup_installations),) if program_supported else ())):
+            actions_row=QHBoxLayout();actions_row.setSpacing(6)
+            for title,hint,slot in actions:
+                button=QPushButton(title);button.setToolTip(hint);button.clicked.connect(slot);actions_row.addWidget(button)
+            maintenance.addRow(actions_row)
 
     def section_title(self,title):
         label=QLabel(title)
-        set_theme_style(label,FONT_CSS+f'font-size:12px;font-weight:600;color:{INK};background:transparent;')
+        set_theme_style(label,FONT_CSS+f'font-size:12px;font-weight:600;color:{PRIMARY};background:transparent;')
         return label
     def section(self,form,title,note):
         if form.rowCount():
-            gap=QWidget();gap.setFixedHeight(6);form.addRow(gap)
+            gap=QWidget();gap.setFixedHeight(4);form.addRow(gap)
         form.addRow(self.section_title(title))
         if note:
             label=QLabel(note);label.setWordWrap(True);label.setMinimumWidth(0)
@@ -467,7 +489,9 @@ class SettingsDialog(QDialog):
         button,title=self.refresh_buttons[key];button.setEnabled(not busy);button.setText('查询中…' if busy else title)
     def tab(self,title):
         if title in self._page_forms:return self._page_forms[title]
-        widget=QWidget();widget.setMinimumWidth(0);form=QFormLayout(widget);form.setVerticalSpacing(4);form.setHorizontalSpacing(7);form.setContentsMargins(0,0,0,10)
+        widget=QWidget();widget.setMinimumWidth(0);form=QFormLayout(widget);form.setVerticalSpacing(4);form.setHorizontalSpacing(7);form.setContentsMargins(0,0,0,6)
+        form.setFormAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignTop)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter)
         widget.setObjectName('settings_category');set_theme_style(widget,f'QWidget#settings_category{{background:transparent;}}QLabel{{'+FONT_CSS+f'font-size:11px;color:{INK};background:transparent;}}')
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows);form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         # Lazy pages publish their real minimum before the first scroll-area
@@ -494,6 +518,7 @@ class SettingsDialog(QDialog):
         widget.toggled.connect(lambda:self.edited(key))
     def number(self,form,key,title,lo,hi,step,factor=1,suffix=''):
         widget=QDoubleSpinBox();widget.setRange(lo*factor,hi*factor);widget.setSingleStep(step*factor);widget.setDecimals(0 if step*factor>=1 else 2);widget.setSuffix(suffix)
+        set_theme_style(widget,theme_style_source(widget)+f'QAbstractSpinBox:disabled{{color:{MUTED};background:{PANEL};border-color:{PANEL};}}')
         self.fields[key]=widget;self.factors[key]=factor;self.field_tabs[key]=self._building_index;self.field_titles[key]=title;form.addRow(title,widget)
         widget.valueChanged.connect(lambda:self.edited(key))
     def size_number(self,form,key,title,limits):
@@ -517,7 +542,7 @@ class SettingsDialog(QDialog):
             if current!=settings.get('talk_lines',DEFAULTS['talk_lines']):self.lines.setPlainText(lines)
         if hasattr(self,'startup'):self.startup.setChecked(bool(settings.get('startup',False)))
         if hasattr(self,'codex_startup'):self.codex_startup.setChecked(bool(settings.get('codex_startup',False)))
-        self.theme_custom.setVisible(settings.get('theme','bailong')=='custom')
+        self.theme_custom.set_expanded(settings.get('theme','bailong')=='custom',False)
         self.fields['theme'].setCustomColors(settings)
         if hasattr(self,'roaming_editor'):self.roaming_editor.refresh()
         self._writing_widgets=False
@@ -552,7 +577,9 @@ class SettingsDialog(QDialog):
     def request_size_preview(self):
         if self._visit_active and self.draft and hasattr(self.pet,'preview_surface_sizes') and not self._size_preview_timer.isActive():
             if self.draft.dirty.intersection(('scale','card_scale')) or self.pet._surface_preview is not None:
-                self._size_preview_timer.start()
+                # A previous transition retry used 32 ms. QTimer remembers
+                # that interval unless the next drag explicitly restores it.
+                self._size_preview_timer.start(16)
 
     def preview_size_draft(self):
         if not self._visit_active or not self.draft:return

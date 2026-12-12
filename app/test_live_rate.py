@@ -108,6 +108,16 @@ class LiveRateTests(unittest.TestCase):
         card._expire()
         self.assertEqual(card.value['rate'],20)
         self.assertIn('刚刚',card.accessibleName())
+        from PySide6.QtGui import QPainter
+        captions=[]
+        class Recorder(QPainter):
+            def drawText(self,*args):
+                captions.append(args[-1])
+                return super().drawText(*args)
+        with patch('live_rate_ui.QPainter',Recorder):
+            for card.expanded in (False,True):
+                captions.clear();card.grab()
+                self.assertIn('刚刚',captions);self.assertNotIn('实时',captions)
         card.value['details'][1]['expires']=now-1
         card._expire()
         self.assertIsNone(card.value['rate'])
@@ -166,6 +176,7 @@ class LiveRateTests(unittest.TestCase):
         value=r.snapshot(3);self.assertEqual(value['rate'],30);self.assertEqual({d['session']:d['rate'] for d in value['details']},{'a':20,'b':10})
         r.ingest('b',dict(type='task_complete'),1101,now=4)
         self.assertEqual(r.snapshot(5)['rate'],20);self.assertEqual(len(r.snapshot(5)['details']),1)
+    @patch('public_status.PublicStatus.request',new=lambda self:None)
     def test_session_popup_refresh_is_live_and_hides_with_card(self):
         from PySide6.QtCore import QPoint
         card=LiveRateCard(dict(rate=30,details=[dict(session='a',name='桌宠',rate=20),dict(session='b',name='代码检查',rate=10)]));card.resize(121,20);card.show();APP.processEvents()

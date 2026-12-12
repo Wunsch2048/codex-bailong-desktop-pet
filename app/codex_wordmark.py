@@ -79,16 +79,41 @@ _MARK_PATH = _outline()
 class CodexWordmarkButton(QToolButton):
     MARK_WIDTH = 46
     MARK_HEIGHT = 12
+    SLOT_WIDTH = 52
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from slot_motion import SlotMotion
+        self.roll = SlotMotion(self)
+
+    def set_heading(self, text, wordmark, role):
+        if (self.text(), self.property('codexWordmark'), self.property('headingRole')) == (text, wordmark, role):
+            return
+        old = self.roll.snapshot(self._draw) if self.text() else None
+        self.setProperty('codexWordmark', wordmark)
+        self.setProperty('headingRole', role)
+        self.setText(text)
+        self.roll.start(old, 165, distance=18, direction=-1 if wordmark else 1)
+
+    def hideEvent(self, event):
+        self.roll.finish()
+        super().hideEvent(event)
 
     def paintEvent(self, event):
+        painter = QPainter(self)
+        self.roll.paint(painter, self._draw)
+        painter.end()
+
+    def _draw(self, painter):
         if not self.property('codexWordmark'):
-            super().paintEvent(event)
+            from completion_badge import tones
+            role = self.property('headingRole') or 'accentText'
+            painter.setPen(QColor(tones(role)[0]))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
             return
         tint = color('#8b78a6' if self.underMouse() else '#75618d')
-        painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.translate(0, (self.height() - self.MARK_HEIGHT) / 2)
         scale = self.MARK_HEIGHT / 14  # Preserve the reference crop's proportions.
         painter.scale(scale, scale)
         painter.fillPath(_MARK_PATH, QColor(tint))
-        painter.end()

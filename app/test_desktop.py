@@ -148,7 +148,7 @@ class DesktopUiTests(unittest.TestCase):
         self.pet.on_activity(dict(kind='status',state='thinking',session='b',user_message=True,active=1))
         self.assertEqual(icon.unread,[('a','1')])
         self.pet.on_activity(dict(kind='status',state='thinking',session='a',user_message=True,active=1))
-        self.assertFalse(icon.unread);self.assertEqual(icon.visual(),'complete')
+        self.assertFalse(icon.unread);self.assertEqual(icon.visual(),'busy');self.assertEqual(icon.motion.state,'think')
 
     def test_hidden_pet_hides_bubble_on_quota_redraw(self):
         self.pet.toggle_pet();self.pet.update_quota([dict(name='一周',remaining=80,resetsAt=None)],time.time(),'live')

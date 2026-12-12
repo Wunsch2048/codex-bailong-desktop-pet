@@ -1,7 +1,7 @@
 """Compact project costs with local search and stable scrolling and local detail navigation."""
 from PySide6.QtCore import Qt,Signal,QRectF,QSize,QTimer,QEasingCurve,QAbstractAnimation,QPropertyAnimation,QVariantAnimation,QObject,QEvent,QPoint,QPointF,QThread
 from PySide6.QtGui import QPainter,QFontMetrics,QPen,QColor,QWheelEvent,QCursor
-from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLineEdit,QLabel,QToolButton,QSizePolicy,QListWidget,QListWidgetItem,QStyledItemDelegate,QStyle,QScrollArea,QStackedWidget,QFrame,QApplication,QAbstractScrollArea,QPushButton,QFileDialog,QMessageBox
+from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLineEdit,QLabel,QToolButton,QSizePolicy,QListWidget,QListWidgetItem,QStyledItemDelegate,QStyle,QScrollArea,QStackedWidget,QFrame,QApplication,QAbstractScrollArea,QPushButton,QFileDialog,QMessageBox,QMenu
 from compact_bubble import font,FONT_CSS
 from theme_registry import color
 from theme_runtime import set_theme_style
@@ -15,6 +15,13 @@ from popup_motion import AnchoredPopupEffect
 def dollars(n):
     from cost_preferences import money
     return money(n)
+
+def amount_font(value,available,preferred=20):
+    """Fit the full currency value, keeping small amounts at the normal size."""
+    for size in range(preferred,10,-1):
+        face=font(size,True)
+        if QFontMetrics(face).horizontalAdvance(value)<=available:return face
+    return face
 
 class DetailJob(QThread):
     ready=Signal(object);failed=Signal(str)
@@ -43,7 +50,7 @@ class TurnRow(QWidget):
         p.setFont(font(11));p.setPen(QColor(color('#706879')))
         stamp='未识别' if self.turn['unknown'] else datetime.fromtimestamp(self.turn['stamp']).strftime('%H:%M')
         p.drawText(2,16,stamp)
-        amount=estimated(self.turn['cost'],self.turn['tokens'],self.turn['pending_tokens']);aw=QFontMetrics(font(12,True)).horizontalAdvance(amount)+4
+        amount=detail_amount(self.turn);aw=QFontMetrics(font(12,True)).horizontalAdvance(amount)+4
         p.drawText(QRectF(43,1,max(0,w-aw-48),20),Qt.AlignmentFlag.AlignVCenter,QFontMetrics(p.font()).elidedText(' / '.join(self.turn['models']),Qt.TextElideMode.ElideRight,max(0,w-aw-48)))
         p.setFont(font(12,True));p.setPen(QColor(color('#75618d')));p.drawText(QRectF(w-aw,1,aw,20),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,amount)
         for i,(label,value) in enumerate(zip(('非缓存输入','缓存输入','输出'),self.token_parts)):
@@ -60,12 +67,13 @@ class DetailSummary(QWidget):
         p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(color('#f5f0f8')));p.drawRoundedRect(QRectF(self.rect()),10,10)
         p.setPen(QColor(color('#393343')));p.setFont(font(12,True));p.drawText(9,20,QFontMetrics(p.font()).elidedText(d['name'],Qt.TextElideMode.ElideRight,w-18))
         if self.session:
-            p.setFont(font(16,True));amount=dollars(d['cost']);aw=QFontMetrics(p.font()).horizontalAdvance(amount)
+            p.setFont(font(16,True));amount=detail_amount(d);aw=QFontMetrics(p.font()).horizontalAdvance(amount)
             p.setPen(QColor(color('#75618d')));p.drawText(QRectF(w-aw-9,30,aw,23),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,amount)
             text=(str(len(d['turns']))+' 回合 / ' if 'turns' in d else '')+compact_tokens(d['tokens'])+' Token'
             p.setFont(font(11));p.setPen(QColor(color('#706879')));p.drawText(QRectF(9,30,max(0,w-aw-25),23),Qt.AlignmentFlag.AlignVCenter,QFontMetrics(p.font()).elidedText(text,Qt.TextElideMode.ElideRight,max(0,w-aw-25)))
         else:
-            p.setFont(font(22,True));p.drawText(9,50,estimated(d['cost'],d['tokens'],d['pending_tokens']))
+            amount=estimated(d['cost'],d['tokens'],d['pending_tokens'])
+            p.setFont(amount_font(amount,w-18,22));p.drawText(9,50,amount)
             p.setFont(font(11));p.setPen(QColor(color('#706879')));p.drawText(9,77,compact_tokens(d['tokens'])+' Token');p.drawText(QRectF(110,61,w-119,22),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,str(d['sessions'])+' 会话')
 
 class MetricLine(QWidget):
@@ -174,7 +182,7 @@ class SessionButton(QToolButton):
         super().__init__();self.session=session;self.title=' '.join(str(session['name']).split());self.setAccessibleName(self.title);self.setAccessibleDescription('查看会话回合明细');self.setFixedHeight(71 if session.get('directory') else 57);self.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Fixed);self.setMinimumWidth(0);self.setCursor(Qt.CursorShape.PointingHandCursor)
         set_theme_style(self,'QToolButton{background:transparent;border:0;border-radius:7px;}QToolButton:hover{background:#f5f0f8;}')
     def paintEvent(self,event):
-        super().paintEvent(event);p=QPainter(self);p.setFont(font(12,True));p.setPen(QColor(color('#393343')));amount=dollars(self.session['cost'])+' ›';aw=min(self.width()//2,QFontMetrics(p.font()).horizontalAdvance(amount)+4)
+        super().paintEvent(event);p=QPainter(self);p.setFont(font(12,True));p.setPen(QColor(color('#393343')));amount=detail_amount(self.session)+' ›';aw=min(self.width()-40,QFontMetrics(p.font()).horizontalAdvance(amount)+4)
         self.title_rect=QRectF(8,5,max(8,self.width()-aw-23),21)
         p.drawText(self.title_rect,Qt.AlignmentFlag.AlignVCenter,QFontMetrics(p.font()).elidedText(self.title,Qt.TextElideMode.ElideRight,round(self.title_rect.width())))
         p.drawText(QRectF(self.width()-aw-8,5,aw,21),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,amount)
@@ -183,6 +191,11 @@ class SessionButton(QToolButton):
         if directory:p.drawText(8,61,QFontMetrics(p.font()).elidedText(directory,Qt.TextElideMode.ElideMiddle,max(0,self.width()-16)))
 
 def estimated(cost,tokens,pending):return dollars(None if pending and pending>=tokens else cost)
+
+def detail_amount(row):
+    pending=row.get('pending_tokens',0)
+    if pending and pending>=row['tokens']:return '待计价'
+    return ('部分 ' if pending else '')+dollars(row['cost'])
 
 class ExplanationOverlay(ReportSubpage):
     """Local, fixed-size explanation view; never resizes the report window."""
@@ -226,7 +239,7 @@ class ProjectSearchBar(QWidget):
         super().__init__(parent);self.setMinimumWidth(0);self.setFixedHeight(27)
         row=QHBoxLayout(self);row.setContentsMargins(0,0,0,0);row.setSpacing(1)
         self.edit=QLineEdit();self.edit.setMinimumWidth(0);self.edit.setPlaceholderText('项目或目录');self.edit.setAccessibleName('搜索项目名或目录');self.edit.setClearButtonEnabled(True);self.edit.setFixedHeight(27)
-        set_theme_style(self.edit,'QLineEdit{'+FONT_CSS+'font-size:12px;color:#393343;background:#f5f0f8;border:0;border-radius:6px;padding:3px 5px;}QLineEdit:focus{background:#eae1f2;}')
+        set_theme_style(self.edit,'QLineEdit{'+FONT_CSS+'font-size:12px;color:#393343;background:#f5f0f8;border:0;border-radius:7px;padding:3px 7px;}QLineEdit:focus{background:#eae1f2;}')
         row.addWidget(self.edit,1);self.button=SearchButton(self);self.button.setFixedSize(25,27);self.button.setAccessibleName('搜索项目');self.button.setProperty('headerActionHint','搜索');self.button.setCursor(Qt.CursorShape.PointingHandCursor)
         set_theme_style(self.button,'QToolButton{background:transparent;border:0;border-radius:6px;}QToolButton:hover{background:#eae1f2;}QToolButton:pressed{background:#e0d3eb;}');self.button.hide()
 
@@ -242,23 +255,23 @@ class CostSummary(QLabel):
         p.setFont(font(11));p.setPen(QColor(color('#706879')))
         if not meta.get('date_button'):p.drawText(9,18,meta.get('date_caption') or '全部时间')
         p.drawText(QRectF(100,3,rect.width()-109,20),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,current()['currency'])
-        p.setFont(font(22,True));p.setPen(QColor(color('#393343')));p.drawText(9,44,amount)
+        reserve=QFontMetrics(font(11)).horizontalAdvance('部分')+5 if meta.get('pending') else 0
+        p.setFont(amount_font(amount,rect.width()-18-reserve,22));p.setPen(QColor(color('#393343')));p.drawText(9,44,amount)
         if meta.get('pending'):
             x=9+QFontMetrics(p.font()).horizontalAdvance(amount)+5;p.setFont(font(11));p.setPen(QColor(color('#706879')));p.drawText(x,43,'部分')
         p.setFont(font(11));p.setPen(QColor(color('#706879')));p.drawText(9,65,text.split('\n')[1] if len(text.split('\n'))>1 else '')
-        p.drawText(QRectF(130,49,rect.width()-139,20),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,str(meta.get('projects',''))+' 个项目')
         def button(bounds,value):
-            p.setPen(QPen(QColor(color('#ded2e7'))));p.setBrush(QColor(color('#fcfafc')))
-            p.drawRoundedRect(bounds,5,5)
-            p.setPen(QColor(color('#514360')));p.setFont(font(11,True))
+            p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(color('#fcfafc')))
+            p.drawRoundedRect(bounds,6,6)
+            p.setPen(QColor(color('#75618d')));p.setFont(font(11,True))
             p.drawText(bounds,Qt.AlignmentFlag.AlignCenter,value)
         if meta.get('tokens'):
             p.setPen(QColor(color('#ded2e7')));p.drawLine(9,73,rect.width()-9,73)
-            p.setPen(QColor(color('#393343')));p.setFont(font(11,True));p.drawText(9,92,'计价覆盖率')
+            p.setPen(QColor(color('#706879')));p.setFont(font(12));p.drawText(9,92,'计价覆盖率')
             coverage=1-meta.get('pending',0)/meta['tokens']
             if meta.get('pending'):coverage=min(.999,coverage)
             button(QRectF(rect.width()-67,77,58,20),f'{coverage:.1%}  ›')
-        p.setFont(font(12,True));p.setPen(QColor(color('#393343')));p.drawText(9,117,'项目')
+        p.setFont(font(12,True));p.setPen(QColor(color('#393343')));p.drawText(9,117,str(meta.get('projects',0))+' 个项目')
         button(QRectF(rect.width()-93,101,84,20),'按名称  ↓' if meta.get('sort_name') else '成本降序  ↓')
 
 class DailyCostButton(QToolButton):
@@ -281,13 +294,16 @@ class DailyCostButton(QToolButton):
         self.setToolTip(status)
         self.setAccessibleName('查看昨日项目成本 '+dollars(self.amount)+('，'+status if status else ''));self.update()
     def paintEvent(self,event):
-        p=QPainter(self);half=self.width()/2
+        p=QPainter(self);half=self.width()/2;right=round(half+6)
         p.setPen(QColor(color('#706879')));p.setFont(font(12));p.drawText(0,14,'Token 用量')
-        p.drawText(round(half+5),14,'成本 ›')
+        p.drawText(right,14,'成本 ›')
         if self.partial:
             label='部分计价' if self.amount is not None else '待计价'
-            p.setFont(font(10));p.drawText(self.width()-QFontMetrics(p.font()).horizontalAdvance(label),14,label)
-        p.setPen(QColor(color('#393343')));p.setFont(font(20,True));p.drawText(0,40,compact_tokens(self.tokens));p.drawText(round(half+5),40,dollars(self.amount))
+            p.setFont(font(11));p.drawText(self.width()-QFontMetrics(p.font()).horizontalAdvance(label),14,label)
+        tokens,amount=compact_tokens(self.tokens),dollars(self.amount)
+        face=amount_font(tokens,half-3);cost_face=amount_font(amount,self.width()-right)
+        p.setPen(QColor(color('#393343')));p.setFont(face);p.drawText(0,40,tokens)
+        p.setFont(cost_face);p.drawText(right,40,amount)
     def mouseReleaseEvent(self,event):
         if event.position().x()<self.width()/2:self.setDown(False);event.accept();return
         super().mouseReleaseEvent(event)
@@ -353,16 +369,17 @@ class CostDelegate(QStyledItemDelegate):
         if option.state&QStyle.StateFlag.State_MouseOver:
             p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(color('#f5f0f8')));p.drawRoundedRect(r,7,7)
         amount=estimated(item['cost'],item['tokens'],item['pending_tokens'])
-        p.setFont(font(16,True));p.setPen(QColor(color('#75618d')));aw=QFontMetrics(p.font()).horizontalAdvance(amount)+6
-        p.drawText(r.adjusted(7,4,-7,0),Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignRight,amount)
-        p.setFont(font(12,True));p.setPen(QColor(color('#393343')));p.drawText(7,20,QFontMetrics(p.font()).elidedText(item['name'],Qt.TextElideMode.ElideRight,max(8,int(r.width())-aw-21)))
+        p.setFont(amount_font(amount,r.width()-78,16));p.setPen(QColor(color('#75618d')));aw=QFontMetrics(p.font()).horizontalAdvance(amount)+6
+        p.drawText(r.adjusted(9,0,-9,26-r.height()),Qt.AlignmentFlag.AlignVCenter|Qt.AlignmentFlag.AlignRight,amount)
+        p.setFont(font(12,True));p.setPen(QColor(color('#393343')));p.drawText(9,19,QFontMetrics(p.font()).elidedText(item['name'],Qt.TextElideMode.ElideRight,max(8,int(r.width())-aw-24)))
         p.setFont(font(11));p.setPen(QColor(color('#706879')));y=39
         if item.get('duplicate'):
-            p.drawText(7,y,QFontMetrics(p.font()).elidedText(item['path'],Qt.TextElideMode.ElideMiddle,int(r.width())-14));y+=18
-        p.drawText(7,y,compact_tokens(item['tokens'])+' Token')
-        p.drawText(r.adjusted(7,y-14,-7,0),Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignRight,str(item['sessions'])+' 会话')
-        p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(color('#f5f0f8')));p.drawRoundedRect(QRectF(7,y+9,r.width()-14,3),1.5,1.5)
-        p.setBrush(QColor(color('#8b78a6')));p.drawRoundedRect(QRectF(7,y+9,(r.width()-14)*item.get('share',0),3),1.5,1.5);p.restore()
+            p.drawText(9,y,QFontMetrics(p.font()).elidedText(item['path'],Qt.TextElideMode.ElideMiddle,int(r.width())-18));y+=18
+        line=QRectF(9,y-15,r.width()-18,19)
+        p.drawText(line,Qt.AlignmentFlag.AlignVCenter,compact_tokens(item['tokens'])+' Token')
+        p.drawText(line,Qt.AlignmentFlag.AlignVCenter|Qt.AlignmentFlag.AlignRight,str(item['sessions'])+' 会话')
+        p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(color('#f5f0f8')));p.drawRoundedRect(QRectF(9,y+9,r.width()-18,3),1.5,1.5)
+        p.setBrush(QColor(color('#8b78a6')));p.drawRoundedRect(QRectF(9,y+9,(r.width()-18)*item.get('share',0),3),1.5,1.5);p.restore()
 
 class ProjectCosts(QWidget):
     changed=Signal()
@@ -370,7 +387,7 @@ class ProjectCosts(QWidget):
     def __init__(self,parent=None,search_bar=None):
         super().__init__(parent);self.data={};self.period='all';self.archive='active';self.selected=None;self._detail_key=None
         self.session_rows=None;self.session=None;self.detail_job=None;self.detail_ticket=0;self._sessions_key=None;self.session_order='time';self.session_position=0
-        self.turn_error=''
+        self.turn_error='';self._turn_scroll=None
         from turn_detail_cache import shared
         self.turn_cache=shared();self.turn_cache.changed.connect(self.turn_cache_changed);self._turn_request_key=None
         self.setMinimumWidth(0);self.setMinimumHeight(230)
@@ -499,6 +516,10 @@ class ProjectCosts(QWidget):
         if self.session is not None:
             self.open_session(None);return
         self.select(None)
+    def _detach_turns(self):
+        # Turn jobs belong to the cache and may outlive this page.
+        if self._turn_request_key is not None:self.detail_job=None
+        self._turn_request_key=None;self.turn_error='';self._turn_scroll=None
     def open_session(self,session):
         position=self.details.verticalScrollBar().value()
         if session:self.session_position=position
@@ -506,31 +527,40 @@ class ProjectCosts(QWidget):
         if session is None and self.detail_job and self._turn_request_key is None:
             self.detail_job.requestInterruption();self.detail_job=None;self.detail_ticket+=1
         self.session=dict(session) if session else None
+        self._detach_turns()
         if session and 'turns' not in session:self.load_turns(session)
         self._detail_key=None;self.refresh();self.details.verticalScrollBar().setValue(0 if session else self.session_position)
         self._detail_transition+=1;ticket=self._detail_transition
         if frame is not None:self.detail_motion.hold(frame,self.rect());QTimer.singleShot(0,self,lambda:self._present_detail(ticket,frame,session is not None))
-    def load_turns(self,session):
+    def _turn_scope(self):
+        # Resolve the relative day once, for both the job and its cache key.
+        if self.period=='yesterday' and self.data.get('yesterday'):
+            from datetime import date
+            from report_dates import range_key
+            day=date.fromisoformat(self.data['yesterday'])
+            return range_key((day,day))
+        return self.period
+    def _turn_key(self,session):
         pet=self.owner_pet();index=getattr(getattr(pet,'activity',None),'token_index',None);path=getattr(self,'detail_index_path',None) or getattr(index,'path',None)
-        key=(str(path),session['id'],self.period,self.data.get('price_revision'),session['tokens'],session.get('detail_revision'))
+        key=(str(path),session['id'],self._turn_scope(),self.data.get('price_revision'),session['tokens'],session.get('detail_revision'))
+        return key,path,getattr(index,'home',None)
+    def load_turns(self,session):
+        key,path,home=self._turn_key(session)
         self.turn_error='';self._turn_request_key=key
         turns,exact=self.turn_cache.lookup(key)
         if turns is not None:self.session=dict(session,turns=turns,syncing=not exact)
         if exact:self.detail_job=None;return
         if not path:self.turn_error='暂无可读取明细';return
         project=next(p for p in self.data['ranges'][self.period] if p['id']==self.selected)
-        self.detail_job=self.turn_cache.request(key,lambda p=path,scope=dict(project,session_ids=[session['id']]),period=self.period,home=getattr(index,'home',None),prices=self.data.get('price_table'),history=self.data.get('price_history'):DetailJob(p,scope,period,home,prices,history))
+        self.detail_job=self.turn_cache.request(key,lambda p=path,scope=dict(project,session_ids=[session['id']]),period=key[2],prices=self.data.get('price_table'),history=self.data.get('price_history'):DetailJob(p,scope,period,home,prices,history))
     def turn_cache_changed(self,key,result):
         wanted=self._turn_request_key
-        if wanted is None or key[:4]!=wanted[:4]:return
+        if key!=wanted or key[2]!=self._turn_scope():return
         self.detail_job=None
         if not self.session or self.session['id']!=key[1]:return
-        if 'error' in result:
-            if key!=wanted:return
-            self.turn_error=result['error']
-        else:self.session=dict(self.session,turns=result['turns'],syncing=key!=wanted)
-        if not self.isVisible():self._detail_key=None;return
-        self._detail_key=None;self.refresh()
+        if 'error' in result:self.turn_error=result['error']
+        else:self.session=dict(self.session,turns=result['turns'],syncing=False)
+        if self.isVisible():self.refresh()
     def session_body(self,session):
         from datetime import datetime
         body=QWidget();layout=QVBoxLayout(body);layout.setContentsMargins(0,0,2,0);layout.setSpacing(3)
@@ -607,8 +637,18 @@ class ProjectCosts(QWidget):
             '正在整理历史记录。' if self.data.get('initial_pending') else '正在同步新增记录。' if self.data.get('pending') else '按已读取记录估算，其他设备的用量可能不完整。'])
         self.explanation.destroyed.connect(lambda:setattr(self,'explanation',None))
     def set_data(self,data,period,date_caption=None,calendar_enabled=False):
-        if period!=self.period:self.session=None;self.turn_limit=60
+        if period!=self.period:self._detach_turns();self.session=None;self.turn_limit=60
         self.data=data or {};self.period=period
+        if self.session and self.selected is not None:
+            project=next((p for p in self.data.get('ranges',{}).get(period,()) if p['id']==self.selected),{})
+            summary=next((s for s in project.get('session_usage',()) if s['id']==self.session['id']),None)
+            if not summary:
+                self.session=None;self._detach_turns()
+            elif self._turn_request_key and self._turn_key(summary)[0]!=self._turn_request_key:
+                if self._turn_scroll is None:self._turn_scroll=self.details.verticalScrollBar().value()
+                self.session=dict(summary)
+                self.load_turns(summary)
+            else:self.session.update(summary)
         self.date_caption=date_caption or '';self.calendar_enabled=calendar_enabled;self.refresh()
     def eventFilter(self,obj,event):
         if obj is self.list.viewport() and event.type() in (QEvent.Type.Resize,QEvent.Type.Show):
@@ -617,7 +657,7 @@ class ProjectCosts(QWidget):
     def _sync_date_button(self,*_):
         item=self.list.item(0)
         rect=self.list.visualItemRect(item) if item else None
-        visible=self.calendar_enabled and self.stack.currentWidget() is self.list and rect is not None and rect.y()>=-2
+        visible=self.calendar_enabled and self.stack.currentWidget() is self.list and rect is not None and rect.y()>-26
         self.date_button.setVisible(visible)
         if visible:
             self.date_button.setText(self.date_caption)
@@ -626,6 +666,7 @@ class ProjectCosts(QWidget):
             self.date_button.raise_()
     def reset_navigation(self):
         """Fresh entry starts at the list's top; in-visit Back keeps its position."""
+        self._detach_turns()
         self._detail_transition+=1;self.detail_motion.clear();self.session=None;self.turn_limit=60
         self.list_scroll.animation.stop();self.detail_scroll.animation.stop()
         self.list.verticalScrollBar().setValue(0);self.details.verticalScrollBar().setValue(0);self._detail_key=None
@@ -642,6 +683,7 @@ class ProjectCosts(QWidget):
         self.list_scroll.animation.stop();self.detail_scroll.animation.stop()
         entering=target is not None
         ticket,frame=self._hold_detail_frame()
+        self._detach_turns()
         self.selected=target;self.session=None;self.project_part='sessions';self.turn_limit=60;self.refresh()
         if entering:
             self.details.verticalScrollBar().setValue(0)
@@ -733,10 +775,12 @@ class ProjectCosts(QWidget):
                 summary=next((s for s in (self.session_rows or []) if s['id']==self.session['id']),None)
                 if summary:self.session=dict(self.session,name=summary['name'])
             cost=selected['cost'];tokens=selected['tokens'];unknown=selected['pending_tokens']
-            key=(selected,self.data.get('pending'),self.data.get('initial_pending'),self.data.get('price_revision'),self.session['id'] if self.session else None,id(self.session.get('turns')) if self.session else None,self.turn_error,self.session_order,getattr(self,'turn_limit',60))
+            key=(selected,self.data.get('pending'),self.data.get('initial_pending'),self.data.get('price_revision'),self.session['id'] if self.session else None,id(self.session.get('turns')) if self.session else None,self.turn_error,self.session_order,getattr(self,'turn_limit',60),self._turn_request_key)
             if key!=self._detail_key:
                 position=self.details.verticalScrollBar().value();old=self.details.takeWidget()
                 self.details.setWidget(self.session_body(self.session) if self.session else self.detail_body(selected));self.details.verticalScrollBar().setValue(position if self._detail_key and self._detail_key[0]['id']==selected['id'] else 0)
+                if self._turn_scroll is not None and self.session and 'turns' in self.session:
+                    self.details.verticalScrollBar().setValue(self._turn_scroll);self._turn_scroll=None
                 if old:old.deleteLater()
                 self._detail_key=key
             self.back.setText('‹ 项目' if not self.session else '‹ '+selected['name'])

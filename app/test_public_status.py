@@ -1,6 +1,6 @@
 import unittest
 
-from public_status import decode_status
+from public_status import PublicStatus,decode_status
 
 
 def summary(*, components=(), incidents=(), indicator='minor'):
@@ -10,6 +10,30 @@ def summary(*, components=(), incidents=(), indicator='minor'):
 
 class CodexPublicStatusTests(unittest.TestCase):
     desktop = dict(id='desktop', name='Codex in ChatGPT Desktop', status='operational')
+
+    def test_late_signals_neither_use_deleted_replies_nor_consume_new_requests(self):
+        from PySide6.QtCore import QObject, Signal
+        from shiboken6 import delete
+        from unittest.mock import patch
+        class Reply(QObject):
+            finished=Signal()
+            readyRead=Signal()
+        with patch('public_status.QNetworkAccessManager'):
+            service=PublicStatus()
+        previous=Reply()
+        previous.readyRead.connect(service._limit)
+        previous.finished.connect(service._finished)
+        active=Reply()
+        service.reply=active
+        previous.readyRead.emit()
+        previous.finished.emit()
+        self.assertIs(service.reply,active)
+        delete(active)
+        service._limit()
+        self.assertIsNone(service.reply)
+        service.reply=active
+        service._finished()
+        self.assertIsNone(service.reply)
 
     def test_unrelated_incidents_do_not_warn_or_appear_in_details(self):
         result = decode_status(summary(components=[self.desktop], incidents=[

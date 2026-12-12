@@ -86,8 +86,8 @@ class BubbleTests(unittest.TestCase):
         watcher=WatchPaint()
         b.installEventFilter(watcher)
         clear=b.clear
-        def clear_and_flush():
-            clear()
+        def clear_and_flush(*args, **kwargs):
+            clear(*args, **kwargs)
             b.repaint()
         try:
             with patch.object(b,'clear',side_effect=clear_and_flush):

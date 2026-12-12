@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from storage_locations import plain, reparse
+from session_read_state import session_id
 
 FOLDER = 'bailong-compaction'
 PHASES = {'PreCompact': 'start', 'PostCompact': 'end'}
@@ -66,23 +67,32 @@ def _evidence(path, state, now):
     return None, 0
 
 
-def poll(home, targets, reducer, ipc_health, now=None):
+def poll(home, targets, reducer, ipc_health, now=None, *, ready_sessions=None):
     """Project evidence for known turns. IPC resumes ownership after a snapshot."""
     events = []
     latest = 0
     now = time.time() if now is None else now
     folder = Path(home) / FOLDER
-    use_hook = ipc_health.get('code') != 'ipc_ready' and bool(targets) and folder.is_dir()
+    if ready_sessions is None:
+        ready_sessions=set(targets) if ipc_health.get('code')=='ipc_ready' else set()
+    # Rotating a four-slot IPC subscription is not a PostCompact. Follow an
+    # already observed start until its matching end, expiry or IPC takeover.
+    sessions={alias:sid for sid,alias in targets.items()}
+    for alias,state in reducer.sessions.items():
+        if state.hook_compacting:sessions.setdefault(alias,session_id(alias))
+    use_hook=any(sid not in ready_sessions for sid in sessions.values()) and folder.is_dir()
     if use_hook:
         try:
             folder = plain(folder)
         except (OSError, ValueError):
             use_hook = False
-    sessions = {alias: sid for sid, alias in targets.items()} if use_hook else {}
     for alias, state in reducer.sessions.items():
         sid = identifier(sessions[alias]) if alias in sessions else None
         value = False
-        if sid and not state.source_hidden:
+        if isinstance(ready_sessions,dict) and sid in ready_sessions and not state.compacting:
+            # A later non-compacting snapshot supersedes stale hook evidence.
+            state.compaction_ended_at=max(state.compaction_ended_at,ready_sessions[sid])
+        if use_hook and sid and sid not in ready_sessions and not state.source_hidden:
             started_turn, start = _evidence(folder / f'{sid}.start.json', state, now)
             ended_turn, end = _evidence(folder / f'{sid}.end.json', state, now)
             latest = max(latest, start, end)

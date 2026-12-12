@@ -141,19 +141,9 @@ def close_cli(process):
     except (OSError,ValueError):pass
 
 def quota_windows(data,allow_empty=False):
-    buckets = data.get('rateLimitsByLimitId') or {}
-    bucket = buckets.get('codex') or data.get('rateLimits')
+    from enhanced_core import codex_limits,windows_from_limits
+    bucket=codex_limits(data)
     if not bucket: raise RuntimeError('当前账户没有可读取的 Codex 额度。')
-    windows=[]
-    for key in ('primary','secondary'):
-        window=bucket.get(key)
-        if not window: continue
-        minutes=window.get('windowDurationMins')
-        name={300:'5小时',10080:'一周'}.get(minutes, f'{minutes}分钟' if minutes else '额度窗口')
-        used=window.get('usedPercent')
-        remaining=None if used is None else max(0,min(100,100-float(used)))
-        item={'name':name,'remaining':remaining,'resetsAt':window.get('resetsAt')}
-        if bucket.get('planType'):item['plan']=str(bucket['planType'])[:40].lower()
-        windows.append(item)
+    windows=windows_from_limits(bucket,allow_unknown=True)
     if not windows and not allow_empty: raise RuntimeError('服务器暂未提供额度窗口。')
     return windows

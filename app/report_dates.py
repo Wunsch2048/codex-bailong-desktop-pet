@@ -35,7 +35,7 @@ def period_text(period, bounds, *, cost=False, full=False):
     if period==DAY:return f'{first.year}.{first.month}.{first.day}'
     sep='.' if cost else '/'
     def part(value):
-        prefix=f'{value.year}{sep}' if first.year!=last.year else ''
+        prefix=f'{value.year}{sep}' if first.year!=last.year and (cost or full) else ''
         return f'{prefix}{value.month}{sep}{value.day}'
     return f'{part(first)} – {part(last)}'
 
@@ -73,9 +73,9 @@ def quota_days(cycle, zone=None):
     return first,last
 
 
-def quota_text(cycle, zone=None):
+def quota_text(cycle, zone=None, *, compact=False):
     first,last=quota_span(cycle,zone)
-    pattern='%Y/%m/%d %H:%M' if first.year!=last.year else '%m/%d %H:%M'
+    pattern='%Y/%m/%d %H:%M' if first.year!=last.year and not compact else '%m/%d %H:%M'
     if not cycle.get('closed') and (cycle.get('reset_at') or 0)<=cycle['start']:
         return f'{first:{pattern}} – 至今'
     return f'{first:{pattern}} – {last:{pattern}}'

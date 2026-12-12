@@ -40,6 +40,23 @@ def painted_text(widget):
 
 
 class QuotaCardTests(unittest.TestCase):
+    def test_enlarged_quota_rows_keep_badges_and_tracks_inside_their_hover_row(self):
+        for expanded in (False,True):
+            for scale in (1,1.1,1.25):
+                for dual in (False,True):
+                    windows=[dict(name='一周',remaining=67)]
+                    if dual:windows.insert(0,dict(name='5小时',remaining=14))
+                    alert=dict(change=8,description='参考差异')
+                    card=QuotaSummary(windows,expanded=expanded,anomaly=alert);self.windows.append(card)
+                    card.setFixedSize(round((158 if expanded else 116)*scale),round(card.height()*scale))
+                    card.show();drain()
+                    self.assertTrue(card.row_rect(card.week_index).contains(card.alert_rect()))
+                    for i in range(len(card.items)):
+                        self.assertTrue(card.row_rect(i).contains(card.value_rect(i)))
+                        self.assertTrue(card.row_rect(i).contains(card.track_rect(i)))
+                        self.assertLess(card.value_rect(i).bottom(),card.track_rect(i).top()+1)
+                    if not dual:self.assertAlmostEqual(card.track_rect(0).center().y()/card.height(),.65,delta=.025)
+
     def test_increase_and_decline_use_distinct_green_and_red_badges(self):
         cards=[]
         try:

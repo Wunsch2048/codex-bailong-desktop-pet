@@ -10,6 +10,17 @@ from quota_history import WEEK,migrate,store,record_line,partition,summarize_cyc
 
 
 class QuotaHistoryTests(unittest.TestCase):
+    def test_live_confirmation_keeps_earliest_matching_log_without_reusing_an_old_boundary(self):
+        s=self.start
+        rows=[(s+1,s+WEEK,31,'live','a',None,''),
+              (s+60,s+60+WEEK,100,'log','b',None,''),
+              (s+70,s+70+WEEK,100,'log','b',None,'')]
+        self.assertEqual(len(partition(rows)),1)
+        periods=partition(rows+[(s+72,s+72+WEEK,100,'live','b',s+1,'extra')])
+        self.assertEqual(len(periods),2)
+        self.assertEqual((periods[0]['end'],periods[1]['start']),(s+60,s+60))
+        self.assertEqual(periods[1]['kind'],'changed')
+
     def test_pro_doubling_preserves_cycle_and_normalizes_old_denominator(self):
         s=self.start;deadline=s+WEEK
         samples=[(s+t,deadline,r,'live','prolite',None,'') for t,r in [(1,100),(100,13),(200,56),(300,56),(400,50)]]
@@ -243,6 +254,11 @@ class QuotaHistoryTests(unittest.TestCase):
         self.assertFalse(current['closed'])
         self.assertEqual((current['used'],current['records']),(1000,2))
         self.assertEqual((prior['start'],prior['end']),(previous,start))
+        switched=start+WEEK-3600
+        store(self.db,switched,switched+WEEK,100,'live',plan='plus')
+        prior=summarize_cycles(self.db,switched+1)[1]
+        self.assertEqual((prior['id'],prior['reset_at']),(current['id'],later+WEEK))
+        self.assertEqual((prior['start'],prior['end'],prior['used']),(start,switched,1000))
 
     def test_closed_cache_with_an_obsolete_cycle_span_is_recomputed(self):
         s=self.start

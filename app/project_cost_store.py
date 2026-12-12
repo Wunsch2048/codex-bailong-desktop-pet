@@ -6,6 +6,7 @@ from collections import OrderedDict
 _HASHES={}
 _STATES=OrderedDict()
 AUDIT_SECONDS=300
+PARSER_REVISION=5
 
 def remember(path,token,offset,hasher):
     key=(str(path),token);_STATES[key]=(offset,hasher.copy());_STATES.move_to_end(key)
@@ -66,14 +67,16 @@ def scan(db,path,stop,deadline,parse_line):
     stat=path.stat();now=time.time();hasher=None
     upgrade=False
     state=json.loads(active[3]) if active else json.loads(work[2]) if work else {}
-    if (active or work) and state.get('parser_revision',0)<4 and not (work and json.loads(work[2]).get('parser_revision')==4):
-        from token_analytics import continuation
-        with path.open('rb') as stream:
-            try:upgrade=continuation(json.loads(stream.readline(4*1024*1024)))
-            except (ValueError,UnicodeError):pass
+    if (active or work) and state.get('parser_revision',0)<PARSER_REVISION and not (work and json.loads(work[2]).get('parser_revision')==PARSER_REVISION):
+        upgrade=bool(state.get('fork'))
+        if state.get('parser_revision',0)<4:
+            from token_analytics import continuation
+            with path.open('rb') as stream:
+                try:upgrade=upgrade or continuation(json.loads(stream.readline(4*1024*1024)))
+                except (ValueError,UnicodeError):pass
         if upgrade:work=None
         elif active:
-            state['parser_revision']=4
+            state['parser_revision']=PARSER_REVISION
             db.execute('UPDATE cost_source_active SET state=? WHERE path=?',(json.dumps(state),key))
             active=(*active[:3],json.dumps(state),*active[4:])
     if work:
@@ -111,7 +114,7 @@ def scan(db,path,stop,deadline,parse_line):
                 db.execute('UPDATE cost_source_active SET checked=?,fingerprint=?,archived=? WHERE path=?',(verified_at,json.dumps(current),archived,key));return False
             append=valid and stat.st_size>active[2]
         revision=uuid.uuid4().hex
-        offset,state=(active[2],json.loads(active[3])) if append else (0,{'parser_revision':4})
+        offset,state=(active[2],json.loads(active[3])) if append else (0,{'parser_revision':PARSER_REVISION})
         state['_cost_full_checked']=verified_at
         # Work holds only the appended delta. The confirmed revision stays
         # readable until the new complete-line prefix has passed verification.

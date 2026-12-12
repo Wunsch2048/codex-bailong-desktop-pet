@@ -33,22 +33,79 @@ COLORS=MODEL_COLORS
 CYCLE_SURFACE='#f5f0f8';CYCLE_INK='#393343';CYCLE_MUTED='#706879'
 CYCLE_ACCENT='#8b78a6';CYCLE_TRACK='#e4dfea'
 
+class ReportTabs(QWidget):
+    """The selected tab travels on the body slide's clock, including reversals."""
+    def __init__(self,animation):
+        super().__init__()
+        self.pill=None
+        animation.valueChanged.connect(self.advance)
+        animation.stateChanged.connect(self.state_changed)
+
+    def current_rect(self,selected):
+        return QRectF(self.pill if self.pill is not None else selected.geometry())
+
+    def travel(self,source,target):
+        self.pill=self.source=source;self.target=QRectF(target.geometry())
+        self.update()
+
+    def advance(self,progress):
+        if self.pill is None:return
+        self.pill=self.source.translated((self.target.x()-self.source.x())*progress,0.)
+        self.update()
+
+    def state_changed(self,state,old):
+        if state==QAbstractAnimation.State.Stopped and self.pill is not None:
+            self.pill=None
+            self.update()
+
+    def paintEvent(self,event):
+        if self.pill is None:return
+        p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(theme_color(PRIMARY)))
+        p.drawRoundedRect(self.pill,7,7)
+
+
+class ReportTabButton(QToolButton):
+    def paintEvent(self,event):
+        pill=self.parentWidget().pill
+        if pill is None:
+            super().paintEvent(event);return
+        # Clip the moving accent's text instead of swapping label colours at
+        # click time. Buttons stay live and keep their ordinary checked state.
+        p=QPainter(self)
+        highlight=QPainterPath();highlight.addRoundedRect(pill.translated(-self.x(),-self.y()),7,7)
+        outside=QPainterPath();outside.addRect(QRectF(self.rect()));outside.addPath(highlight)
+        p.setClipPath(outside);p.setPen(QColor(theme_color(MUTED)))
+        p.drawText(self.rect(),Qt.AlignmentFlag.AlignCenter,self.text())
+        p.setClipPath(highlight)
+        p.setPen(QColor(theme_color('#ffffff')))
+        p.drawText(self.rect(),Qt.AlignmentFlag.AlignCenter,self.text())
+
+
 def tab(text,slot,checked=False,checkable=True):
-    b=QToolButton();b.setText(text);b.setCheckable(checkable);b.setChecked(checked);b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-    b.setCursor(Qt.CursorShape.PointingHandCursor);b.setFixedHeight(23)
-    set_theme_style(b,'QToolButton{'+FONT_CSS+'font-size:12px;font-weight:500;color:#706879;border:0;border-radius:5px;padding:2px 4px;background:transparent;}QToolButton:hover{background:#f0e9f6;}QToolButton:checked{color:#514360;background:#eae1f2;font-weight:600;}')
+    b=ReportTabButton() if checkable else QToolButton()
+    b.setText(text);b.setCheckable(checkable);b.setChecked(checked);b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    b.setCursor(Qt.CursorShape.PointingHandCursor);b.setFixedHeight(25)
+    if checkable:b.setFixedWidth(50)
+    set_theme_style(b,'QToolButton{'+FONT_CSS+'font-size:12px;font-weight:500;color:#706879;border:0;border-radius:7px;padding:1px 4px;background:transparent;}'
+                    'QToolButton:hover{background:#f0e9f6;}QToolButton:checked{color:#ffffff;background:#75618d;font-weight:600;}')
     b.clicked.connect(slot);return b
 
 class ScopeReadout(QLabel):
     def __init__(self,caption,parent=None):
         super().__init__(parent);self.caption=caption;self.unit=''
         self.setMinimumWidth(0);self.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed);self.setFixedHeight(24)
+    def value_layout(self):
+        small=QFontMetrics(font(11));unit=small.horizontalAdvance(self.unit)+3 if self.unit else 0
+        minimum=small.horizontalAdvance(self.caption)+4
+        for size in (16,15,14,13,12,11):
+            large=font(size,True);available=self.width()-unit-QFontMetrics(large).horizontalAdvance(self.text())
+            if available>=minimum:break
+        return large,max(minimum,min(available,small.horizontalAdvance('全模型速率')+6)),unit
     def paintEvent(self,event):
-        p=QPainter(self);small=font(11);large=font(16,True);fm=QFontMetrics(large)
+        p=QPainter(self);small=font(11);large,x,unit_width=self.value_layout();fm=QFontMetrics(large)
         baseline=(self.height()-fm.height())//2+fm.ascent()
         p.setFont(small);p.setPen(QColor(theme_color(MUTED)));p.drawText(0,baseline,self.caption)
-        x=QFontMetrics(small).horizontalAdvance(self.caption)+4
-        unit_width=QFontMetrics(small).horizontalAdvance(self.unit)+3 if self.unit else 0
         shown=fm.elidedText(self.text(),Qt.TextElideMode.ElideRight,max(0,self.width()-x-unit_width))
         p.setFont(large);p.setPen(QColor(theme_color(INK)));p.drawText(x,baseline,shown)
         if self.unit:
@@ -67,15 +124,17 @@ class OverviewStats(QWidget):
         cells=[('会话数',f"{r.get('sessions',0):,}"),('活跃天数',str(r.get('active_days',0))),
                ('Token 总量',compact_tokens(r.get('all_total',0))),('最常用模型',r.get('favorite_model','暂无记录')),
                ('消息数',f"{r.get('messages',0):,}"),('高峰时段',f"{r['peak_hour']:02}:00–{r['peak_hour']+1:02}:00" if r.get('peak_hour') is not None else '暂无用量')]
-        p.setPen(QColor(theme_color(PRIMARY)));p.setFont(font(11));p.drawText(QRectF(1,0,self.width()-2,16),Qt.AlignmentFlag.AlignVCenter,'累计  本机记录')
+        p.setPen(QColor(theme_color(INK)));p.setFont(font(12,True));p.drawText(QRectF(1,0,self.width()-2,16),Qt.AlignmentFlag.AlignVCenter,'累计统计')
         p.drawText(QRectF(1,105,self.width()-2,18),Qt.AlignmentFlag.AlignVCenter,'昨日')
-        p.setPen(QColor(theme_color(MUTED)));p.drawText(QRectF(1,105,self.width()-2,18),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,f"{r.get('messages',0):,} 条消息")
+        p.setPen(QColor(theme_color(MUTED)));p.setFont(font(11))
+        p.drawText(QRectF(32,105,self.width()/2-32,18),Qt.AlignmentFlag.AlignVCenter,r.get('day','')[5:].replace('-','/'))
+        p.drawText(QRectF(1,105,self.width()-2,18),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,f"{r.get('messages',0):,} 条消息")
         for i,(label,value) in enumerate(cells[:4]):
             rect=self.cell_rect(i)
             p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(theme_color('#f1ecf6')));p.drawRoundedRect(rect,6,6)
-            p.setPen(theme_color(MUTED));p.setFont(font(10));p.drawText(rect.adjusted(6,2,-3,-20),Qt.AlignmentFlag.AlignVCenter,label)
-            p.setPen(theme_color(INK));p.setFont(font(11 if i in (3,5) else 14,True))
-            p.drawText(rect.adjusted(6,17,-5,-2),Qt.AlignmentFlag.AlignVCenter,QFontMetrics(p.font()).elidedText(value,Qt.TextElideMode.ElideRight,round(rect.width()-11)))
+            p.setPen(theme_color(MUTED));p.setFont(font(11));p.drawText(rect.adjusted(8,2,-5,-20),Qt.AlignmentFlag.AlignVCenter,label)
+            p.setPen(theme_color(INK));p.setFont(font(12 if i==3 else 15,True))
+            p.drawText(rect.adjusted(8,17,-5,-2),Qt.AlignmentFlag.AlignVCenter,QFontMetrics(p.font()).elidedText(value,Qt.TextElideMode.ElideRight,round(rect.width()-13)))
 
 class ModelUsageSummary(ReportMetricPair):
     def __init__(self):
@@ -109,9 +168,10 @@ class ReportPlot(QWidget,RasterChart,ComboChart):
         self._pending_chart_data=False;self.hits=[];self.invalidate_layers();self._set_hover('');self.resume_inspection(getattr(self,'_pending_inspection',None));self._pending_inspection=None;self.update()
     def begin_reveal(self):self._apply_chart_data();self.ensure_layers();self._resume_time=None;self.reveal.prepare()
     def freeze_reveal(self):
-        self._resume_time=self.reveal.animation.currentTime() if self.reveal.animation.state()==QAbstractAnimation.State.Running else None
+        if self.reveal.animation.state()==QAbstractAnimation.State.Running:self._resume_time=self.reveal.animation.currentTime()
         self.reveal.stop()
     def start_reveal(self):
+        if getattr(self.window(),'chart_covered',False):return
         from settings_controls import motion_enabled
         if not motion_enabled():
             self._resume_time=None;self.reveal.prepare();return
@@ -201,6 +261,14 @@ class ModelRow(QToolButton):
         self.setAccessibleName(item['model']+f"  {item['total']:,} Tokens")
         self.setCheckable(True);self.setChecked(selected)
         self.clicked.connect(slot)
+    def title_layout(self):
+        amount=compact_tokens(self.item['total'])
+        share=f"{self.item['total']/max(1,self.total)*100:.1f}%"
+        # Leave a fixed slot for the checkmark so selecting a row never shifts its numbers.
+        percent_width=QFontMetrics(font(11)).horizontalAdvance('100.0%')+2
+        amount_width=QFontMetrics(font(12,True)).horizontalAdvance(amount)+2
+        left=self.width()-22-percent_width-6-amount_width
+        return left,amount_width,amount,percent_width,share
     def paintEvent(self,event):
         p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
         accent=QColor(theme_color(PRIMARY))
@@ -210,25 +278,25 @@ class ModelRow(QToolButton):
             outline=QColor(accent);outline.setAlpha(90)
             p.setPen(QPen(outline,1) if self.selected else Qt.PenStyle.NoPen)
             p.setBrush(fill);p.drawRoundedRect(QRectF(self.rect()).adjusted(2.5,1.5,-2.5,-1.5),7,7)
-        swatch=QColor(model_swatch(self.index))
+        swatch=QColor(theme_color(MUTED) if self.item.get('no_usage') else model_swatch(self.index))
         p.setPen(Qt.PenStyle.NoPen);p.setBrush(swatch)
         p.drawRoundedRect(QRectF(9,9,7,7),2,2)
-        right=self.width()-25
-        p.setFont(font(11,self.selected))
-        total=compact_tokens(self.item['total'])+f"  {self.item['total']/max(1,self.total)*100:.1f}%"
-        metrics=QFontMetrics(p.font());amount_width=metrics.horizontalAdvance(total)+2
-        p.setPen(QColor(theme_color(INK)))
-        p.drawText(QRectF(right-amount_width,3,amount_width,18),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,total)
-        p.setFont(font(11,True));p.setPen(accent)
-        name_width=max(0,right-amount_width-28)
+        left,amount_width,amount,percent_width,share=self.title_layout()
+        p.setFont(font(11));p.setPen(QColor(theme_color(MUTED)))
+        p.drawText(QRectF(self.width()-22-percent_width,3,percent_width,18),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,share)
+        p.setFont(font(12,True));p.setPen(QColor(theme_color(INK)))
+        p.drawText(QRectF(left,3,amount_width,18),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,amount)
+        if self.selected:p.setPen(accent)
+        name_width=max(0,left-26)
         name=QFontMetrics(p.font()).elidedText(self.item['model'],Qt.TextElideMode.ElideRight,name_width)
         p.drawText(QRectF(22,3,name_width,18),Qt.AlignmentFlag.AlignVCenter,name)
         if self.selected:
             p.setPen(QPen(accent,1.5,Qt.PenStyle.SolidLine,Qt.PenCapStyle.RoundCap,Qt.PenJoinStyle.RoundJoin))
-            x=self.width()-16
+            x=self.width()-13
             p.drawLine(QPointF(x-3,13),QPointF(x-1,15));p.drawLine(QPointF(x-1,15),QPointF(x+3,10))
-        p.setPen(QColor(theme_color(MUTED)));p.setFont(font(10))
-        detail=compact_tokens(self.item['input'])+' in  '+compact_tokens(self.item['output'])+' out' if self.item['known'] else '输入 / 输出分项记录不完整'
+        p.setPen(QColor(theme_color(MUTED)));p.setFont(font(11))
+        detail='输入 '+compact_tokens(self.item['input'])+'    输出 '+compact_tokens(self.item['output']) if self.item['known'] else '输入和输出记录不完整'
+        if self.item.get('no_usage'):detail='本期无用量，点击取消筛选'
         p.drawText(QRectF(22,19,self.width()-31,16),Qt.AlignmentFlag.AlignVCenter,detail)
 
 class DailyReport(QWidget):
@@ -256,8 +324,8 @@ class DailyReport(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating);self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         set_theme_style(self,'QLabel{'+FONT_CSS+'color:#393343;background:transparent;}QScrollArea{border:0;background:transparent;}QScrollBar:vertical{background:#f5f0f8;width:7px;margin:0;border-radius:3px;}QScrollBar::handle:vertical{background:#c7b7d7;min-height:18px;border-radius:3px;}QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:transparent;}')
         self.surface=QWidget(self);self.surface.installEventFilter(self);self.layout=QVBoxLayout(self.surface);self.layout.setContentsMargins(10,8,10,8);self.layout.setSpacing(5)
-        from data_page_motion import PageFade
-        self.page_fade=PageFade(self.surface)
+        from data_page_motion import BodyPageFade
+        self.page_fade=BodyPageFade(self.surface)
         self._page_motion_scope=False
         self.page_fade.animation.finished.connect(self._page_motion_finished)
         self.refresh_button=action_button('refresh','刷新数据面板',parent=self.surface,hit_size=28)
@@ -277,14 +345,14 @@ class DailyReport(QWidget):
     def card(self,name):
         w=QWidget();w.setObjectName(name)
         set_theme_style(w,'QWidget#'+name+'{background:#f5f0f8;border-radius:7px;}')
-        layout=QVBoxLayout(w);layout.setContentsMargins(7,5,7,5);layout.setSpacing(0)
+        layout=QVBoxLayout(w);layout.setContentsMargins(8,5,8,5);layout.setSpacing(0)
         return w,layout
     def secondary(self,label):
         set_theme_style(label,theme_style_source(label)+'color:#62576e;background:transparent;');return label
     def set_snapshot(self,snapshot):
         snapshot=snapshot or {};previous=self.snapshot;self.snapshot=snapshot
         r=snapshot.get('report') or {};old=previous.get('report') or {}
-        if r==old and all(snapshot.get(k)==previous.get(k) for k in ('partial','unavailable','refresh_failed','week_cycle','quota_history','projects')):return
+        if r==old and all(snapshot.get(k)==previous.get(k) for k in ('partial','unavailable','refresh_failed','readable_files','week_cycle','quota_history','projects')):return
         self._data_revision+=1
         if r.get('day')!=old.get('day') or r.get('daily_models')!=old.get('daily_models'):self._series_cache.clear()
         if self._animating or self.follow.active:
@@ -292,7 +360,7 @@ class DailyReport(QWidget):
         if self.requested:
             if r and self.report:
                 self.report=r
-                self.day_label.setText(r['day'][5:].replace('-','/')+' 昨日' if self.page=='overview' else '')
+                self.day_label.setText('本机记录' if self.page=='overview' else '')
                 if self.page=='overview':
                     self.stats.report=r;self.stats.update()
                     self.hour_total.setText(compact_tokens(r.get('yesterday_total',0)));self.daily_cost.set_data(r,self.snapshot.get('projects'))
@@ -306,6 +374,7 @@ class DailyReport(QWidget):
                 else:self._update_cycle()
                 self.note_label.setText(self._note(r));self.update()
                 self._update_data_state()
+                self._refresh_calendar()
                 if self.page=='overview':self.sync_geometry()
                 self._refresh_page_frame()
             else:
@@ -406,8 +475,7 @@ class DailyReport(QWidget):
     def cost_range_failed(self,bounds):
         if self.requested and self.page=='projects' and bounds==self._calendar_bounds('projects'):
             self._failed_cost_range=bounds;self._update_projects()
-    def open_calendar(self,kind):
-        if self.calendar or self._animating or self.follow.active:return
+    def _calendar_args(self,kind):
         cutoff=self._cutoff(kind)
         if kind=='quota':
             cycles=self.cycle_view.cycles;selected=self.cycle_view.selected_id
@@ -424,7 +492,19 @@ class DailyReport(QWidget):
                 days={date.fromisoformat(day) for day in (self.snapshot.get('projects') or {}).get('calendar_days',())}
                 all_days=days
             args=(bounds[0],cutoff,{day for day in days if day<=cutoff},(),min(all_days,default=cutoff))
-        self.page_fade.clear();before=self._calendar_frame()
+        return args
+    def _refresh_calendar(self):
+        if not self.calendar:return
+        args=self._calendar_args(self.calendar.kind)
+        if args is None:self.close_calendar(False)
+        else:self.calendar.refresh_choices(*args)
+    def open_calendar(self,kind):
+        if self.calendar or self._animating or self.follow.active:return
+        args=self._calendar_args(kind)
+        if args is None:return
+        before=self._calendar_frame()
+        if self.plot:self.plot.freeze_reveal()
+        self.page_fade.clear()
         self.calendar=ReportCalendar(self.surface,kind,self.period,*args)
         self.calendar.set_surface_scale(self.bubble.card_pixels)
         self.calendar.cancelled.connect(self.close_calendar)
@@ -440,12 +520,16 @@ class DailyReport(QWidget):
             self.page_fade.present(before,self.page_fade.snapshot(self.surface),self.surface.rect(),direction=direction)
     def _calendar_frame(self):
         from settings_controls import motion_enabled
-        return self.page_fade.snapshot(self.surface) if motion_enabled() and self.isVisible() else None
+        if not motion_enabled() or not self.isVisible():return None
+        if self._calendar_transition and self.page_fade.isVisible():return self.page_fade.current_frame()
+        return self.page_fade.snapshot(self.surface)
     def close_calendar(self,animate=True):
         if self.calendar is None:return
-        self.page_fade.clear();self._calendar_transition=False;before=self._calendar_frame() if animate else None
+        before=self._calendar_frame() if animate else None
+        self.page_fade.clear();self._calendar_transition=False
         calendar=self.calendar;self.calendar=None;calendar.hide();calendar.deleteLater()
         if animate:self._calendar_slide(before,-1)
+        if not self._calendar_transition and self.isVisible() and self.requested and self.plot:self.plot.start_reveal()
     def apply_calendar(self,value):
         if self.calendar is None:return
         kind=self.calendar.kind
@@ -458,15 +542,24 @@ class DailyReport(QWidget):
                 self._failed_cost_range=None
                 self.project_view.reset_navigation();self._update_projects()
         self.close_calendar()
+    @property
+    def chart_covered(self):
+        # Deferred show callbacks and width landings can also ask the chart
+        # to resume. They must not spend its one-shot reveal under a cover.
+        return bool(self.calendar or self.page_fade.isVisible() or self._animating or self.follow.active)
     def chart_entry(self):
         if not self._animating and not self.follow.active and self.plot:
             self.plot.begin_reveal()
             if self.page_fade.animation.state()==QAbstractAnimation.State.Running:self._refresh_page_frame()
             else:QTimer.singleShot(0,self.plot,self.plot.start_reveal)
     def _refresh_page_frame(self):
-        if self._calendar_transition and self.page_fade.animation.state()==QAbstractAnimation.State.Running:return
         if self.page_fade.slide and self.page_fade.animation.state()==QAbstractAnimation.State.Running:
-            self.page_fade.next_frame=self._capture_page(self.page_fade.geometry()) if self._page_motion_scope else self.page_fade.snapshot(self.scroll)
+            if self._calendar_transition:
+                from panel_transition import settle_visible
+                settle_visible(self.calendar or self.surface)
+                self.page_fade.next_frame=self._capture_page(self.surface.rect())
+            else:
+                self.page_fade.next_frame=self._capture_page(self.page_fade.geometry()) if self._page_motion_scope else self.page_fade.snapshot(self.scroll)
     def _page_rect(self,include_scope):
         if not include_scope:return self.scroll.geometry()
         top=self.nav_panel.y()+27
@@ -496,11 +589,15 @@ class DailyReport(QWidget):
         if page=='models' and self.period=='yesterday':self.period='all'
         from settings_controls import motion_enabled
         frame=None;previous=self.page
+        tab_start=self.tabs.current_rect(self.page_buttons[previous])
         scope_change=previous in ('models','projects') or page in ('models','projects')
         include_scope=scope_change or (self.page_fade.isVisible() and self._page_motion_scope)
         if self.isVisible() and not self._animating and not self.follow.active and motion_enabled():
             if self.plot:self.plot.freeze_reveal()
-            frame=self._capture_page(self._page_rect(True),include_cover=True) if include_scope else self.page_fade.current_frame() if self.page_fade.isVisible() else self.page_fade.snapshot(self.scroll)
+            if include_scope or self._calendar_transition:
+                frame=self._capture_page(self._page_rect(include_scope),include_cover=True)
+            else:
+                frame=self.page_fade.current_frame() if self.page_fade.isVisible() else self.page_fade.snapshot(self.scroll)
         from panel_transition import present_barrier
         guarded=self.isVisible() and not self._animating and not self.follow.active and QApplication.platformName()=='windows'
         opacity=self.windowOpacity()
@@ -508,7 +605,7 @@ class DailyReport(QWidget):
             self.follow.shield.present(self.grab(),self.geometry());present_barrier();self.setWindowOpacity(0.)
         enabled=self.updatesEnabled();self.setUpdatesEnabled(False)
         try:
-            self.page_fade.clear()
+            self.page_fade.clear();self._calendar_transition=False
             self.page=page;self.rebuild();self.sync_geometry();self.layout.activate()
             # A newly shown scope can auto-focus its first button before the
             # inactive Tool settles, tinting only the transition snapshot.
@@ -528,6 +625,7 @@ class DailyReport(QWidget):
                 if self.plot:self.plot.begin_reveal()
                 target=self._capture_page(rect) if include_scope else self.page_fade.snapshot(self.scroll)
                 order=('overview','models','cycle','projects')
+                self.tabs.travel(tab_start,self.page_buttons[page])
                 self.page_fade.present(frame,target,rect,direction=1 if order.index(page)>order.index(previous) else -1)
                 self.scroll.repaint()
             else:self.chart_entry()
@@ -557,6 +655,7 @@ class DailyReport(QWidget):
             # The plot is already on screen. Restarting its entrance scales
             # every bar to zero and briefly makes the chart look collapsed.
             self.plot.reveal.stop()
+            self.plot._resume_time=None
             self.plot.reveal.pending=False
             self.plot.reveal.progress=1.
             self._update_models()
@@ -570,7 +669,7 @@ class DailyReport(QWidget):
         if self.period_control:
             blocked=self.period_control.blockSignals(True)
             self.period_control.setCurrentIndex(self.period_control.findData(self.period));self.period_control.blockSignals(blocked)
-        items=series['models']
+        items=self._model_items(series)
         # Keep the clicked controls and scroll-area alive. Only changed model
         # membership requires new rows; a filter updates their paint state.
         if [r.item['model'] for r in self.model_rows]!=[item['model'] for item in items]:
@@ -586,7 +685,7 @@ class DailyReport(QWidget):
             self._sync_scroll_extent();body.updateGeometry()
         else:
             for i,(row,item) in enumerate(zip(self.model_rows,items)):
-                row.item=item;row.total=series['total'];row.index=i;row.selected=self.selected_model==item['model']
+                row.item=item;row.total=series['total'];row.index=max(0,i-int(bool(items[0].get('no_usage'))));row.selected=self.selected_model==item['model']
                 row.setChecked(row.selected)
                 row.setAccessibleName(item['model']+f"  {item['total']:,} Tokens");row.update()
         self._update_model_rate()
@@ -596,6 +695,8 @@ class DailyReport(QWidget):
         rates=(self.report.get('rates') or {}).get('days') or {}
         value=combined_rate(rate for day,rate in rates.items() if series['start']<=day<=series['through'])
         self.model_rate_label.unit='tok/s' if value else ''
+        self.model_rate_label.caption='全模型速率' if self.selected_model else 'Token 速率'
+        self.model_rate_label.update()
         number=f"{value['rate']:.1f}" if value else '—'
         self.model_rate_label.setText(number)
         self.model_rate_label.setAccessibleName(('全模型平均 Token 速率 ' if self.selected_model else '平均 Token 速率 ')+number+' '+self.model_rate_label.unit)
@@ -614,20 +715,28 @@ class DailyReport(QWidget):
     def _update_cycle(self):
         self.cycle_view.set_snapshot(self.snapshot)
         if 'cycle' in self._body_cache:self._body_cache['cycle']['cycle_revision']=self._data_revision
+    def _model_items(self,series):
+        items=series['models']
+        if self.selected_model and not any(item['model']==self.selected_model for item in items):
+            return [dict(model=self.selected_model,total=0,known=False,no_usage=True),*items]
+        return items
     def _add_model_rows(self,series):
         self.model_rows=[]
-        for i,item in enumerate(series['models']):
-            row=ModelRow(item,series['total'],i,self.selected_model==item['model'],lambda checked=False,m=item['model']:self.select_model(m))
+        items=self._model_items(series)
+        for i,item in enumerate(items):
+            color_index=max(0,i-int(bool(items[0].get('no_usage'))))
+            row=ModelRow(item,series['total'],color_index,self.selected_model==item['model'],lambda checked=False,m=item['model']:self.select_model(m))
             self.model_rows.append(row);self.model_layout.addWidget(row);row.show()
         if not self.model_rows:self.model_layout.addWidget(self.label('该时间范围内暂无模型用量',11))
     def _note(self,r):
         if self.page=='cycle':return ''
-        if self.snapshot.get('unavailable'):return '当前统计暂不可用；图中保留上次成功的本机记录。'
+        if not r:return ''
+        if self.snapshot.get('unavailable') or self.snapshot.get('refresh_failed'):return '当前统计暂不可用，保留上次成功记录。'
         if self.snapshot.get('readable_files')==0:return '源日志暂不可读；显示本机历史统计，近期用量可能不完整。'
         if self.page=='overview':
-            note='本机记录 / API 等价估算 (USD)'
+            note='成本按 API 价格估算'
             return note+('  部分日志受限' if self.snapshot.get('partial') else '')+('  部分模型未识别' if r.get('metadata_incomplete') else '')
-        note='仅统计本机可读日志；输入含缓存，输出含推理。'
+        note='输入含缓存，输出含推理'
         return note+(' 部分日志受限。' if self.snapshot.get('partial') else '')+(' 部分历史记录缺少模型信息。' if r.get('metadata_incomplete') else '')
     def _update_data_state(self):
         if not hasattr(self,'data_state'):return
@@ -648,11 +757,11 @@ class DailyReport(QWidget):
     def ensure_chrome(self,r,animate_period=False):
         if not hasattr(self,'header_title'):
             header=QWidget();header.setFixedHeight(28);row=QHBoxLayout(header);row.setContentsMargins(0,0,0,0);row.setSpacing(3)
-            self.header_title=self.label('数据面板',12,True);self.day_label=self.secondary(self.label('',11));self.day_label.setFixedWidth(76)
+            self.header_title=self.label('数据面板',14,True);self.day_label=self.secondary(self.label('',11));self.day_label.setFixedWidth(76);self.day_label.setMargin(3)
             row.addWidget(self.header_title);row.addWidget(self.day_label);row.addStretch();row.addWidget(self.refresh_button);self.refresh_button.show()
             close=action_button('close','关闭数据面板',hit_size=28);close.clicked.connect(self.dismiss);row.addWidget(close);self.layout.addWidget(header)
             nav=QWidget();self.nav_panel=nav;nav_layout=QVBoxLayout(nav);nav_layout.setContentsMargins(0,0,0,0);nav_layout.setSpacing(2)
-            tabs=QWidget();tabs.setFixedHeight(27);row=QHBoxLayout(tabs);row.setContentsMargins(0,0,0,0);row.setSpacing(2);nav_layout.addWidget(tabs)
+            tabs=self.tabs=ReportTabs(self.page_fade.animation);tabs.setFixedHeight(27);row=QHBoxLayout(tabs);row.setContentsMargins(0,0,0,0);row.setSpacing(2);nav_layout.addWidget(tabs)
             self.page_buttons={}
             for page,text in [('overview','日报'),('models','模型'),('cycle','额度'),('projects','成本')]:
                 b=tab(text,lambda checked=False,k=page:self.set_page(k),False);b.setObjectName('report_'+page);row.addWidget(b);self.page_buttons[page]=b
@@ -680,7 +789,7 @@ class DailyReport(QWidget):
             self.model_date_entry=DateButton();self.model_date_entry.setObjectName('report_model_date');self.model_date_entry.clicked.connect(lambda:self.open_calendar('models'))
             filter_layout.addWidget(self.model_date_entry,0,Qt.AlignmentFlag.AlignRight);filter_layout.addStretch()
             scope.addWidget(filters);self.layout.addWidget(nav)
-        self.day_label.setText(r.get('day','--')[5:].replace('-','/')+' 昨日' if self.page=='overview' else '')
+        self.day_label.setText('本机记录' if self.page=='overview' and r else '')
         for page,b in self.page_buttons.items():b.setChecked(page==self.page)
         show_period=self.page in ('models','projects')
         self.cost_more_button.setVisible(self.page=='projects')
@@ -696,7 +805,7 @@ class DailyReport(QWidget):
         self.model_date_entry.setVisible(model_bounds is not None)
         if model_bounds:
             text=period_text(self.period,model_bounds)
-            self.model_date_entry.setText(text);self.model_date_entry.setAccessibleName(text+'，打开模型日历')
+            self.model_date_entry.setText(text);self.model_date_entry.setAccessibleName(period_text(self.period,model_bounds,full=True)+'，打开模型日历')
             self.model_date_entry.updateGeometry();self.model_date_entry.update()
         for period,b in self.range_buttons.items():b.setVisible(show_period and (period!='yesterday' or is_cost))
         index=self.period_control.findData(self.period)
@@ -704,6 +813,10 @@ class DailyReport(QWidget):
             blocked=self.period_control.blockSignals(True)
             self.period_control.setCurrentIndex(index,animate_period)
             self.period_control.blockSignals(blocked)
+    def _empty_message(self):
+        if self.snapshot.get('unavailable') or self.snapshot.get('refresh_failed'):return '统计暂不可用，请稍后刷新'
+        if self.snapshot.get('readable_files')==0 and not self.snapshot.get('scan_pending'):return '暂无可读记录'
+        return '正在整理本机 Token 记录…'
     def rebuild(self):
         if self._animating or self.follow.active:
             self._pending_rebuild=True;return
@@ -744,7 +857,8 @@ class DailyReport(QWidget):
             self.project_view.changed.connect(self._refresh_page_frame);content.addWidget(self.project_view,1)
             self.plot=None;self.body_height=270
         elif not r and self.page!='cycle':
-            content.addWidget(self.label('正在整理本机 Token 记录…' if not self.snapshot.get('unavailable') else '统计暂不可用，请稍后刷新'));self.plot=None
+            self.empty_message=self.label(self._empty_message())
+            content.addWidget(self.empty_message);self.plot=None
             self.body_height=100
         elif self.page=='cycle':
             self.cycle_view=QuotaCompareView();content.addWidget(self.cycle_view)
@@ -807,7 +921,7 @@ class DailyReport(QWidget):
         self._measure_overview()
         common=('scroll','plot','readout','data_state','note_label','body_height')
         extra={'overview':('stats','hour_total','daily_cost','analogy','book_estimate'),'models':('model_total','model_usage','model_rows','model_layout'),'cycle':('cycle_view',),'projects':('project_view',)}
-        names=common+extra[self.page] if r or self.page in ('cycle','projects') else common
+        names=common+extra[self.page] if r or self.page in ('cycle','projects') else common+('empty_message',)
         self._body_cache[self.page]=dict(ready=bool(r),refs={name:getattr(self,name) for name in names})
         if self.page=='models':self._body_cache[self.page]['model_state']=(self._data_revision,self.period,self.selected_model)
         if self.page=='cycle':self._body_cache[self.page]['cycle_revision']=self._data_revision
@@ -816,12 +930,15 @@ class DailyReport(QWidget):
             if self.page=='overview':
                 self.stats.report=r;self.stats.update();self.hour_total.setText(compact_tokens(r.get('yesterday_total',0)));self.daily_cost.set_data(r,self.snapshot.get('projects'))
                 if self.plot.report!=r:self.plot.set_data(r)
+                self.readout.setText(self._daily_readout(r))
                 self._update_analogy(r)
             elif self.page=='models' and cached.get('model_state')!=(self._data_revision,self.period,self.selected_model):
                 self._update_models();cached['model_state']=(self._data_revision,self.period,self.selected_model)
         if self.page=='cycle' and cached.get('cycle_revision')!=self._data_revision:
             self._update_cycle();cached['cycle_revision']=self._data_revision
         if self.page=='projects':self._update_projects()
+        if not r and self.page in ('overview','models'):self.empty_message.setText(self._empty_message())
+        self._refresh_calendar()
         self._update_data_state();self.note_label.setText(self._note(r))
     def _measure_overview(self):
         if self.page=='overview':self._overview_height=473
@@ -952,6 +1069,10 @@ class DailyReport(QWidget):
         """Fresh panel entry resets UI state, independently of cached data."""
         self.selected_model=None;self.period='all'
         self.calendar_picks['models'].clear();self.calendar_picks['projects'].clear()
+        if 'cycle' in self._body_cache:
+            view=self._body_cache['cycle']['refs']['cycle_view']
+            cycles=(self.snapshot.get('quota_history') or {}).get('cycles') or []
+            if cycles:view.select_id(cycles[0]['id'])
         cached=self._body_cache.get('models')
         if not cached:return
         area=cached['refs']['scroll'];smooth=getattr(area,'_smooth_scroll',None)

@@ -74,6 +74,89 @@ class SettingsPresentationTests(unittest.TestCase):
         APP.sendPostedEvents(None,QEvent.Type.DeferredDelete);APP.processEvents()
     def page(self,index):
         self.editor.tabs.setCurrentIndex(index);APP.processEvents();return self.editor.tabs.currentWidget()
+    def test_clicking_the_active_category_keeps_a_single_selection(self):
+        for index,button in enumerate(self.editor.category_buttons):
+            button.click();button.click();APP.processEvents()
+            self.assertEqual(self.editor.tabs.currentIndex(),index)
+            self.assertEqual([i for i,b in enumerate(self.editor.category_buttons) if b.isChecked()],[index])
+
+    def test_category_cover_blocks_the_new_form_but_allows_immediate_navigation(self):
+        from PySide6.QtTest import QTest
+        editor=self.editor;motion=editor._category_motion
+        with patch('settings_controls.motion_enabled',return_value=True):
+            self.page(4);motion.animation.setCurrentTime(3)
+            field=editor.fields['self_talk'];before=field.isChecked()
+            point=field.mapTo(editor,field.rect().center())
+            hit=editor.childAt(point);self.assertIs(hit,motion)
+            QTest.mouseClick(hit,Qt.MouseButton.LeftButton,pos=hit.mapFrom(editor,point))
+            self.assertEqual(field.isChecked(),before)
+            button=editor.category_buttons[1]
+            self.assertIs(editor.childAt(button.mapTo(editor,button.rect().center())),button)
+            QTest.mouseClick(button,Qt.MouseButton.LeftButton)
+            self.assertEqual(editor.tabs.currentIndex(),1)
+            self.page(4);motion.animation.setCurrentTime(motion.animation.duration())
+            self.assertIs(editor.childAt(point),field)
+            QTest.mouseClick(field,Qt.MouseButton.LeftButton)
+            self.assertNotEqual(field.isChecked(),before)
+
+    def test_rail_tracks_page_motion_and_reverses_from_its_visible_position(self):
+        rail=self.editor.category_rail;motion=self.editor._category_motion
+        def y():return rail.highlight().top()
+        with patch('settings_controls.motion_enabled',return_value=True):
+            self.page(4);motion.animation.setCurrentTime(49)
+            title=self.editor.category_title
+            self.assertAlmostEqual(title.roll.progress,motion.progress)
+            self.assertEqual(title.roll.direction,1)
+            mid=title.roll.snapshot(title._draw).toImage()
+            end=self.editor.category_buttons[4].y()
+            self.assertAlmostEqual(y(),end*motion.progress)
+            intermediate=y();self.assertTrue(0<intermediate<end)
+            self.page(1);self.assertAlmostEqual(y(),intermediate)
+            self.assertEqual(title.roll.previous.toImage(),mid)
+            self.assertEqual(title.roll.direction,-1)
+            motion.animation.setCurrentTime(55)
+            self.assertTrue(self.editor.category_buttons[1].y()<y()<intermediate)
+            self.editor.hide();self.assertFalse(motion.isVisible())
+            self.assertIsNone(title.roll.previous)
+            self.assertEqual(y(),self.editor.category_buttons[1].y())
+        with patch('settings_controls.motion_enabled',return_value=False):
+            self.editor.show();self.page(3)
+            self.assertEqual(y(),self.editor.category_buttons[3].y())
+            self.assertFalse(motion.isVisible())
+
+    def test_custom_colors_clip_the_real_form_and_shift_following_rows(self):
+        from PySide6.QtCore import QPoint
+        area=self.page(0);editor=self.editor;form=editor.theme_custom
+        start=editor.mode.mapTo(editor,QPoint()).y();size=editor.size()
+        theme=editor.fields['theme']
+        with patch('settings_controls.motion_enabled',return_value=True):
+            theme.setCurrentIndex(theme.findData('custom'))
+            form.animation.setCurrentTime(45)
+            for _ in range(4):APP.processEvents()
+            self.assertTrue(0<form.height()<form.body.height())
+            self.assertGreater(editor.mode.mapTo(editor,QPoint()).y(),start)
+            self.assertEqual(form.width(),form.body.width())
+            before=form.height();theme.setCurrentIndex(0)
+            self.assertEqual(form.height(),before)
+            form.animation.setCurrentTime(form.animation.duration());APP.processEvents()
+            self.assertTrue(form.isHidden())
+        with patch('settings_controls.motion_enabled',return_value=False):
+            theme.setCurrentIndex(theme.findData('custom'));APP.processEvents()
+            self.assertEqual(form.height(),form.body.height())
+            self.assertEqual(form.animation.state(),form.animation.State.Stopped)
+            self.assertEqual(area.horizontalScrollBar().maximum(),0)
+            self.assertEqual(size,editor.size())
+
+    def test_short_pages_fit_and_footer_actions_track_a_draft(self):
+        for index in (4,5):
+            area=self.page(index)
+            self.assertEqual(area.verticalScrollBar().maximum(),0)
+            for button in area.findChildren(QPushButton):
+                if button.isVisible():self.assertGreaterEqual(button.width(),button.fontMetrics().horizontalAdvance(button.text()))
+        self.editor.fields['update_checks'].click()
+        for button in (self.editor.apply_button,self.editor.discard_button):self.assertTrue(button.isEnabled())
+        self.editor.discard_button.click()
+        for button in (self.editor.apply_button,self.editor.discard_button):self.assertFalse(button.isEnabled())
     def test_all_six_categories_fit_narrow_pane_and_keep_fixed_footer(self):
         footer=self.editor.findChild(QWidget,'settings_footer');baseline=footer.geometry()
         self.assertEqual(self.editor.findChild(QWidget,'settings_sidebar').width(),57)

@@ -3,6 +3,7 @@ import json,re,time
 from datetime import datetime
 from PySide6.QtCore import QObject,Signal,QUrl,QTimer
 from PySide6.QtNetwork import QNetworkAccessManager,QNetworkRequest,QNetworkReply
+from shiboken6 import isValid
 
 STATUS_URL='https://status.openai.com/api/v2/summary.json'
 CODEX_COMPONENTS={'codex','codex in chatgpt desktop','codex web','codex api','codex cli'}
@@ -52,16 +53,28 @@ class PublicStatus(QObject):
         super().__init__(parent);self.network=QNetworkAccessManager(self);self.reply=None;self.last=None;self.attempt=0;self.value=dict(tone='unknown',title='暂未取得',checked=None,incidents=[])
     def request(self):
         now=time.time()
+        if self.reply is not None and not isValid(self.reply):self.reply=None
         if self.reply is not None or now-self.attempt<300:return
         self.attempt=now;request=QNetworkRequest(QUrl(STATUS_URL));request.setTransferTimeout(7000)
         if self.last and now-self.last['checked']>600:
             self.value=dict(tone='unknown',title='暂未取得',checked=None,incidents=[],previous=self.last);self.changed.emit(self.value)
         request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,QNetworkRequest.RedirectPolicy.SameOriginRedirectPolicy)
         self.reply=self.network.get(request);self.reply.readyRead.connect(self._limit);self.reply.finished.connect(self._finished)
+    def _current_reply(self):
+        # Qt can tear down the network reply before a queued callback runs.
+        reply=self.reply
+        if reply is None or not isValid(reply):
+            self.reply=None
+            return None
+        sender=self.sender()
+        return reply if sender is None or sender is reply else None
     def _limit(self):
-        if self.reply and self.reply.bytesAvailable()>524288:self.reply.abort()
+        reply=self._current_reply()
+        if reply is not None and reply.bytesAvailable()>524288:reply.abort()
     def _finished(self):
-        reply=self.reply;self.reply=None
+        reply=self._current_reply()
+        if reply is None:return
+        self.reply=None
         try:
             if reply.error()!=QNetworkReply.NetworkError.NoError:raise ValueError('unavailable')
             raw=bytes(reply.readAll())

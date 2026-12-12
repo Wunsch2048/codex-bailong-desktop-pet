@@ -80,6 +80,20 @@ class PageFade(QWidget):
             p.setOpacity(1.-self.progress);p.drawPixmap(self.rect(),self.frame,self.frame.rect())
 
 
+class BodyPageFade(PageFade):
+    """Intercept pointer input only inside the moving body, leaving navigation live."""
+    def __init__(self,parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents,False)
+
+    def event(self,event):
+        if event.type() in (QEvent.Type.MouseButtonPress,QEvent.Type.MouseButtonRelease,
+                            QEvent.Type.MouseButtonDblClick,QEvent.Type.ContextMenu,QEvent.Type.Wheel):
+            event.accept()
+            return True
+        return super().event(event)
+
+
 class ReportSubpage(QWidget):
     """Slide a child page over a fixed report viewport and restore it on Back."""
 

@@ -93,9 +93,11 @@ def parse_line(line,state,path):
         dc=c-state.get('c',0) if c is not None and state.get('c',0) is not None else None
         delta=total-(previous or 0)
         state.update(water=total,a=a,b=b,c=c)
-        # No parent record match/baseline means inherited and new usage cannot be separated safely.
         if state.get('fork') and previous is None:
-            state['limited']=True;state['unresolved_events']=state.get('unresolved_events',0)+1;return None
+            from token_analytics import proven_fork_start,stamp_of
+            created=stamp_of({'timestamp':state.get('created')})
+            if not proven_fork_start(info,total,a,b,created,stamp):
+                state['limited']=True;state['unresolved_events']=state.get('unresolved_events',0)+1;return None
         if delta<=0:
             if delta<0:state['limited']=True
             return None

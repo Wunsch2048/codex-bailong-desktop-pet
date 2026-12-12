@@ -117,12 +117,6 @@ class ActivityThread(QThread):
                 live_today=self.today_total.snapshot()
                 if live_today is not None and live_today!=self.last_live_today:
                     self.last_live_today=live_today;self.event.emit(dict(kind='live_today_tokens',value=live_today))
-                live_rate=self.output_rate.snapshot()
-                for item in live_rate['details']:
-                    record=self.tail.reducer.sessions.get(item['session'])
-                    item['name']=self.conversation_names.get(session_id(item['session'])) or (record.title if record else '') or '会话 '+session_id(item['session'])[:8]
-                if live_rate!=self.last_output_rate:
-                    self.last_output_rate=live_rate;self.event.emit(dict(kind='live_output_rate',value=live_rate))
                 if history_due:
                     self.last_active_scan=time.monotonic()
                 if history_due and not self.wsl:
@@ -145,24 +139,30 @@ class ActivityThread(QThread):
                     unfinished={session_id(sid):s.turn for sid,s in self.tail.reducer.sessions.items() if not s.done and not s.source_hidden and s.turn}
                     ids=self.targets.choose('terminal',128,unfinished)
                     for sid,turn,status in terminal_conversations(self.tail.home,[(sid,unfinished[sid]) for sid in ids],self.tail.continuations):
-                        batch.extend(self.tail.reducer.terminate(self.targets.alias(sid),status,turn))
+                        self.finish_turn(batch,self.targets.alias(sid),status,turn)
                 live_targets=self.targets.ipc_targets()
                 self.live_reader.set_targets(live_targets)
                 while not self.live_events.empty():
                     phase,sid,value,turn=self.live_events.get_nowait();target=self.targets.alias(sid)
                     if target in self.tail.reducer.sessions:
                         if phase=='terminal':
-                            batch.extend(self.tail.reducer.terminate(target,value,turn));continue
+                            self.finish_turn(batch,target,value,turn);continue
                         if phase=='activity':
                             batch.extend(self.tail.reducer.runtime_events(target,value,turn));continue
                         apply=self.tail.reducer.set_waiting if phase=='waiting' else self.tail.reducer.set_compacting
                         batch.extend(apply(target,value,turn))
+                live_rate=self.output_rate.snapshot()
+                for item in live_rate['details']:
+                    record=self.tail.reducer.sessions.get(item['session'])
+                    item['name']=self.conversation_names.get(session_id(item['session'])) or (record.title if record else '') or '会话 '+session_id(item['session'])[:8]
+                if live_rate!=self.last_output_rate:
+                    self.last_output_rate=live_rate;self.event.emit(dict(kind='live_output_rate',value=live_rate))
                 compaction_health=self.live_reader.health_snapshot()
                 if not self.wsl:
                     from compaction_hook import poll as poll_compaction_hooks
                     changes,compaction_health=poll_compaction_hooks(
                         self.tail.home,{sid:self.targets.alias(sid) for sid in live_targets},
-                        self.tail.reducer,compaction_health)
+                        self.tail.reducer,compaction_health,ready_sessions=self.live_reader.ready_sessions())
                     batch.extend(changes)
                 if time.monotonic()-self.last_name_scan>=3:
                     self.last_name_scan=time.monotonic()
@@ -206,6 +206,11 @@ class ActivityThread(QThread):
         if self.live_reader:self.live_reader.join(2)
     def set_context(self,displayed,visited=()):
         with self.context_lock:self.displayed=tuple(displayed);self.visited=tuple(visited)
+    def finish_turn(self,batch,sid,status,turn):
+        events=self.tail.reducer.terminate(sid,status,turn)
+        if events:
+            self.output_rate.finish(sid,turn,status)
+            batch.extend(events)
     def set_week_cycle(self,cycle):
         with self.context_lock:
             if self.week_cycle==cycle:return
@@ -661,11 +666,12 @@ class EnhancedPet(Pet):
             from week_cycle import context
             cycle=context(windows,self.local_reset_evidence.state,observed,source)
             self.activity.set_week_cycle(cycle)
-        self.bubble.reset_snapshot=self.local_reset_evidence.decorate(self.bubble.reset_snapshot)
+        previous_reset=self.bubble.reset_snapshot
+        self.bubble.reset_snapshot=self.local_reset_evidence.decorate(previous_reset)
         self.quota_windows=windows
         self.quota_observed=observed
         self.quota_source=source
-        self.render_quota()
+        self.render_quota(skip_unchanged=source=='session' and previous_reset==self.bubble.reset_snapshot)
         for window in windows:
             key=(window['name'],window.get('resetsAt'))
             value=window.get('remaining')
@@ -673,15 +679,22 @@ class EnhancedPet(Pet):
                 self.low_notified.add(key)
                 self.notify('Codex 额度提醒',f"{window['name']}额度仅剩 {value:g}%")
 
-    def render_quota(self,caption=None):
+    def render_quota(self,caption=None,*,skip_unchanged=False):
         age=max(0,time.time()-self.quota_observed)
         expired=any(w.get('resetsAt') and w['resetsAt']<time.time() for w in self.quota_windows)
         source='接口' if self.quota_source=='live' else '会话记录'
         when=time.strftime('%H:%M',time.localtime(self.quota_observed))
-        self.bubble.quota_caption=caption or f'额度 · {source} {when}'+(' · 待刷新' if age>180 or expired else '')
+        caption=caption or f'额度 · {source} {when}'+(' · 待刷新' if age>180 or expired else '')
+        # Repeated session samples can arrive during a page turn. Keep the
+        # live widgets and their clocks when all displayed fields agree.
+        keep=(skip_unchanged and self.bubble.windows==self.quota_windows
+              and self.bubble.quota_caption==caption
+              and (self.bubble._details_cache is None or time.time()<self.bubble._details_cache_until))
+        self.bubble.quota_caption=caption
         self.bubble.windows=self.quota_windows
-        self.bubble.redraw()
-        self.position_bubble()
+        if not keep:
+            self.bubble.redraw()
+            self.position_bubble()
         self._refresh_tray_icon()
 
     def _tray_window(self):

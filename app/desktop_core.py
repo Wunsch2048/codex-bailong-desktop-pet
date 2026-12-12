@@ -106,6 +106,53 @@ def normalized(raw):
     out['schema']=2
     return out
 
+def settings_from_backup(raw,current):
+    """Accept desktop snapshots and older partial settings, never arbitrary JSON."""
+    def invalid():
+        raise ValueError('请选择有效的白龙桌宠设置备份。')
+    def number(value):
+        return type(value) in (int,float) and math.isfinite(value)
+    def check_field(key,value):
+        default=DEFAULTS[key]
+        if isinstance(default,bool) and not isinstance(value,bool):invalid()
+        if type(default) in (int,float) and not number(value):invalid()
+        if isinstance(default,str) and not isinstance(value,str):invalid()
+        if key=='talk_lines' and (not isinstance(value,list) or not all(isinstance(s,str) for s in value)):invalid()
+        if key=='wander_zone' and (not isinstance(value,list) or len(value)!=4 or not all(map(number,value))):invalid()
+    if not isinstance(raw,dict) or not (
+            {'bubble_mode','capsule_action','wander_mode','character_visible','quota_visible'} & raw.keys()
+            or {'wandering','random_actions'} <= raw.keys()):invalid()
+    if 'schema' in raw and raw['schema'] not in (1,2):invalid()
+    if {'providers','system_prompt','messages','access_token','refresh_token'} & raw.keys():invalid()
+    fields={k:v for k,v in raw.items() if k in DEFAULTS or k in ('screen_position','position')}
+    for key in fields.keys() & DEFAULTS.keys():check_field(key,fields[key])
+    if 'position' in fields:
+        pos=fields['position']
+        if not isinstance(pos,list) or len(pos)!=2 or not all(number(v) and -(2**31)<=round(v)<2**31 for v in pos):invalid()
+    for key,axis in (('screen_position','ry'),('wander_home','ry'),('card_anchor','bottom')):
+        data=fields.get(key)
+        if data is None and key!='screen_position':continue
+        if key not in fields:continue
+        if not isinstance(data,dict) or not isinstance(data.get('screen'),str):invalid()
+        if not number(data.get('rx')) or not number(data.get(axis)):invalid()
+        fields[key]={k:data[k] for k in ('screen','rx',axis)}
+    preferences=fields.get('character_preferences',{})
+    if not isinstance(preferences,dict):invalid()
+    for prefs in preferences.values():
+        if not isinstance(prefs,dict) or prefs.keys()-{'scale','playback_speed','talk_lines'}:invalid()
+        for key,value in prefs.items():check_field(key,value)
+    if 'character' in fields and not fields['character']:invalid()
+    # Inherit missing preferences, while respecting pre-layer and pre-mode backups.
+    merged=dict(current,**fields)
+    if 'position' in fields and 'screen_position' not in fields:merged['screen_position']=None
+    if 'on_top' in fields and 'window_layer' not in fields:merged.pop('window_layer',None)
+    if 'video_fullscreen_yield' in fields and 'fullscreen_yield_mode' not in fields:merged.pop('fullscreen_yield_mode',None)
+    result=normalized(merged)
+    for key in ('theme','bubble_mode','capsule_action','window_layer','wander_mode','token_chart_range'):
+        if key in fields and result[key]!=fields[key]:invalid()
+    return result
+
+
 def surface_settings(current,changes):
     """Scale by the same relative step, preserving any pre-existing ratio."""
     changes=dict(changes)

@@ -19,6 +19,74 @@ class ScopeMotionTests(unittest.TestCase):
     def tearDown(self):self.f.tearDown()
     def finish(self):
         self.r.page_fade.animation.setCurrentTime(self.r.page_fade.animation.duration());APP.processEvents()
+    def test_covered_rows_and_calendar_ignore_clicks_but_tabs_stay_live(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from data_page_motion import PageFade
+        r=self.r;motion=r.page_fade
+        self.assertTrue(PageFade(r.surface).testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+        def click(control,expected):
+            point=control.mapTo(r.surface,control.rect().center())
+            hit=r.surface.childAt(point)
+            self.assertIs(hit,expected)
+            QTest.mouseClick(hit,Qt.MouseButton.LeftButton,pos=hit.mapFrom(r.surface,point))
+        with patch('settings_controls.motion_enabled',return_value=True):
+            r.set_page('models');motion.animation.setCurrentTime(3)
+            click(r.model_rows[0],motion);self.assertIsNone(r.selected_model)
+            tab=r.page_buttons['overview'];click(tab,tab)
+            self.assertEqual(r.page,'overview');self.assertEqual(motion.direction,-1)
+            r.set_page('models');self.finish()
+            row=r.model_rows[0];click(row,row);self.assertEqual(r.selected_model,row.item['model'])
+            r.set_period('30d');r.open_calendar('models');motion.animation.setCurrentTime(3)
+            calendar=r.calendar;click(calendar.apply,motion);self.assertIs(r.calendar,calendar)
+            self.finish();click(calendar.apply,calendar.apply);self.assertIsNone(r.calendar)
+    def test_tab_motion_reverses_from_visible_pill_and_stops_when_hidden(self):
+        r=self.r;tabs=r.tabs;slide=r.page_fade.animation
+        region=r.page_buttons['overview'].geometry().united(r.page_buttons['projects'].geometry())
+        with patch('settings_controls.motion_enabled',return_value=True):
+            r.set_page('projects');slide.setCurrentTime(37)
+            bounds=tabs.pill;self.assertGreater(bounds.left(),0)
+            self.assertLess(bounds.left(),r.page_buttons['projects'].x())
+            frame=tabs.grab(region).toImage()
+            r.page_buttons['models'].click()
+            self.assertEqual(tabs.pill,bounds);self.assertEqual(tabs.grab(region).toImage(),frame)
+            self.finish();self.assertIsNone(tabs.pill)
+            self.assertTrue(r.page_buttons['models'].isChecked())
+            r.set_page('cycle');r.hide();self.assertIsNone(tabs.pill)
+    def test_calendar_reversal_and_refresh_retarget_visible_frames(self):
+        from copy import deepcopy
+        r=self.r;motion=r.page_fade;slide=motion.animation
+        with patch('settings_controls.motion_enabled',return_value=True):
+            r.set_page('models');self.finish();r.set_period('30d');APP.processEvents()
+            r.period_control.animation.setCurrentTime(r.period_control.animation.duration())
+            r.plot.reveal.animation.setCurrentTime(110);progress=r.plot.reveal.progress
+            r.open_calendar('models');slide.setCurrentTime(48)
+            self.assertEqual(r.plot.reveal.animation.state(),slide.State.Stopped)
+            before=motion.next_frame.toImage()
+            fresh=deepcopy(r.snapshot);fresh['report']['daily_models'][0]['day']='2026-09-13'
+            r.set_snapshot(fresh)
+            self.assertNotEqual(before,motion.next_frame.toImage())
+            self.assertEqual(motion.next_frame.toImage(),r._capture_page(r.surface.rect()).toImage())
+            visible=motion.current_frame().toImage();r.close_calendar()
+            self.assertEqual(motion.frame.toImage(),visible)
+            slide.setCurrentTime(65);before=motion.next_frame.toImage()
+            fresh=deepcopy(fresh);fresh['report']['daily_models'][-1]['total']+=1000000
+            r.set_snapshot(fresh)
+            self.assertNotEqual(before,motion.next_frame.toImage())
+            self.assertEqual(motion.next_frame.toImage(),r._capture_page(r.surface.rect()).toImage())
+            self.assertEqual(r.plot.reveal.progress,progress)
+            slide.setCurrentTime(slide.duration())
+            self.assertEqual(r.plot.reveal.animation.state(),slide.State.Running)
+            self.assertEqual(r.plot.reveal.animation.currentTime(),110)
+    def test_width_morph_samples_selected_page_instead_of_partial_slide(self):
+        r=self.r
+        with patch('settings_controls.motion_enabled',return_value=True):
+            r.set_page('models');r.page_fade.animation.setCurrentTime(37)
+            r.follow.begin()
+            try:
+                self.assertFalse(r.page_fade.isVisible());self.assertIsNone(r.tabs.pill)
+                self.assertEqual(r.follow.old.toImage(),r.follow.capture().toImage())
+            finally:r.follow.cancel()
     def test_time_filter_pill_moves_in_models_and_cost(self):
         with patch('settings_controls.motion_enabled',return_value=True):
             for page,target in (('models','7d'),('projects','yesterday')):
@@ -71,6 +139,7 @@ class ScopeMotionTests(unittest.TestCase):
     def test_performance_mode_does_not_capture_a_scope_frame(self):
         with patch('settings_controls.motion_enabled',return_value=False),patch.object(self.r,'_capture_page',wraps=self.r._capture_page) as capture:
             self.r.set_page('models');self.assertFalse(self.r.page_fade.isVisible());capture.assert_not_called()
+            self.assertIsNone(self.r.tabs.pill)
     def test_new_scope_does_not_autofocus_first_filter_before_capture(self):
         r=self.r;states=[];capture=r._capture_page
         def observe(*args,**kwargs):

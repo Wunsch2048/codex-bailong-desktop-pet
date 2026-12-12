@@ -55,7 +55,7 @@ class TokenPlot(QWidget,RasterChart,ComboChart):
         # Both the title and the mixed Chinese/numeric axis use the shared
         # small-text font. Reserve its actual height instead of a 12px strip.
         expanded=getattr(self,'expanded',False);line_height=QFontMetrics(font(10 if expanded else 11)).height()
-        top=3 if expanded else 4;bottom=13 if expanded else line_height+3
+        top=3 if expanded else 4;bottom=line_height+3
         return QRectF(2,top,max(1,self.width()-4),max(5,self.height()-top-bottom))
     def chart_mode(self):return 'combo'
     trace_color='#8d76ab'

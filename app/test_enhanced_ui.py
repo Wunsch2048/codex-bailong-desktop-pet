@@ -41,6 +41,25 @@ class UiTests(unittest.TestCase):
         self.assertEqual(self.pet.bubble.status,'测试进度')
         self.assertEqual([w['remaining'] for b in self.pet.bubble.findChildren(QuotaSummary) if b.isVisible() for w in b.windows], [41])
         self.assertTrue(self.pet.bubble.isVisible())
+    def test_identical_session_sample_keeps_live_chart_and_text_clocks(self):
+        pet=self.pet;b=pet.bubble
+        stamp=int(__import__('time').time()//60)*60
+        item=dict(name='一周',remaining=78,resetsAt=stamp+86400)
+        pet.update_quota([item],stamp,'session')
+        settle()
+        deck=b.deck
+        self.assertIsNotNone(deck)
+        with patch.object(b,'redraw',wraps=b.redraw) as redraw:
+            pet.update_quota([dict(item)],stamp+1,'session')
+            self.assertEqual(pet.quota_observed,stamp+1)
+            self.assertIs(b.deck,deck)
+            redraw.assert_not_called()
+            pet.update_quota([dict(item,remaining=77)],stamp+2,'session')
+            redraw.assert_called_once()
+            self.assertEqual(b.windows[0]['remaining'],77)
+            redraw.reset_mock()
+            pet.update_quota([dict(item,remaining=77)],stamp+60,'session')
+            redraw.assert_called_once()
     def test_failure_keeps_marked_quota_and_closing_stops_timers(self):
         self.pet.update_quota([{'name':'一周','remaining':80,'resetsAt':None}],__import__('time').time(),'live')
         self.pet.quota_failed('test')

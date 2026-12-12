@@ -85,6 +85,8 @@ class SurfaceState:
     exclusive_bounds:dict=field(default_factory=dict)
     visible_bounds:dict=field(default_factory=dict)
     detail_index:int=0
+    sessions:tuple=()
+    heading:tuple=()
 
     @classmethod
     def capture(cls,bubble,origin=None,frame=None,content=None):
@@ -217,9 +219,18 @@ class SurfaceState:
                         clip=clip.intersected(QRectF(QPointF(viewport.mapTo(root,QPoint())),QSizeF(viewport.size())))
                     widget=widget.parentWidget()
                 visible[key]=clip
+        heading_key=()
+        sessions=()
+        if 'heading' in shared:
+            title=bubble._status_title
+            badge=getattr(bubble,'_completion_badge',None)
+            heading_key=(title.text(),badge.text() if valid_widget(badge) and badge.isVisibleTo(root) else '',
+                         title.mapTo(root,QPoint()).x(),title.width())
+            sessions=tuple(bubble.status_view.rows)
         return cls(rect,image,glyph_rect,glyph,island,satellites,frame if frame is not None else complete_frame(bubble),QPointF(origin),QPointF(screen.geometry().topLeft()) if screen else QPointF(),root.height()/2 if island or minimal else PANEL_RADIUS,
                    bubble.panel_page,bool(bubble.expanded),shared,exclusive,visible,
-                   bubble.details_tabs.currentIndex() if valid_widget(getattr(bubble,'details_tabs',None)) else 0)
+                   bubble.details_tabs.currentIndex() if valid_widget(getattr(bubble,'details_tabs',None)) else 0,
+                   sessions,heading_key)
 
 
 def mix_rect(a,z,f):
@@ -474,6 +485,10 @@ class SurfaceMorph:
             and start.rect.height()-start.shared_bounds['conversations'].bottom()==end.rect.height()-end.shared_bounds['conversations'].bottom()
         )
         self.shrinking=end.rect.width()*end.rect.height()<start.rect.width()*start.rect.height()
+        if self.status_height_only:
+            a,b=start.sessions,end.sessions
+            self._retain_tail=bool(a and b and a[-1]==b[-1] and a[0]!=b[0])
+            self._replace_rows=set(a).isdisjoint(b)
         self.page_switch=bool(start.expanded and end.expanded and start.page!=end.page and not start.island and not end.island)
         self.shared_parts={};self.exclusive_parts=[];self.body_frames=(start.content,end.content)
         if start.page==end.page=='status' and start.expanded and end.expanded:
@@ -582,16 +597,79 @@ class SurfaceMorph:
         height=pixel_size(rect.height(),ratio)/ratio
         # The upper header and lower module block each stay at their original
         # device-pixel size. Only the strip between them changes height.
-        def strip(frame,top,bottom,shift=0.):
+        def strip(frame,top,bottom,shift=0.,rows=False):
             if bottom<=top:return
             p.save()
             p.setClipRect(QRectF(origin.x(),origin.y()+top,rect.width()+1/ratio,bottom-top),
                           Qt.ClipOperation.IntersectClip)
             p.drawPixmap(origin+QPointF(0,shift),frame)
+            if rows:
+                # The overflow control straddles both lines. Never expose just
+                # half its number when the seam passes between the rows.
+                state=a if frame is a.frame else z
+                counter=state.shared_bounds.get('conversation_counter')
+                if counter is not None:
+                    p.fillRect(counter.translated(origin+QPointF(0,shift)),QColor(theme_color(SURFACE)))
             p.restore()
 
-        strip(z.frame,0.,min(row_bottom,new_bottom))
-        strip(a.frame,new_bottom,row_bottom)
+        top=pixel_size(end_row.top(),ratio)/ratio
+        old_bottom=pixel_size(a.shared_bounds['conversations'].bottom(),ratio)/ratio
+        strip(z.frame,0.,top)
+        # Header widgets are hidden for this native resize. Use the same local
+        # motion on the prepared raster, keeping the glyph and buttons fixed.
+        if a.heading and z.heading and a.heading!=z.heading and time<.4:
+            group=z.shared_bounds['heading']
+            x,w=z.heading[2:]
+            if a.heading[0]!=z.heading[0]:
+                h=pixel_size(18,ratio)/ratio
+                y=pixel_size(group.center().y()-9,ratio)/ratio
+                offset=pixel_size(18*stage(time,0.,.38),ratio)/ratio
+                p.save()
+                p.setClipRect(QRectF(origin.x()+x,origin.y()+y,w,h),Qt.ClipOperation.IntersectClip)
+                if z.heading[0]=='Codex':
+                    strip(z.frame,y,y+offset,offset-h)
+                    strip(a.frame,y+offset,y+h,offset)
+                else:
+                    strip(a.frame,y,y+h-offset,-offset)
+                    strip(z.frame,y+h-offset,y+h,h-offset)
+                p.restore()
+            if a.heading[1]!=z.heading[1]:
+                p.save()
+                p.setClipRect(QRectF(origin.x()+x+w,origin.y()+group.y(),group.right()-x-w,group.height()),
+                              Qt.ClipOperation.IntersectClip)
+                p.setOpacity(1.-stage(time,0.,.35))
+                p.drawPixmap(origin,a.frame)
+                p.restore()
+        if self._retain_tail:
+            # The surviving bottom row moves up when the first session goes
+            # away. Never paste a second copy of it into the top slot.
+            if old_bottom>new_bottom:
+                seam=row_bottom-(new_bottom-top)
+                strip(a.frame,top,seam,row_bottom-old_bottom,rows=True)
+                strip(z.frame,seam,row_bottom,row_bottom-new_bottom,rows=True)
+            else:
+                strip(z.frame,top,row_bottom,row_bottom-new_bottom,rows=True)
+        elif self._replace_rows:
+            # Speech replacing the entire roster (and the reverse) has no
+            # shared row. Keep the two blocks on opposite sides of one seam.
+            seam=top+pixel_size((row_bottom-top)*(1.-stage(time,0.,.72)),ratio)/ratio
+            seam=min(old_bottom,max(row_bottom-(new_bottom-top),seam))
+            strip(a.frame,top,seam,seam-old_bottom,rows=True)
+            strip(z.frame,seam,row_bottom,seam-top,rows=True)
+        else:
+            strip(z.frame,top,min(row_bottom,new_bottom),rows=True)
+            strip(a.frame,new_bottom,row_bottom,rows=True)
+        state=a if old_bottom>new_bottom else z
+        counter=state.shared_bounds.get('conversation_counter')
+        if counter is not None:
+            alpha=1.-stage(time,0.,.24) if state is a else stage(time,.18,.55)
+            if alpha>0. and row_bottom-top>=counter.height():
+                dy=pixel_size((row_bottom+top)/2-counter.center().y(),ratio)/ratio
+                p.save()
+                p.setOpacity(alpha)
+                p.setClipRect(counter.translated(origin+QPointF(0,dy)),Qt.ClipOperation.IntersectClip)
+                p.drawPixmap(origin+QPointF(0,dy),state.frame)
+                p.restore()
         strip(z.frame,row_bottom,height,row_bottom-new_bottom)
 
     def _paint_body(self,p,time,canvas):

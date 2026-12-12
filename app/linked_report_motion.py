@@ -40,13 +40,12 @@ class LinkedReportMotion(QObject):
     def collect_modules(self,root,surface_clip,bounds,clips):
         r=self.report
         from data_page_motion import PageFade
-        from project_cost_ui import DetailSummary,FeeStrip,MetricLine,SessionButton,TurnRow,dollars,estimated
+        from project_cost_ui import DetailSummary,FeeStrip,MetricLine,SessionButton,TurnRow,amount_font,detail_amount,estimated
         from settings_controls import SlidingSegments
         from daily_report import ModelRow
         from report_metrics import ReportMetricPair
         from quota_compare_ui import CyclePlot
         from report_calendar import CalendarCell
-        from token_calendar import compact_tokens
         from typography import ui_font
 
         overlay_names={'explanationOverlay','officialRatesPage','pricingEditor'}
@@ -114,17 +113,17 @@ class LinkedReportMotion(QObject):
                         slices(viewport,parent,viewport_clip,row_rect,[('fixed-left-value',0,24,width,24),('divider',9,73,width-18,1)])
                     else:
                         amount=estimated(data.get('cost'),data.get('tokens',0),data.get('pending_tokens',0))
-                        right=QFontMetrics(ui_font(16,True)).horizontalAdvance(amount)+14
+                        right=QFontMetrics(amount_font(amount,width-78,16)).horizontalAdvance(amount)+14
                         y=57 if data.get('duplicate') else 39
                         parts=split_row('name',width,right,0,26)
                         if data.get('duplicate'):parts.append(('fixed-left-path',0,26,width,18))
                         parts.extend(split_row('usage',width,70,y-13,22))
-                        parts.append(('progress',7,y+9,width-14,3))
+                        parts.append(('progress',9,y+9,width-18,3))
                         slices(viewport,row_key,viewport_clip,row_rect,parts)
                 if widget.verticalScrollBar().isVisibleTo(root):add(widget.verticalScrollBar(),key+'/fixed-right-scrollbar',clip)
             elif isinstance(widget,CalendarCell):
                 if widget.band:add(widget,key+'/band',clip)
-                width=min(widget.width(),38 if widget.month_cell else 24)
+                width=min(widget.width(),widget.diameter+2)
                 add(widget,key+'/fixed-center-date',clip,QRectF((widget.width()-width)/2,0,width,widget.height()))
             elif widget.objectName()=='calendarFooterAction':
                 add(widget,key+'/report-panel7',clip)
@@ -151,7 +150,7 @@ class LinkedReportMotion(QObject):
                 elif isinstance(widget,ModelRow) and widget.selected:key+='/report-panel-selection';add(widget,key,clip)
                 if isinstance(widget,TurnRow):
                     turn=widget.turn
-                    amount=estimated(turn['cost'],turn['tokens'],turn['pending_tokens'])
+                    amount=detail_amount(turn)
                     right=QFontMetrics(ui_font(12,True)).horizontalAdvance(amount)+4
                     parts=split_row('title',width,right,0,23)
                     for i,fit in enumerate(('left','center','right')):
@@ -161,21 +160,20 @@ class LinkedReportMotion(QObject):
                     data=widget.data
                     parts=[('fixed-left-name',6,5,width-12,21)]
                     if widget.session:
-                        right=QFontMetrics(ui_font(16,True)).horizontalAdvance(dollars(data['cost']))+9
+                        right=QFontMetrics(ui_font(16,True)).horizontalAdvance(detail_amount(data))+9
                         parts.extend(split_row('totals',width,right,30,23))
                     else:
                         parts.append(('fixed-left-price',6,25,width-12,32))
                         parts.extend(split_row('totals',width,86,61,22))
                 elif isinstance(widget,ModelRow):
-                    total=compact_tokens(widget.item['total'])+f"  {widget.item['total']/max(1,widget.total)*100:.1f}%"
-                    right=27+QFontMetrics(ui_font(11,widget.selected)).horizontalAdvance(total)
+                    right=width-widget.title_layout()[0]
                     parts=[('fixed-left-title',7,3,max(0,width-right-7),18),
                            ('fixed-right-title',max(7,width-right),3,max(0,right-7),18),
                            ('fixed-left-meta',20,21,max(0,width-29),14)]
                 else:
                     height_split=26 if isinstance(widget,SessionButton) else height
                     if isinstance(widget,SessionButton):
-                        right=8+min(width//2,QFontMetrics(ui_font(12,True)).horizontalAdvance(dollars(widget.session['cost'])+' ›')+4)
+                        right=8+min(width-40,QFontMetrics(ui_font(12,True)).horizontalAdvance(detail_amount(widget.session)+' ›')+4)
                     else:right=QFontMetrics(ui_font(12,True)).horizontalAdvance(str(widget.value))
                     parts=split_row('title',width,right,0,height_split)
                     if height_split<height:parts.append(('fixed-left-meta',0,height_split,width,height-height_split))
@@ -228,7 +226,7 @@ class LinkedReportMotion(QObject):
         for i in range(4):
             cell=stats.cell_rect(i);key=f'body_stat{i}/report-panel-stat'
             add(key,stats,cell)
-            add(key+'/fixed-left-text',stats,cell.adjusted(5,4,-5,-4))
+            add(key+'/fixed-left-text',stats,cell.adjusted(6,2,-4,-1))
         add('body_stats/fixed-left-day',stats,QRectF(0,106,w/2,17))
         add('body_stats/fixed-right-messages',stats,QRectF(w/2,106,w/2,17))
         add('body_state/fixed-left-status',r.data_state)
@@ -259,9 +257,13 @@ class LinkedReportMotion(QObject):
         if self.active:self.cancel()
         self.release();self.active=True;self.committed=False;self.progress=0.
         self.status_tracking=False;self.tracked_rect=None
+        # The morph slices the selected page's live widget bounds. Finish an
+        # interrupted slide first, or its half-travelled text is cut into the
+        # wrong cells and appears under unrelated labels during the resize.
+        if hasattr(r,'page_fade'):
+            r.page_fade.clear();r._calendar_transition=False
         self.start=QRectF(r.content_geometry());self.old=self.capture()
         self.module_start=self.module_state(self.start,self.old)
-        if hasattr(r,'page_fade'):r.page_fade.clear()
         r.refresh_button.freeze_motion('host')
         if r.plot:r.plot.freeze_reveal()
         # Present the original pixels on an independent native surface before

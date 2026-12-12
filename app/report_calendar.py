@@ -14,6 +14,8 @@ from theme_runtime import set_theme_style
 from typography import FONT_CSS, ui_font
 from ui_theme import hide_scrollbars
 
+DAY_HEIGHT=32
+MONTH_HEIGHT=70
 
 class DateButton(QToolButton):
     """Inline date with a compact, theme-coloured downward triangle."""
@@ -45,13 +47,13 @@ def caption(text='',size=11,strong=False):
     return label
 
 
-def control(text, action, primary=False):
+def control(text, action, primary=False, *, arrow=False):
     button=QToolButton();button.setText(text);button.clicked.connect(action)
     button.setCursor(Qt.CursorShape.PointingHandCursor)
     button.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Fixed)
     button.setFixedHeight(29)
-    bg,ink=('#8b78a6','#ffffff') if primary else ('#f5f0f8','#393343')
-    set_theme_style(button,'QToolButton{'+FONT_CSS+f'font-size:12px;color:{ink};background:{bg};border:1px solid transparent;border-radius:7px;}}'+
+    bg,ink=('#75618d','#ffffff') if primary else ('#f5f0f8','#75618d')
+    set_theme_style(button,'QToolButton{'+FONT_CSS+f'font-size:{16 if arrow else 12}px;color:{ink};background:{bg};border:1px solid transparent;border-radius:7px;}}'+
         'QToolButton:focus{border:1px solid #8b78a6;}QToolButton:disabled{color:#9e96a7;background:transparent;}')
     return button
 
@@ -62,7 +64,8 @@ class CalendarCell(QToolButton):
         super().__init__(parent)
         self.month_cell=text.endswith('月')
         self.setText(text);self.setCheckable(True)
-        self.setFixedHeight(64 if self.month_cell else 29)
+        self.diameter=42 if self.month_cell else 24
+        self.setFixedHeight(MONTH_HEIGHT if self.month_cell else DAY_HEIGHT)
         self.setMinimumWidth(0);self.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.set_appearance(value,marker,selected,band=band,first=first,last=last,circle=circle,
@@ -81,14 +84,14 @@ class CalendarCell(QToolButton):
         self.update()
 
     def set_surface_scale(self,pixels):
-        self.setFixedHeight(pixels(64 if self.month_cell else 29))
+        self.setFixedHeight(pixels(MONTH_HEIGHT if self.month_cell else DAY_HEIGHT))
 
     def paintEvent(self,event):
         p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
         theme=palette();center=QRectF(self.rect()).center()
-        diameter=36 if self.month_cell else 22
+        diameter=self.diameter
         if self.band:
-            height=22 if self.selected else 20
+            height=diameter if self.selected else 22
             left=center.x()-diameter/2 if self.first and self.circle else 0
             right=center.x()+diameter/2 if self.last and self.circle else self.width()
             rect=QRectF(left,center.y()-height/2,max(0,right-left),height)
@@ -98,13 +101,13 @@ class CalendarCell(QToolButton):
             shade=mix(theme['panel'],theme['accent'],.14 if self.future else .25) if self.selected else mix(theme['panel'],theme['ink'],.10 if self.alternate else .055)
             p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(shade));p.drawPath(path)
         if self.circle:
-            p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(theme['accent']));p.drawEllipse(center,diameter/2,diameter/2)
+            p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(theme['accentText']));p.drawEllipse(center,diameter/2,diameter/2)
         ink=theme['accentOn'] if self.circle else theme['ink'] if self.isEnabled() and not self.future else theme['muted']
         p.setPen(QColor(ink));p.setFont(ui_font(14 if self.month_cell else 13))
         p.drawText(QRectF(self.rect()).translated(0,-2 if self.marker else 0),Qt.AlignmentFlag.AlignCenter,self.text())
         if self.marker:
             p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(theme['accentOn'] if self.circle else theme['accentText']))
-            y=center.y()+(13 if self.month_cell else 7)
+            y=center.y()+(13 if self.month_cell else 8)
             for x in (-2,2) if self.shared else (0,):p.drawEllipse(QPointF(center.x()+x,y),1.5,1.5)
         if self.hasFocus():
             p.setBrush(Qt.BrushStyle.NoBrush);p.setPen(QPen(QColor(theme['accent']),1))
@@ -119,23 +122,11 @@ class ReportCalendar(QWidget):
         super().__init__(parent)
         self.setObjectName('reportCalendarPage')
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.kind=kind;self.period=period;self.selected=selected;self.cutoff=cutoff
-        self.available=frozenset(available);self.cycles={c['id']:c for c in cycles}
-        self.available_periods={date_bounds(period,day)[0] for day in self.available}
+        self.kind=kind;self.period=period
         self.natural=kind=='quota'
-        self.quota_zone=QTimeZone.systemTimeZone() if self.natural else None
-        self.coverage={key:quota_days(c,self.quota_zone) for key,c in self.cycles.items()}
-        self.reset_days={moment.date() for c in cycles for moment in quota_span(c,self.quota_zone)}
-        self.cycle_order={key:index for index,key in enumerate(self.cycles)}
-        self.shared=()
         self.year_grid=period==MONTH and not self.natural
-        self.current=(next((key for key,c in self.cycles.items() if not c.get('closed')),next(iter(self.cycles),None)) if self.natural else
-                      max(self.available_periods,default=date_bounds(period,cutoff)[0]) if kind=='models' else date_bounds(period,cutoff)[0])
-        self.earliest=(min((first for first,_ in self.coverage.values()),default=cutoff) if self.natural else
-                       (chronological_start or min(self.available,default=cutoff)))
-        self.latest=max((last for _,last in self.coverage.values()),default=cutoff) if self.natural else cutoff
+        self._set_choices(selected,cutoff,available,cycles,chronological_start)
         self.pixels=round;self.scale_value=10000
-        self.cursor=self.anchor(selected).replace(day=1)
         self._grid_key=None;self.buttons={}
         set_theme_style(self,'QWidget#reportCalendarPage{background:#fcfafc;border-radius:17px;}')
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
@@ -154,19 +145,23 @@ class ReportCalendar(QWidget):
         self.compact_title=caption(title,12,True);self.compact_title.setAccessibleName(title)
         self.compact_title.hide();top.addWidget(self.compact_title)
         column.addLayout(top)
-        self.page_title=caption(title,20,True);column.addWidget(self.page_title)
-        self.range=caption('',14,True);self.range.setFixedHeight(24);column.addWidget(self.range)
+        self.page_title=caption(title,18,True);column.addWidget(self.page_title)
+        self.range=caption('',13 if self.natural else 14,True);self.range.setFixedHeight(24);column.addWidget(self.range)
         self.switch=ChoiceCombo();self.switch.setFixedHeight(24);self.switch.setMinimumHeight(24);self.switch.setAccessibleName('选择重置日的额度周期')
         self.switch.currentIndexChanged.connect(self._switch);column.addWidget(self.switch)
         self.note=caption()
         if self.natural:self.note.setWordWrap(True);self.note.setMinimumHeight(16)
-        else:self.note.setFixedHeight(16)
+        else:
+            self.note.setFixedHeight(16)
+            # Crossing the current month adds a cutoff note. Keep dates under
+            # the pointer when that line is cleared after selecting history.
+            policy=self.note.sizePolicy();policy.setRetainSizeWhenHidden(True);self.note.setSizePolicy(policy)
         column.addWidget(self.note)
         nav=QHBoxLayout();nav.setSpacing(4)
-        self.previous=control('‹',lambda:self.browse(-1));self.next=control('›',lambda:self.browse(1))
+        self.previous=control('‹',lambda:self.browse(-1),arrow=True);self.next=control('›',lambda:self.browse(1),arrow=True)
         self.previous.setAccessibleName('上一年' if self.year_grid else '上个月');self.next.setAccessibleName('下一年' if self.year_grid else '下个月')
         self.previous.setFixedWidth(28);self.next.setFixedWidth(28)
-        self.heading=caption('',15,True);self.heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.heading=caption('',14,True);self.heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
         nav.addWidget(self.previous);nav.addWidget(self.heading,1);nav.addWidget(self.next);column.addLayout(nav)
         self.grid=QWidget();self.grid.setObjectName('reportCalendarGrid');self.grid.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         set_theme_style(self.grid,'QWidget#reportCalendarGrid{background:#f5f0f8;border-radius:9px;}')
@@ -175,7 +170,7 @@ class ReportCalendar(QWidget):
         column.addWidget(self.grid)
         legend=QHBoxLayout();legend.setSpacing(4)
         dot=QWidget();dot.setFixedSize(6,6)
-        set_theme_style(dot,'background:#8b78a6;border-radius:3px;')
+        set_theme_style(dot,'background:#75618d;border-radius:3px;')
         legend.addWidget(dot);legend.addWidget(caption('重置日' if self.natural else '有用量'))
         if self.natural:
             legend.addSpacing(6)
@@ -195,6 +190,34 @@ class ReportCalendar(QWidget):
         # QScrollArea enables auto-fill on the inserted widget. Its Window
         # palette would replace the themed calendar surface with system gray.
         body.setAutoFillBackground(False)
+        self.build()
+
+    def _set_choices(self,selected,cutoff,available,cycles,chronological_start):
+        self.cutoff=cutoff;self.available=frozenset(available)
+        self.cycles={c['id']:c for c in cycles}
+        self.available_periods={date_bounds(self.period,day)[0] for day in self.available}
+        self.quota_zone=QTimeZone.systemTimeZone() if self.natural else None
+        self.coverage={key:quota_days(c,self.quota_zone) for key,c in self.cycles.items()}
+        self.reset_days={moment.date() for c in cycles for moment in quota_span(c,self.quota_zone)}
+        self.cycle_order={key:index for index,key in enumerate(self.cycles)}
+        self.shared=()
+        self.current=(next((key for key,c in self.cycles.items() if not c.get('closed')),next(iter(self.cycles),None)) if self.natural else
+                      max(self.available_periods,default=date_bounds(self.period,cutoff)[0]) if self.kind=='models' else date_bounds(self.period,cutoff)[0])
+        self.earliest=(min((first for first,_ in self.coverage.values()),default=cutoff) if self.natural else
+                       (chronological_start or min(self.available,default=cutoff)))
+        self.latest=max((last for _,last in self.coverage.values()),default=cutoff) if self.natural else cutoff
+        self.selected=selected
+        self.cursor=self.anchor(selected).replace(day=1)
+
+    def refresh_choices(self,selected,cutoff,available=(),cycles=(),chronological_start=None):
+        previous,cursor,shared=self.selected,self.cursor,self.shared
+        self._set_choices(selected,cutoff,available,cycles,chronological_start)
+        if self.natural:
+            if previous in self.cycles:
+                self.selected=previous
+                if previous in shared:self.shared=tuple(key for key in shared if key in self.cycles)
+        elif previous in self.available_periods:self.selected=previous
+        if self.earliest.replace(day=1)<=cursor<=self.latest.replace(day=1):self.cursor=cursor
         self.build()
 
     def anchor(self,value):
@@ -274,7 +297,7 @@ class ReportCalendar(QWidget):
             row,col=1+i//7,i%7
             if not 1<=daynum<=last_day:
                 if rebuild:
-                    space=QWidget();space.setFixedHeight(self.pixels(29));self.cells.addWidget(space,row,col);space.show()
+                    space=QWidget();space.setFixedHeight(self.pixels(DAY_HEIGHT));self.cells.addWidget(space,row,col);space.show()
                 continue
             day=cursor.replace(day=daynum)
             if self.natural:
@@ -311,7 +334,7 @@ class ReportCalendar(QWidget):
         for i in range(self.cells.count()):
             widget=self.cells.itemAt(i).widget()
             if isinstance(widget,CalendarCell):widget.set_surface_scale(pixels)
-            elif not isinstance(widget,QLabel):widget.setFixedHeight(pixels(29))
+            elif not isinstance(widget,QLabel):widget.setFixedHeight(pixels(DAY_HEIGHT))
         self.cells.activate()
 
     def keyPressEvent(self,event):

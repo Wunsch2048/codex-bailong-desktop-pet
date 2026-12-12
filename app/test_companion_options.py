@@ -79,6 +79,15 @@ class Changes(unittest.TestCase):
   p.apply_settings({'bubble':False},save=False);b.message('new data');b.size_transition.complete();APP.processEvents();self.assertEqual(b.panel_page,'status');self.assertFalse(b.isVisible())
  def test_glide_uses_precise_16ms_scheduler(self):
   p=self.pet;p.throwing=True;p.motion_timer.start();p.schedule_movement();self.assertEqual(p.motion_timer.interval(),16);self.assertEqual(p.motion_timer.timerType(),Qt.TimerType.PreciseTimer)
+ def test_due_speech_cannot_spin_the_timer_when_only_the_card_is_visible(self):
+  p=self.speaking_task();p.next_talk=0;p.motion_timer.start()
+  p._materials_missing=True;p.apply_surface_visibility()
+  self.assertFalse(p.isVisible());self.assertTrue(p.settings['character_visible'])
+  with patch.object(p,'say') as say:
+   p._move_frame();p.schedule_movement();say.assert_not_called()
+  self.assertEqual(p.motion_timer.interval(),1000)
+  p._materials_missing=False;p.apply_surface_visibility();p.schedule_movement()
+  self.assertTrue(p.isVisible());self.assertEqual(p.motion_timer.interval(),1)
  def test_exit_gate_requires_seen_and_three_confirmed_absences(self):
   g=ExitGate()
   for _ in range(5):self.assertFalse(g.observe(set()))

@@ -4,6 +4,7 @@ import math
 import os
 import re
 import time
+from collections import deque
 from dataclasses import dataclass,field
 from datetime import datetime
 from pathlib import Path
@@ -54,6 +55,22 @@ ITEM_OPERATIONS={
     'enteredreviewmode':'review','exitedreviewmode':'review',
 }
 TERMINAL_FAILURES=('task_failed','turn_failed')
+TERMINAL_COMPLETIONS=('task_complete','task_completed','turn_completed')
+TERMINAL_ABORTS=('task_aborted','turn_aborted','task_cancelled','turn_cancelled','task_canceled','turn_canceled')
+
+
+def terminal_status(payload):
+    """Normalize rollout lifecycle events before updating status or live speed."""
+    kind=payload.get('type')
+    if kind in TERMINAL_FAILURES:return 'failed'
+    if kind in TERMINAL_ABORTS:return 'interrupted'
+    if kind in TERMINAL_COMPLETIONS:
+        status=payload.get('status')
+        if status in ('failed','error'):return 'failed'
+        if status in ('interrupted','aborted','cancelled','canceled'):return 'interrupted'
+        return 'completed'
+    return None
+
 CONFIRMED_OPERATIONS={'chat_send','chat_wait','image_create','thread_start','thread_fork','thread_handoff',
                       'collab_start','collab_resume','collab_close'}
 SHORT_OPERATIONS=CONFIRMED_OPERATIONS|{'plan','review','web_open','web_find'}
@@ -135,28 +152,41 @@ def operation_label(kinds,finished=False,failed=False,images=0):
     return ' · '.join(labels.get(kind,labels['tool'])[int(finished)] for kind in kinds)
 
 
-def windows_from_limits(limits):
-    if not isinstance(limits, dict):
-        return []
-    # Read both rollout and official app-server spellings.
-    if 'rateLimitsByLimitId' in limits:
-        limits = (limits.get('rateLimitsByLimitId') or {}).get('codex') or {}
-    elif 'rateLimits' in limits:
-        limits = limits.get('rateLimits') or {}
+def codex_limits(data):
+    """Accept a legacy unscoped value, but never substitute a different bucket."""
+    if not isinstance(data,dict):return None
+    buckets=data.get('rateLimitsByLimitId')
+    if buckets is not None and not isinstance(buckets,dict):return None
+    if buckets:
+        limits=buckets.get('codex')
+    else:
+        limits=data.get('rateLimits',data)
+    if not isinstance(limits,dict):return None
+    if any(obj.get(key) not in (None,'codex') for obj in (data,limits) for key in ('limit_id','limitId')):return None
+    return limits
+
+
+def windows_from_limits(limits,*,allow_unknown=False):
+    limits=codex_limits(limits)
+    if not limits:return []
     windows = []
     for key in ('primary', 'secondary'):
         item = limits.get(key)
-        if not isinstance(item, dict):
-            continue
+        if item is None:continue
+        if not isinstance(item, dict):return []
         used = item.get('usedPercent', item.get('used_percent'))
         minutes = item.get('windowDurationMins', item.get('window_minutes'))
-        if not isinstance(used, (int, float)) or isinstance(used, bool) or not math.isfinite(used) or not 0 <= used <= 100:
-            continue
-        if not isinstance(minutes, (int, float)) or minutes <= 0:
-            continue
-        name = {300: '5小时', 10080: '一周'}.get(minutes, f'{minutes:g}分钟')
-        window={'name': name, 'remaining': round(100-used, 1),
-                'resetsAt': item.get('resetsAt', item.get('resets_at'))}
+        reset=item.get('resetsAt',item.get('resets_at'))
+        # A partially malformed snapshot must not replace a good weekly value.
+        if used is None and allow_unknown:remaining=None
+        elif type(used) in (int,float) and 0<=used<=100:remaining=round(100-used,1)
+        else:return []
+        if minutes is None and allow_unknown:name='额度窗口'
+        elif type(minutes) in (int,float) and 0<minutes<2**53:
+            name={300:'5小时',10080:'一周'}.get(minutes,f'{minutes:g}分钟')
+        else:return []
+        if reset is not None and (type(reset) not in (int,float) or not 0<reset<253402271999):return []
+        window={'name':name,'remaining':remaining,'resetsAt':reset}
         plan=limits.get('planType',limits.get('plan_type'))
         if plan:window['plan']=str(plan).lower()[:40]
         windows.append(window)
@@ -179,6 +209,7 @@ class Session:
     calls: dict = field(default_factory=dict)
     image_items: set = field(default_factory=set)
     compacting: bool = False
+    compaction_turn: str = ''
     hook_compacting: bool = False
     compaction_ended_at: float = 0
     waiting_reason: str = ''
@@ -269,9 +300,12 @@ class ActivityReducer:
     def set_compacting(self,sid,value,turn=''):
         s=self.sessions.setdefault(sid,Session())
         if s.source_hidden or bool(value)==s.compacting:return []
-        if value and s.done and (not turn or turn==s.closed_turn or turn==s.turn):return []
+        if value and s.done and (not turn or turn in (s.closed_turn,s.completed_turn,s.turn)):return []
         if turn and s.turn and turn!=s.turn and not s.done:return []
-        if turn and (not s.turn or s.done):s.turn=turn;s.closed_turn=''
+        # A manual compact is a separate phase, not a new conversation turn.
+        if not value and s.done and turn and s.compaction_turn and turn not in (s.compaction_turn,s.turn):return []
+        if turn and not s.turn and not s.done:s.turn=turn
+        s.compaction_turn=turn if value else ''
         s.compacting=bool(value)
         return [self._status(sid,s)]
 
@@ -305,9 +339,9 @@ class ActivityReducer:
         typ = p.get('type')
         explicit_turn=str(p.get('turn_id') or '')
         started=kind=='event_msg' and typ in ('task_started','turn_started')
+        outcome=terminal_status(p) if kind=='event_msg' else None
         if (kind=='event_msg' and explicit_turn and s.turn and not s.turn_is_fallback and explicit_turn!=s.turn
-            and typ in ('task_complete','task_completed','turn_aborted','task_aborted','turn_cancelled',
-                        'item_started','item_completed','error','stream_error',*TERMINAL_FAILURES)):
+            and (outcome or typ in ('item_started','item_completed','error','stream_error'))):
             return events
         if s.closed_turn and s.turn==s.closed_turn:
             new_turn=str(p.get('turn_id') or '') if kind=='event_msg' and typ in ('task_started','turn_started') else ''
@@ -330,6 +364,7 @@ class ActivityReducer:
             changed=self._end_compaction(s,stamp)
         elif kind == 'event_msg' and typ in ('task_started', 'turn_started'):
             s.compacting=False;s.hook_compacting=False;s.waiting_reason=''
+            s.compaction_turn=''
             s.runtime_active=None;s.runtime_turn=''
             s.turn = explicit_turn or str(stamp)
             s.turn_is_fallback=not explicit_turn
@@ -341,7 +376,7 @@ class ActivityReducer:
             s.done = False
             s.state, s.message = 'thinking', '正在处理消息…'
             changed = True
-        elif kind=='event_msg' and (typ in TERMINAL_FAILURES or typ in ('task_complete','task_completed') and p.get('status')=='failed'):
+        elif outcome=='failed':
             if not s.done:
                 failed=self.terminate(sid,'failed',s.turn)
                 if not historical:events.extend(failed)
@@ -350,7 +385,7 @@ class ActivityReducer:
             if not s.done and (p.get('willRetry') is True or p.get('will_retry') is True):
                 s.state='working';s.message=s.display='Codex 正在重试'
                 changed=retrying=True
-        elif kind == 'event_msg' and typ in ('task_complete', 'task_completed'):
+        elif outcome=='completed':
             changed=s.compacting
             s.compacting=False;s.hook_compacting=False;s.waiting_reason=''
             s.completed_turn=str(p.get('turn_id') or s.turn or '')
@@ -360,7 +395,7 @@ class ActivityReducer:
                 if not historical:
                     events.append({'kind': 'complete', 'session': sid, 'turn': s.turn, 'title': s.title, 'text': s.message})
                 changed = True
-        elif kind == 'event_msg' and typ in ('turn_aborted', 'task_aborted', 'turn_cancelled'):
+        elif outcome=='interrupted':
             s.compacting=False;s.hook_compacting=False;s.waiting_reason=''
             s.done = True
             s.state, s.message = 'interrupted', '任务已暂停或被中断'
@@ -474,10 +509,30 @@ class RolloutTail:
         self.catalog=LogCatalog(self.home);self.files={};self.last_scan=0;self.seeded=False
         self.health=dict(state='unknown',code='starting');self.pins=set();self.generation=None
         self.discovered=set();self.file_ids={};self.queue=[];self.by_id={}
+        self.dormant={};self.dormant_queue=deque()
         self.continuations={}
         self.rate_observer=None;self.usage_observer=None
         self.attached={};self._identity_checked=set();self._identity_scan=-1e9;self._hidden=set();self._rollout_aliases=set()
     def set_pins(self,ids):self.pins={session_id(s) for s in ids}
+    def _check_dormant(self):
+        """Rotate bounded size probes; only reopen an older rollout on growth."""
+        deadline=time.perf_counter()+.01
+        for _ in range(min(64,len(self.dormant_queue))):
+            if time.perf_counter()>deadline:break
+            path=self.dormant_queue.popleft()
+            if path not in self.dormant:continue
+            try:st=path.stat()
+            except OSError:
+                self.dormant_queue.append(path);continue
+            size,owner=self.dormant[path]
+            if getattr(st,'st_ino',None)!=owner or st.st_size<size:
+                # Replacing a file is not evidence of a live append.
+                self.dormant[path]=(st.st_size,getattr(st,'st_ino',None))
+            elif st.st_size>size:
+                self.queue.append((path,False))
+                continue
+            self.dormant_queue.append(path)
+
     def poll(self):
         from performance_metrics import METRICS
         now=time.monotonic();events=[];readable=0
@@ -495,12 +550,20 @@ class RolloutTail:
             self.continuations={session_id(p.stem):session_id(alias) for p,alias in aliases.items()
                                 if session_id(p.stem)!=session_id(alias)}
             self.generation=self.catalog.revision;new=paths-self.discovered
+            self.queue=[item for item in self.queue if item[0] in paths]
+            self.dormant={p:mark for p,mark in self.dormant.items() if p in paths}
             def modified(p):
-                try:return p.stat().st_mtime
+                try:
+                    st=p.stat()
+                    if not self.seeded and self.home/'sessions' in p.parents:
+                        self.dormant[p]=(st.st_size,getattr(st,'st_ino',None))
+                    return st.st_mtime
                 except OSError:return 0
             ordered=sorted(new,key=modified,reverse=True)
             self.queue.extend((p,self.seeded) for p in (ordered if self.seeded else ordered[:16]))
+            if not self.seeded:self.dormant_queue.extend(p for p in ordered[16:] if p in self.dormant)
             self.discovered=set(paths);self.by_id={session_id(self.file_ids[p]):p for p in sorted(paths,key=lambda p:((self.home/'sessions') in p.parents,p.name))}
+        if self.seeded:self._check_dormant()
         identities={session_id(s) for s in self.reducer.sessions}|self.pins
         identities.update(session_id(self.file_ids[p]) for p,new in self.queue[:32])
         if now-self._identity_scan>=5 or identities-self._identity_checked:
@@ -526,13 +589,25 @@ class RolloutTail:
             try:
                 st=path.stat();recognized=False
                 self.reducer.sessions.setdefault(sid,Session()).attached_parent=self.attached.get(canonical,'')
-                with path.open('rb') as header:meta=json.loads(header.readline(4*1024*1024))
+                mark=self.dormant.get(path)
+                resumed=bool(mark and st.st_size>mark[0] and getattr(st,'st_ino',None)==mark[1])
+                offset=mark[0] if resumed else 0 if is_new else max(0,st.st_size-512000)
+                skip=not is_new and not resumed and offset>0
+                with path.open('rb') as header:
+                    raw_header=header.readline(4*1024*1024)
+                    if resumed and offset:
+                        header.seek(offset-1);skip=header.read(1)!=b'\n'
+                    meta=json.loads(raw_header)
                 if isinstance(meta,dict) and meta.get('type')=='session_meta':
                     self.reducer.apply(sid,meta,historical=True);recognized=True
             except (ValueError,UnicodeError):recognized=False
-            except OSError:errors+=1;continue
-            self.files[path]=dict(sid=sid,offset=0 if is_new else max(0,st.st_size-512000),buffer=b'',history=not is_new,
-                skip=not is_new and st.st_size>512000,recognized=recognized,touched=now,discovery_cutoff=st.st_ctime if is_new else None)
+            except OSError:
+                errors+=1
+                if path in self.dormant:self.dormant_queue.append(path)
+                continue
+            self.dormant.pop(path,None)
+            self.files[path]=dict(sid=sid,offset=offset,buffer=b'',history=not (is_new or resumed),owner=getattr(st,'st_ino',None),
+                skip=skip,recognized=recognized,touched=now,discovery_cutoff=st.st_ctime if is_new else None)
         for path,state in list(self.files.items()):
             if path not in paths:
                 # Keep identity/state for a slow task; rebind its moved log.
@@ -571,7 +646,11 @@ class RolloutTail:
         active={session_id(sid) for sid,s in self.reducer.sessions.items() if not s.source_hidden and (not s.done or s.compacting)}
         important|=active
         recent=sorted(self.files,key=lambda p:self.files[p]['touched'],reverse=True)[:32]
-        self.files={p:v for p,v in self.files.items() if p in recent or session_id(v['sid']) in important}
+        for p,v in list(self.files.items()):
+            if p in recent or session_id(v['sid']) in important:continue
+            if self.home/'sessions' in p.parents:
+                self.dormant[p]=(v['offset'],v['owner']);self.dormant_queue.append(p)
+            self.files.pop(p)
         protected={p.stem for p in self.files}|important
         disposable=sorted((sid for sid,s in self.reducer.sessions.items() if sid not in protected and session_id(sid) not in important and s.done),key=lambda sid:self.reducer.sessions[sid].updated,reverse=True)
         for sid in disposable[256:]:self.reducer.sessions.pop(sid,None)

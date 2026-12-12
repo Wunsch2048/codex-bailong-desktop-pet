@@ -94,16 +94,28 @@ class QuotaSummary(QWidget):
     def row_rect(self,index):
         height=self.height()/len(self.items)
         return QRectF(0,index*height,self.width(),height)
-    def row_shift(self,index):return 0
+    def row_top(self,index):
+        # Align each pair of lines to its own hover row even on enlarged cards.
+        return round(self.row_rect(index).center().y()-(27 if self.expanded else 25))
+    def single_y(self,position):
+        # Share the spare height between elements, keeping glyphs at native size.
+        base=105 if self.expanded else HEIGHT
+        return round(position*self.height()/base)
     def value_rect(self,index):
-        single=len(self.items)==1;y=(0 if single else index*50)+self.row_shift(index)
-        if self.expanded:return QRectF(9,22,self.width()-18,35) if single else QRectF(self.width()-63,index*49+7,54,20)
-        return QRectF(10,26+y,self.width()-20,34) if single else QRectF(10,20+y,48,22)
+        if len(self.items)==1:
+            margin=9 if self.expanded else 10
+            return QRectF(margin,self.single_y(44)-17,self.width()-2*margin,34)
+        y=self.row_top(index)
+        return QRectF(self.width()-63,y+7,54,20) if self.expanded else QRectF(10,y+20,48,22)
     def alert_rect(self):
+        if len(self.items)==1:
+            height=self.alert_badge.height()
+            return QRectF(self.width()-self.alert_badge.width()-(9 if self.expanded else 7),
+                          self.single_y(16)-height//2,self.alert_badge.width(),height)
+        y=self.row_top(self.week_index or 0)
         if self.expanded:
-            if len(self.items)>1:return QRectF(9,(self.week_index or 0)*49+34,self.alert_badge.width(),15)
-            return QRectF(self.width()-self.alert_badge.width()-9,8,self.alert_badge.width(),15)
-        return QRectF(self.width()-self.alert_badge.width()-7,(0 if len(self.items)==1 else (self.week_index or 0)*50-2)+6,self.alert_badge.width(),18)
+            return QRectF(9,y+34,self.alert_badge.width(),15)
+        return QRectF(self.width()-self.alert_badge.width()-7,y+4,self.alert_badge.width(),18)
     def resizeEvent(self,event):
         self.alert_badge.move(self.alert_rect().topLeft().toPoint())
         super().resizeEvent(event)
@@ -183,8 +195,11 @@ class QuotaSummary(QWidget):
         if item['progress'] is None:
             p.setPen(QPen(QColor(theme_color('#8e819c')),1.3));p.drawLine(rect.center().toPoint()+QPoint(-3,0),rect.center().toPoint()+QPoint(3,0))
     def track_rect(self,index):
-        if self.expanded:return QRectF(9,63,self.width()-18,5) if len(self.items)==1 else QRectF(9,index*49+30,self.width()-18,3)
-        return QRectF(10,(65 if len(self.items)==1 else index*50+42)+self.row_shift(index),self.width()-20,6)
+        if len(self.items)==1:
+            margin=9 if self.expanded else 10
+            return QRectF(margin,self.single_y(68)-3,self.width()-2*margin,5 if self.expanded else 6)
+        y=self.row_top(index)
+        return QRectF(9,y+30,self.width()-18,3) if self.expanded else QRectF(10,y+42,self.width()-20,6)
     def reveal_region(self):
         rect=QRectF()
         for i in range(len(self.items)):rect=rect.united(self.track_rect(i))
@@ -202,12 +217,11 @@ class QuotaSummary(QWidget):
             p.save();p.setClipRect(self.row_rect(self.active));p.fillPath(shape,hover);p.restore()
         single=len(self.items)==1
         for index,item in enumerate(self.items):
-            y=(0 if single else index*50)+self.row_shift(index)
             if not single:
-                self._draw_dual_row(p,index,item,y);continue
+                self._draw_dual_row(p,index,item,self.row_top(index));continue
+            margin=9 if self.expanded else 10
             p.setFont(font(11,not self.expanded));p.setPen(theme_color(MUTED))
-            label='周' if not single and index==self.week_index and self.anomaly else item['label']
-            p.drawText(QRectF(9 if self.expanded else 10,y+8 if self.expanded else y+7,self.width()-(18 if self.expanded else 20),14 if self.expanded else 18),Qt.AlignmentFlag.AlignVCenter,label)
+            p.drawText(QRectF(margin,self.single_y(16)-9,self.width()-2*margin,18),Qt.AlignmentFlag.AlignVCenter,item['label'])
             value=item['display'];color=quota_color(item) if item['remaining'] is not None else MUTED
             p.setPen(theme_color(color));p.setFont(font(29 if self.expanded else 28 if single else 18,True))
             value_rect=self.value_rect(index)
@@ -223,14 +237,13 @@ class QuotaSummary(QWidget):
             if self.active==index and item['reset_at'] and not item['expired']:text=local_time(item['reset_at'])+' 重置'
             p.setPen(theme_color(QColor(theme_color('#98566d')) if item['expired'] else MUTED));p.setFont(font(10 if single else 9))
             text=QFontMetrics(p.font()).elidedText(text,Qt.TextElideMode.ElideRight,self.width()-20)
-            p.drawText(QRectF(9 if self.expanded else 10,74 if self.expanded else 80+y if single else y+36,self.width()-(18 if self.expanded else 20),14 if self.expanded else 15),Qt.AlignmentFlag.AlignVCenter,text)
+            p.drawText(QRectF(margin,self.single_y(88)-8,self.width()-2*margin,16),Qt.AlignmentFlag.AlignVCenter,text)
         p.end();self._static=image;self._static_key=key;self.layer_builds+=1
     def _draw_dual_row(self,p,index,item,y):
         if self.expanded:
-            y=index*49
             p.setFont(font(11));p.setPen(theme_color(MUTED))
             p.drawText(QRectF(9,y+7,self.width()-78,20),Qt.AlignmentFlag.AlignVCenter,item['label'])
-            p.setFont(font(18,True));p.setPen(theme_color(INK))
+            p.setFont(font(18,True));p.setPen(quota_color(item) if item['remaining'] is not None else theme_color(MUTED))
             p.drawText(self.value_rect(index),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,item['display'])
             self._track(p,self.track_rect(index),item)
             text=local_time(item['reset_at']) if self.active==index and item['reset_at'] and not item['expired'] else item['reset_text']
@@ -240,7 +253,8 @@ class QuotaSummary(QWidget):
             p.drawText(QRectF(x,y+36,self.width()-x-9,12),Qt.AlignmentFlag.AlignVCenter,text)
             if index:
                 from theme_registry import palette
-                p.setPen(QColor(palette()['track']));p.drawLine(9,y+3,self.width()-9,y+3)
+                divider=round(self.row_rect(index).top())
+                p.setPen(QColor(palette()['track']));p.drawLine(9,divider,self.width()-9,divider)
             return
         # Same 102px card: a heading/badge row, value/countdown row, then track.
         # The weekly change badge never competes with the remaining percentage.
@@ -277,19 +291,28 @@ class TodayTokens(QWidget):
     def __init__(self,snapshot,parent=None,selected=False):
         super().__init__(parent);self.setObjectName('today_tokens');self.setFixedHeight(self.HEIGHT);self.data=today_tokens(snapshot)
         from number_roll import NumberRoll
-        self.roll=NumberRoll(self,digits=True);self.roll.snap(self.data['display']+(' 部分' if self.data['partial'] else ''),self.data['count'])
+        self.roll=NumberRoll(self,digits=True);self.roll.snap(self.data['display'],self.data['count'])
         self.hovered=False;self.pressed=False;self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.selected=None;self.set_selected(selected);self.setAccessibleDescription(self.data['description'])
+        self.selected=None;self.set_selected(selected);self._partial_hint()
     def set_data(self,snapshot,live=None):
         previous=self.data;self.data=today_tokens(snapshot,live=live)
-        self.roll.set(self.data['display']+(' 部分' if self.data['partial'] else ''),self.data['count'],animate=self.isVisible())
+        self.roll.set(self.data['display'],self.data['count'],animate=self.isVisible())
+        if previous['partial']!=self.data['partial']:self._partial_hint()
         self._accessible()
         if any(previous[k]!=self.data[k] for k in ('display','partial','known')):self.update()
+    def _partial_hint(self):
+        # Status text must never take a digit slot or truncate the unit.
+        detail='部分日志暂不可读，仅包含已读取记录。' if self.data['partial'] else ''
+        self.setToolTip(detail)
+        self.setProperty('headerActionHint','今日统计' if detail else '')
+        self.setProperty('headerActionDetail',detail)
+        hints=getattr(self.window(),'inline_explanations',None)
+        if hints is not None:hints.refresh_target(self)
     def _accessible(self):
         self.setAccessibleName('今日 Token '+self.data['display']+'；'+('当前显示今日24小时曲线' if self.selected else '点击查看今日24小时曲线'))
         self.setAccessibleDescription(self.data['description'])
     def hideEvent(self,event):
-        if not self.roll.rebuilding:self.roll.snap()
+        if not self.roll.rebuilding and not self.roll.on_surface:self.roll.snap()
         super().hideEvent(event)
     def set_selected(self,value):
         value=bool(value)
@@ -306,7 +329,9 @@ class TodayTokens(QWidget):
         self.pressed=False;self.update()
         if clicked:self.activated.emit()
     def paintEvent(self,event):
-        p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing);p.setPen(Qt.PenStyle.NoPen)
+        self.paint_footer(QPainter(self))
+    def paint_footer(self,p):
+        p.setRenderHint(QPainter.RenderHint.Antialiasing);p.setPen(Qt.PenStyle.NoPen)
         if getattr(self,'expanded',False) and getattr(self,'compact',False):
             from theme_registry import palette
             colors=palette();p.setBrush(QColor(colors['selected' if self.hovered or self.pressed else 'panel']));p.drawPath(status_footer_path(QRectF(self.rect())))
@@ -314,9 +339,7 @@ class TodayTokens(QWidget):
             p.setFont(font(10));entry_width=QFontMetrics(p.font()).horizontalAdvance('›');entry_x=self.width()-7-entry_width
             p.drawText(QRectF(entry_x,0,entry_width,self.height()),Qt.AlignmentFlag.AlignVCenter,'›')
             p.setFont(font(11));p.setPen(QColor(colors['ink']));rect=QRectF(35,1,max(0,entry_x-38),self.height())
-            value=self.data['display']+(' 部分' if self.data['partial'] else '')
             self.roll.paint(p,rect);return
-        value=self.data['display']+(' 部分' if self.data['partial'] else '')
         p.setBrush(QColor(theme_color('#e6dcec' if self.pressed else '#e8def0' if self.selected else '#eee7f3' if self.hovered else '#f5f2f7')))
         if getattr(self,'compact',False):
             # Footer half-width: retain today amount and the 24h action, omit duplicate Token label.
@@ -327,7 +350,7 @@ class TodayTokens(QWidget):
             p.drawText(QRectF(entry_x,1,entry_width-arrow_width,self.height()),Qt.AlignmentFlag.AlignVCenter,'24h')
             p.drawText(QRectF(entry_x+entry_width-arrow_width,0,arrow_width,self.height()),Qt.AlignmentFlag.AlignVCenter,'›')
             p.setFont(font(12,True));p.setPen(theme_color(INK));rect=QRectF(32,1,max(0,entry_x-36),self.height())
-            if self.roll.width(p.font(),value)>rect.width():p.setFont(font(10,True))
+            if any(self.roll.width(p.font(),value)>rect.width() for value in (self.roll.current,self.roll.target)):p.setFont(font(11,True))
             self.roll.paint(p,rect);return
         p.drawRoundedRect(QRectF(self.rect()),6,6)
         p.setPen(theme_color(MUTED));p.setFont(font(10));p.drawText(QRectF(8,0,69,self.height()),Qt.AlignmentFlag.AlignVCenter,'今日 Token')

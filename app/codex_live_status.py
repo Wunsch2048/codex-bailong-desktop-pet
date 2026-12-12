@@ -227,6 +227,7 @@ class LiveStatusReader(threading.Thread):
         super().__init__(name='BailongCodexLifecycle',daemon=True);self.stop_event=stop;self.emit=emit;self.emit_waiting=emit_waiting
         self.emit_activity=emit_activity;self.emit_terminal=emit_terminal
         self._targets=();self.lock=threading.Lock();self.connected=False
+        self._ready={}
         self._health=dict(state='unknown',code='starting')
     def set_health(self,state,code,success_at=None):
         with self.lock:
@@ -234,6 +235,8 @@ class LiveStatusReader(threading.Thread):
             if success_at is not None or previous is not None:self._health['success_at']=success_at if success_at is not None else previous
     def health_snapshot(self):
         with self.lock:return dict(self._health)
+    def ready_sessions(self):
+        with self.lock:return self._ready.copy()
     def set_targets(self,ids):
         targets=tuple(dict.fromkeys(s for value in ids if (s:=valid_id(value))))[:4]
         with self.lock:self._targets=targets
@@ -272,7 +275,9 @@ class LiveStatusReader(threading.Thread):
                 if not client and time.monotonic()>deadline:raise OSError('IPC initialize timed out')
                 if client:
                     wanted=set(self.targets())
-                    for sid in followed-wanted:follow(sid,False);projection.forget(sid,clear=False)
+                    for sid in followed-wanted:
+                        follow(sid,False);projection.forget(sid,clear=False)
+                        with self.lock:self._ready.pop(sid,None)
                     for sid in wanted-followed:follow(sid,True)
                     followed=wanted
                     projection.heartbeat(time.monotonic())
@@ -289,11 +294,16 @@ class LiveStatusReader(threading.Thread):
                         send(dict(type='response',requestId=envelope.requestId,resultType='error',error='no-handler-for-request'))
                     else:
                         result=projection.accept(envelope,followed)
-                        if result=='accepted':self.set_health('available','ipc_ready',time.time())
+                        if result=='accepted':
+                            accepted_at=time.time()
+                            with self.lock:self._ready[envelope.params.conversationId]=accepted_at
+                            self.set_health('available','ipc_ready',accepted_at)
                         elif envelope.method=='thread-stream-state-changed' and envelope.version!=11 and envelope.params and envelope.params.conversationId in followed:
+                            with self.lock:self._ready.pop(envelope.params.conversationId,None)
                             self.set_health('degraded','ipc_protocol')
                         if result=='resync' and envelope.params:
                             sid=envelope.params.conversationId;now=time.monotonic()
+                            with self.lock:self._ready.pop(sid,None)
                             projection.forget(sid,clear=False)
                             if now-resync_at.get(sid,-1e9)>=10:
                                 resync_at[sid]=now;follow(sid,False);follow(sid,True)
@@ -301,6 +311,7 @@ class LiveStatusReader(threading.Thread):
                     # retain its backing bytes while an idle pipe waits.
                     del envelope,raw
         finally:
+            with self.lock:self._ready.clear()
             for sid in followed:
                 try:follow(sid,False)
                 except OSError:pass

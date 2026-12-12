@@ -14,6 +14,7 @@ APP=QApplication.instance() or QApplication([])
 
 class LiveRateHoverTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch('public_status.PublicStatus.request'))
         self.position=QPoint(200,200)
         self.cursor=patch('live_rate_ui.QCursor.pos',side_effect=lambda:self.position)
         self.cursor.start();self.widgets=[]

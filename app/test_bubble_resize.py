@@ -68,6 +68,9 @@ class AnchorTests(unittest.TestCase):
         for p in reversed(self.patches):p.stop()
         self.tmp.cleanup()
     def exercise(self,y,below):
+        # Attached geometry is independent of whether the build cache contains
+        # the light animation tier. Exercise both placements on a clean tree.
+        self.pet._materials_missing=False
         self.pet.move(300,y);b=self.pet.bubble;settle(b,'检查');short_height=b.height();settle(b,LONG);self.pet.position_bubble();v=b.status_view
         transition=b.size_transition;start=b.geometry();b.message('检查完成')
         self.assertTrue(transition.running)
@@ -83,3 +86,23 @@ class AnchorTests(unittest.TestCase):
     def test_head_anchor_and_token_card_stay_fixed_above_pet(self):self.exercise(500,False)
     def test_near_top_edge_does_not_flip_sides_when_two_lines_become_one(self):
         self.exercise(APP.primaryScreen().availableGeometry().top()+170,True)
+    def test_missing_materials_keep_the_standalone_anchor_during_status_resize(self):
+        from PySide6.QtCore import QPoint
+        p=self.pet;b=p.bubble
+        self.assertTrue(p.settings['character_visible']);self.assertFalse(p.settings['panel_detached'])
+        p._materials_missing=True;p.apply_surface_visibility()
+        area=APP.primaryScreen().availableGeometry()
+        p.move_card(area.topLeft()+QPoint(60,260))
+        settle(b,LONG);p.position_bubble()
+        self.assertFalse(p.isVisible());self.assertTrue(b.isVisible())
+        anchor=b.geometry();self.assertEqual(anchor,p.card_geometry(b.size()))
+        for y,text in ((170,'已完成'),(500,LONG)):
+            p.move(300,area.top()+y);b.message(text)
+            motion=b.size_transition;self.assertTrue(motion.running)
+            self.assertEqual(motion.target_rect,p.card_geometry(motion.target_rect.size()))
+            for ms in range(0,motion.animation.duration(),20):
+                motion.animation.setCurrentTime(ms);rect=motion.visible_geometry()
+                self.assertLessEqual(abs(rect.x()-anchor.x()),1)
+                self.assertLessEqual(abs(rect.bottom()-anchor.bottom()),1)
+            motion.complete();APP.processEvents()
+            self.assertEqual(b.geometry(),p.card_geometry(b.size()))

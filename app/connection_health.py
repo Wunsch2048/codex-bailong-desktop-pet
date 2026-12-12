@@ -13,7 +13,7 @@ REASONS={
     'logs_missing':'尚无本机日志；打开 Codex 并发送一次消息。',
     'logs_unreadable':'日志读取受限；检查目录与访问权限。',
     'logs_schema':'暂不识别日志格式；保留已有状态。',
-    'read_missing':'缺少已读证据；可点完成图标手动确认。',
+    'read_missing':'缺少已读证据，可点标题旁的勾号标为已读。',
     'read_schema':'当前已读格式不支持；可手动确认。',
     'database_busy':'数据库暂忙，稍后自动重试。',
     'index_maintenance':'正在整理本机统计索引，已有统计会保留；完成后继续更新。',

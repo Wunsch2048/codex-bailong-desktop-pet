@@ -219,6 +219,36 @@ def codex_app_id():
     raise OSError('未找到 Codex 桌面版，请从开始菜单打开 Codex')
 
 
+def _standalone_candidates():
+    """Explicit GUI registrations, running desktop apps and known install roots."""
+    if sys.platform!='win32':return
+    import winreg,psutil
+    for hive in (winreg.HKEY_CURRENT_USER,winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive,r'Software\Microsoft\Windows\CurrentVersion\App Paths\Codex.exe') as key:
+                value,kind=winreg.QueryValueEx(key,'')
+            if kind in (winreg.REG_SZ,winreg.REG_EXPAND_SZ) and isinstance(value,str):
+                yield Path(os.path.expandvars(value.strip().strip('"')))
+        except OSError:pass
+    for process in psutil.process_iter(['name']):
+        try:
+            if (process.info['name'] or '').lower()=='codex.exe':yield Path(process.exe())
+        except (OSError,psutil.Error):pass
+    for key,subdir in (('LOCALAPPDATA','Programs/Codex'),('ProgramFiles','Codex'),('ProgramFiles(x86)','Codex')):
+        root=os.environ.get(key)
+        if root:yield Path(root)/subdir/'Codex.exe'
+
+
+def standalone_codex():
+    """Never treat a CLI on PATH or an executable inside resources as the GUI."""
+    from codex_startup import desktop_executable
+    for path in _standalone_candidates():
+        if not path.is_absolute() or path.name.lower()!='codex.exe' or str(path).startswith('\\\\'):continue
+        if any(p.lower()=='resources' or p.lower().startswith('openai.codex_') for p in path.parts):continue
+        if path.is_file() and desktop_executable(path):return path
+    return None
+
+
 def open_codex(session=None):
     from codex_connection import is_wsl_source,saved_paths
     if is_wsl_source():
@@ -234,4 +264,8 @@ def open_codex(session=None):
         try:os.startfile(url)
         except OSError:raise OSError('无法打开对应会话，请确认 Codex 已安装并支持会话链接') from None
         return
-    os.startfile('shell:AppsFolder\\'+codex_app_id())
+    try:os.startfile('shell:AppsFolder\\'+codex_app_id())
+    except OSError:
+        gui=standalone_codex()
+        if gui is None:raise
+        os.startfile(str(gui))

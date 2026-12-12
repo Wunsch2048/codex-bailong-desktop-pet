@@ -124,6 +124,7 @@ class PanelTransition(QObject):
         self.landing_timer.setInterval(0);self.landing_timer.timeout.connect(self.release_landing)
         self._preparation_updates=None;self.status_deferred=False;self.post_handoff=None;self.start_page_state=None
         self._native_preparation_opacity=None;self.status_hovers=()
+        self._layout_rolls=[];self._layout_reveals=[]
         self.page_direction=1
         self.animation=QVariantAnimation(self);self.animation.setDuration(280)
         self.animation.setStartValue(0.);self.animation.setEndValue(1.)
@@ -140,6 +141,46 @@ class PanelTransition(QObject):
     def _page_state(self):
         b=self.bubble
         return (b.panel_page,b.expanded,b.bubble_mode,b.auto_compact,b._minimal_normal_open,b.detail_tab)
+    def _keep_status_content(self):
+        """A session row changing height isn't a new chart or footer."""
+        b=self.bubble
+        if b.expanded or b.is_compact() or not b.isVisible():return
+        for key,card in (('today_tokens',b.today_tokens_card),('live_rate',getattr(b,'live_rate_card',None))):
+            if valid_widget(card) and card.isVisible() and card.roll.animation.state()==QVariantAnimation.State.Running:
+                card.roll.on_surface=True
+                self._layout_rolls.append((key,card))
+        for widget in (b.status_hover_plot(),getattr(b,'quota_summary_card',None)):
+            if valid_widget(widget) and widget.isVisible():
+                anim=getattr(getattr(widget,'reveal',widget),'animation',None)
+                if anim is not None and anim.state()==QVariantAnimation.State.Running:
+                    self._layout_reveals.append((widget,anim,anim.currentTime()))
+    def _paint_status_rolls(self):
+        # Advance just the two small number fields on the prepared pixmap.
+        # No QWidget grabs, layout passes or extra timer while the window moves.
+        if not self._layout_rolls or not self.morph or not self.morph.status_height_only:return
+        target=self.morph.end
+        p=QPainter(target.frame)
+        try:
+            for key,card in self._layout_rolls:
+                bounds=target.shared_bounds.get(key)
+                if bounds is None or not valid_widget(card) or card.roll._paint_rect is None:continue
+                p.save()
+                p.translate(bounds.topLeft())
+                p.setClipRect(card.roll._paint_rect.intersected(QRectF(card.rect())))
+                card.paint_footer(p)
+                p.restore()
+        finally:p.end()
+    def _release_status_content(self):
+        rolls,self._layout_rolls=self._layout_rolls,[]
+        reveals,self._layout_reveals=self._layout_reveals,[]
+        for _,card in rolls:
+            if valid_widget(card):
+                card.roll.on_surface=False
+                if not card.isVisible():card.roll.snap()
+        for widget,anim,elapsed in reveals:
+            if valid_widget(widget) and widget.isVisible() and valid_widget(anim):
+                play_animation(anim)
+                if anim.state()==QVariantAnimation.State.Running:anim.setCurrentTime(elapsed)
     def begin(self,*,status_layout=False):
         try:self._prepare(status_layout)
         except Exception:
@@ -152,6 +193,7 @@ class PanelTransition(QObject):
         self.release_landing()
         self._settle_status_hover()
         if status_layout:
+            self._keep_status_content()
             candidates=(b.status_hover_plot(),b.inline_explanations,getattr(b,'live_rate_card',None))
             self.status_hovers=tuple(control for control in candidates if valid_widget(control) and control.keep_hover_during_layout())
         self._hold_icon(True)
@@ -247,7 +289,7 @@ class PanelTransition(QObject):
             self.cover.image=None;self.cover.next_image=None;self.cover.blend=0.
             if b.report:b.report.follow.finish(target)
             self.before=None;self.start_rect=None;self.old_surface=None;self.start_page_state=None;self.deferred=False;self.preparing=False;self._end_preparation();self._hold_icon(False)
-            self._settle_status_hover();b._refresh_today();return
+            self._release_status_content();self._settle_status_hover();b._refresh_today();return
         self.target_rect=target;b.layout.activate()
         # Let hidden target children run their normal Show/layout preparation
         # under the frozen native canvas. QTabWidget defers its internal pane
@@ -321,6 +363,7 @@ class PanelTransition(QObject):
         self.raw_progress=float(value)
         self.progress=max(0.,dismiss_progress(value)) if self.closing else max(0.,min(1.,float(value))) if self.same_size_fade else container_progress(value)
         if self.same_size_fade:self.cover.blend=self.progress
+        if self._layout_rolls:self._paint_status_rolls()
         self.cover.repaint()
         if self.bubble.report:self.bubble.report.follow.advance(self.raw_progress)
     def visible_geometry(self):
@@ -355,6 +398,7 @@ class PanelTransition(QObject):
         p.setClipping(False);p.setOpacity(normal);p.setPen(QPen(QColor(theme_color('#e0d9e6')),1));p.setBrush(Qt.BrushStyle.NoBrush);p.drawRoundedRect(rect.adjusted(.5,.5,-.5,-.5),radius,radius)
     def finish(self):
         b=self.bubble;closing=self.closing;same_size_fade=self.same_size_fade;self.closing=False
+        if self._layout_rolls:self._paint_status_rolls()
         guarded=bool(not closing and (self.shrinking or QApplication.platformName()=='windows') and b.isVisible() and self.morph and self.morph.end.frame is not None)
         if guarded:
             # Publish on another native backing store BEFORE touching the
@@ -395,6 +439,7 @@ class PanelTransition(QObject):
         else:b.repaint()
         if b.report:b.report.follow.finish(self.target_rect)
         self.active=False;self.before=None;self.old_surface=None;self.morph=None;self.same_size_fade=False;self.start_page_state=None;self.cover.image=None;self.cover.next_image=None;self.cover.blend=0.;self.start_rect=self.target_rect=None;self.canvas_rect=None
+        self._release_status_content()
         self._settle_status_hover()
         if guarded:self.landing_timer.start()
         else:self._hold_icon(False);self.start_reveals()
@@ -470,6 +515,7 @@ class PanelTransition(QObject):
             self.canvas_morph=False;self.same_size_fade=False;self.closing=False
             if self.bubble.isVisible():self.bubble.content.show()
         self._end_preparation()
+        self._release_status_content()
         self._settle_status_hover()
         if self.landing.image is None:self._hold_icon(False)
         if self.bubble.isVisible():self.bubble._refresh_today()

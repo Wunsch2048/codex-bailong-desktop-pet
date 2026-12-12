@@ -16,8 +16,8 @@ class ReportMetricPair(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         set_theme_style(self,f'QWidget#{name}{{background:{PANEL};border-radius:7px;}}')
         row=QHBoxLayout(self)
-        row.setContentsMargins(7,3,7,3)
-        row.setSpacing(4)
+        row.setContentsMargins(8,3,8,3)
+        row.setSpacing(12)
         self.columns=[]
         self.value_labels=[]
         for caption in captions:

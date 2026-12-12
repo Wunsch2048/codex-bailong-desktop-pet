@@ -21,7 +21,7 @@ class FutureSampleTests(unittest.TestCase):
 
 class TodayOverlayTests(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory();self.path=Path(self.temp.name)/'usage.db';self.now=time.time();self.day=datetime.fromtimestamp(self.now).strftime('%Y-%m-%d')
+        self.temp=tempfile.TemporaryDirectory();self.path=Path(self.temp.name)/'usage.db';self.now=int(time.time());self.day=datetime.fromtimestamp(self.now).strftime('%Y-%m-%d')
         with closing(sqlite3.connect(self.path)) as db,db:db.execute('CREATE TABLE usage (fingerprint TEXT PRIMARY KEY, stamp REAL)')
         self.live=LiveTodayTotal(self.path);self.live.reconcile(self.base(100,0));self.live.ingest('a',event(100,self.now-3),historical=True)
     def tearDown(self):self.temp.cleanup()
@@ -37,6 +37,39 @@ class TodayOverlayTests(unittest.TestCase):
         obj=event(125,self.now-1);self.insert(obj);self.live.reconcile(self.base(125,1));self.live.ingest('a',obj)
         self.live.ingest('copy',event(100,self.now-3),historical=True);self.live.ingest('copy',obj)
         self.assertEqual(self.live.snapshot(self.now)['count'],125)
+    def test_replacement_cannot_revive_a_confirmed_delta_or_its_copy(self):
+        from token_calendar import TokenUsageIndex
+        home=Path(self.temp.name)/'codex';(home/'sessions').mkdir(parents=True)
+        path=home/'sessions/rollout-rewrite.jsonl';index=TokenUsageIndex(home/'ledger.db',home)
+        live=LiveTodayTotal(index.path)
+        first=dict(event(100,self.now-3),type='event_msg')
+        old=dict(event(125,self.now-1),type='event_msg')
+        corrected=dict(event(115,self.now-1),type='event_msg')
+        path.write_text(json.dumps(first)+'\n'+json.dumps(old)+'\n',encoding='utf-8')
+        live.ingest(path,first,historical=True);live.ingest(path,old)
+        live.reconcile(index.poll(self.now))
+        self.assertEqual(live.snapshot(self.now)['count'],125)
+        path.write_text(json.dumps(first)+'\n'+json.dumps(corrected)+'\n\n',encoding='utf-8')
+        live.reconcile(index.poll(self.now))
+        self.assertEqual(live.snapshot(self.now)['count'],115)
+        live.ingest('copy',first,historical=True);live.ingest('copy',old)
+        self.assertEqual(live.snapshot(self.now)['count'],115)
+        live.ingest('b',event(200,self.now-3),historical=True);live.ingest('b',event(210,self.now))
+        self.assertEqual(live.snapshot(self.now)['count'],125)
+    def test_only_rows_in_the_snapshot_retire_and_read_errors_preserve_deltas(self):
+        earlier=event(120,self.now-2);later=event(125,self.now)
+        for obj in (earlier,later):
+            self.live.ingest('a',obj);self.insert(obj)
+        self.live.reconcile(dict(self.base(120,2),checked=self.now-1))
+        self.live.path=Path(self.temp.name)/'missing.db'
+        self.assertIsNone(self.live.snapshot(self.now))
+        self.assertEqual(len(self.live.events),2)
+        self.live.path=self.path
+        self.assertEqual(self.live.snapshot(self.now)['count'],125)
+        self.assertEqual(len(self.live.events),1)
+        self.live.reconcile(self.base(125,2))
+        self.assertEqual(self.live.snapshot(self.now)['count'],125)
+        self.assertFalse(self.live.events)
     def test_unknown_history_and_counter_regression_do_not_spike(self):
         self.live.ingest('unknown',event(999999,self.now-2));self.live.ingest('a',event(20,self.now-2));self.live.ingest('a',event(110,self.now-1))
         self.assertEqual(self.live.snapshot(self.now)['count'],110)

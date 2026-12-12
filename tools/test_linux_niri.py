@@ -27,6 +27,31 @@ class LayoutTests(unittest.TestCase):
 
 class DragTests(unittest.TestCase):
     """全局坐标突变不得进入原来的位移累计路径"""
+    def test_restore_settings_skips_old_scale_anchor(self):
+        """恢复含缩放的备份时只提交备份位置，常规修改保持原有调用形式"""
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from desktop import DesktopPet
+        from linux_app.niri import install
+        controller = SimpleNamespace(cancel_move=Mock(), restore_position=Mock(), restored=True)
+        rect = QRect(100, 100, 256, 256)
+        pet = SimpleNamespace(_niri_windows=controller, geometry=Mock(return_value=rect), size=rect.size)
+        values = {'scale': 1.25}
+        with ExitStack() as stack:
+            original = stack.enter_context(patch.object(DesktopPet, 'apply_settings', autospec=True))
+            install(stack)
+            DesktopPet.apply_settings(pet, {}, save=False)
+            original.assert_called_once_with(pet, {}, False)
+            controller.cancel_move.assert_not_called()
+            pet.geometry.reset_mock()
+            original.side_effect = lambda pet, values, save, *, restore_position: DesktopPet.restore_saved_position(pet)
+            DesktopPet.apply_settings(pet, values, restore_position=True)
+            original.assert_called_with(pet, values, True, restore_position=True)
+            controller.cancel_move.assert_called_once_with()
+            controller.restore_position.assert_called_once_with()
+            pet.geometry.assert_not_called()
+
     def test_docking_and_roaming_read_the_confirmed_output(self):
         """Qt 屏幕信号尚未切换时，贴边判断使用布局所属输出"""
         from contextlib import ExitStack

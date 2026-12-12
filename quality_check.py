@@ -61,7 +61,8 @@ def identity(phase,modules,sources,guard):
     from importlib.metadata import distributions
     packages=sorted((str(d.metadata['Name']),d.version) for d in distributions())
     return digest([str(ROOT.resolve()),phase,modules,sources,guard,platform.platform(),
-                   sys.executable,sha(sys.executable),sys.version,sys.path,packages,dict(os.environ)])
+                   sys.executable,sha(sys.executable),sys.version,sys.path,packages,
+                   {k:v for k,v in os.environ.items() if k!='CODEX_TOOL_CALL_ID'}])
 
 def load(path):
     try:

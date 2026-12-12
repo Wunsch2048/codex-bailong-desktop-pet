@@ -141,6 +141,29 @@ class TransportTests(unittest.TestCase):
         done, errors, delta = self.request('bom_cr')
         self.assertEqual(done,['OK']);self.assertFalse(errors);self.assertEqual(''.join(delta),'OK')
 
+    def test_invalid_wrapper_recovers_only_current_request_without_reposting(self):
+        from unittest.mock import patch
+        stream=ChatStream()
+        self.addCleanup(stream.deleteLater)
+        done,errors=[],[]
+        stream.done.connect(done.append)
+        stream.failed.connect(errors.append)
+        before=len(REQUESTS)
+        stream.start(dict(base_url=self.url,model='json',timeout=5),KEY,[])
+        # Substitute a stale wrapper without deleting the manager's actual reply.
+        stale=object()
+        stream.reply=stale
+        with patch('chat_transport.isValid',side_effect=lambda obj: obj is not stale):
+            stream._receive(stream.request_id-1,True)
+            self.assertIs(stream.reply,stale)
+            stream._receive(stream.request_id,False)
+        deadline=time.perf_counter()+4
+        while not (done or errors) and time.perf_counter()<deadline:
+            QTest.qWait(10)
+        self.assertEqual((done,errors,len(REQUESTS)-before),(['OK'],[],1))
+        self.assertIsNone(stream.reply)
+        self.assertEqual(stream.key,'')
+
     def test_done_terminates_without_http_eof(self):
         stream=ChatStream();done=[];errors=[]
         stream.text='OK';stream.key=KEY;stream.completed=False;stream.event_lines=[];stream.event_size=0

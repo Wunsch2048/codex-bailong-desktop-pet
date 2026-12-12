@@ -353,9 +353,14 @@ def install(stack):
         original_stop(pet, land, preserve_route=preserve_route)
 
 
-    def apply_settings(pet, values, save=True):
+    def apply_settings(pet, values, save=True, *, restore_position=False):
         """缩放位移独立于走动队列，保持脚底锚点并允许锁定状态下调整尺寸"""
         controller = getattr(pet, '_niri_windows', None)
+        if restore_position:
+            # 备份位置由 placement.restore 按新尺寸恢复，不能再按旧脚底位置移动。
+            if controller:
+                controller.cancel_move()
+            return original_apply(pet, values, save, restore_position=True)
         before = QRect(pet.geometry()) if controller else None
         original_apply(pet, values, save)
         if controller and before is not None and before.size() != pet.size():

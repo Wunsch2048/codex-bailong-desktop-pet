@@ -174,8 +174,8 @@ class LinuxUpdateTests(unittest.TestCase):
             self.assertNotIn('查看可清理内容', titles)
             self.assertIn('数据与恢复', {label.text() for label in dialog.findChildren(QLabel)})
             buttons = {b.text(): b for b in dialog.findChildren(QPushButton)}
-            self.assertEqual(buttons['备份设置'].toolTip(), '不含密钥与对话')
-            self.assertEqual(buttons['恢复设置'].toolTip(), '恢复设置备份')
+            self.assertEqual(buttons['备份设置'].toolTip(), '备份不含密钥与对话')
+            self.assertEqual(buttons['恢复设置'].toolTip(), '从设置备份恢复')
             self.assertIn('不含对话和密钥', buttons['导出诊断'].toolTip())
             link = dialog.findChild(QPushButton, 'linux_program_download')
             with patch('linux_app.ui.QDesktopServices.openUrl') as open_url:

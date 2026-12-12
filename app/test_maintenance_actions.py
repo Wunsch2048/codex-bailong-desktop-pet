@@ -12,7 +12,7 @@ class MaintenanceActionTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name).resolve()
         self.state=self.root/'data';self.state.mkdir();self.config=self.state/'settings.json'
-        self.values={'bubble_mode':'minimal','theme':'nightcity','capsule_action':'website','capsule_website':'https://example.org/'}
+        self.values={'bubble_mode':'minimal','theme':'night','capsule_action':'website','capsule_website':'https://example.org/'}
         self.config.write_text(json.dumps(self.values),encoding='utf-8')
         (self.state/'runtime.json').write_text('{"sample":true}',encoding='utf-8')
         self.pet=SimpleNamespace(settings_dialog=None,say=Mock(),record_state=Mock(),save_settings=Mock(),

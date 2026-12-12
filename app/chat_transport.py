@@ -1,6 +1,7 @@
 """Bounded SSE/JSON Chat Completions transport; no automatic credential redirects."""
 import json
 from PySide6.QtCore import QObject, Signal, QTimer, QUrl
+from shiboken6 import isValid
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from chat_protocol import normalize_provider, endpoint_for, service_error, ProviderValidationError
 
@@ -14,6 +15,7 @@ class ChatStream(QObject):
         super().__init__(parent)
         self.manager = QNetworkAccessManager(self)
         self.reply = None
+        self.request_id = 0
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.timeout)
@@ -41,6 +43,8 @@ class ChatStream(QObject):
         self.prefix_pending = True
         self.skip_lf = False
         request = QNetworkRequest(QUrl(url))
+        self.request_id += 1
+        request.setAttribute(QNetworkRequest.Attribute.User, self.request_id)
         request.setHeader(QNetworkRequest.KnownHeaders.ContentTypeHeader, 'application/json')
         request.setRawHeader(b'Accept', b'text/event-stream, application/json')
         request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
@@ -49,15 +53,49 @@ class ChatStream(QObject):
             request.setRawHeader(b'Authorization', ('Bearer '+self.key).encode('utf-8'))
         body = json.dumps(payload,ensure_ascii=False).encode('utf-8')
         self.reply = self.manager.post(request, body)
-        reply = self.reply
-        reply.readyRead.connect(lambda: self.read(reply))
-        reply.finished.connect(lambda: self.finish(reply))
+        request_id = self.request_id
+        if self._current_reply() is None:
+            self.fail('连接已断开，可以重试。')
+            return
+        self.reply.readyRead.connect(lambda: self._receive(request_id, False))
+        self.reply.finished.connect(lambda: self._receive(request_id, True))
         self.timer.start(timeout*1000)
+
+    def _current_reply(self):
+        # PySide can invalidate the Python wrapper while the manager still
+        # owns the live reply. Recover only this request, never resend it.
+        if self.reply is not None and not isValid(self.reply):
+            self.reply = next((r for r in self.manager.findChildren(QNetworkReply)
+                               if isValid(r) and r.request().attribute(
+                                   QNetworkRequest.Attribute.User) == self.request_id), None)
+        return self.reply
+
+    def _receive(self, request_id, finished):
+        if self.reply is None or self.request_id != request_id:
+            return
+        reply = self._current_reply()
+        if reply is None:
+            self.fail('连接已断开，可以重试。')
+        elif finished:
+            self.finish(reply)
+        else:
+            self.read(reply)
 
     def read(self, reply):
         if self.cancelled or reply is not self.reply:
             return
-        data = bytes(reply.readAll())
+        try:
+            data = bytes(reply.readAll())
+        except RuntimeError:
+            # The wrapper can also expire between the signal and readAll().
+            if isValid(reply):
+                raise
+            replacement = self._current_reply()
+            if replacement is None:
+                self.fail('连接已断开，可以重试。')
+                return
+            reply = replacement
+            data = bytes(reply.readAll())
         status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
         if status and int(status) >= 300:
             self.mode = 'error'
@@ -174,7 +212,10 @@ class ChatStream(QObject):
             reply.deleteLater()
             return
         if not self.cancelled:
+            request_id = self.request_id
             self.read(reply)
+            if self.request_id == request_id and self.reply is not None:
+                reply = self.reply
         if reply is not self.reply:
             return
         if not self.cancelled:
@@ -232,8 +273,9 @@ class ChatStream(QObject):
     def cancel(self):
         self.cancelled = True
         self.timer.stop()
-        if self.reply:
-            self.reply.abort()
+        reply = self._current_reply()
+        if reply is not None:
+            reply.abort()
         self.key = ''
 
     requires_terminal_event=False

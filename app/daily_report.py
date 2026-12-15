@@ -2,7 +2,7 @@
 from settings_controls import play_animation
 from theme_registry import color as theme_color,chart_color
 from theme_runtime import set_theme_style,theme_style_source,set_theme_text
-import math,random
+import math,random,sys
 from collections import OrderedDict
 from time import monotonic
 from html import escape
@@ -310,7 +310,9 @@ class DailyReport(QWidget):
         layer=card_layer(bubble)
         if layer=='top':flags|=Qt.WindowType.WindowStaysOnTopHint
         elif layer=='bottom':flags|=Qt.WindowType.WindowStaysOnBottomHint
-        super().__init__(bubble,flags);self.bubble=bubble;self.requested=False;self.page='overview';self.period='all';self.selected_model=None
+        super().__init__(bubble,flags)
+        if sys.platform=='darwin':from mac_native import overlay;overlay(self)
+        self.bubble=bubble;self.requested=False;self.page='overview';self.period='all';self.selected_model=None
         self.snapshot={};self.natural_height=412;self._overview_height=412;self.fraction=0.;self._building=False
         self.book_index=0;self._book_opened=False
         self._animating=False;self._frame=None;self._pending_rebuild=False;self._syncing=False;self._series_cache={}
@@ -1098,6 +1100,7 @@ class DailyReport(QWidget):
         # Do not recreate the layered window with QWidget.setWindowFlags.
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents,value)
         if self.windowHandle():self.windowHandle().setFlag(Qt.WindowType.WindowTransparentForInput,value)
+        if sys.platform=='darwin':from mac_native import refresh;refresh(self) # Qt recomputes the window level on flag changes
     def nativeEvent(self,event_type,message):
         from native_window_style import preserve_layered_style
         if preserve_layered_style(self,event_type,message):return True,0

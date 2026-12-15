@@ -2,7 +2,7 @@
 from settings_controls import play_animation
 from popup_motion import POPUP_OPEN,POPUP_CLOSE,POPUP_OPEN_MS,POPUP_CLOSE_MS,POPUP_FULL_SIZE_MS,anchored_start,popup_sample
 from theme_registry import color as theme_color,palette
-import weakref
+import weakref,sys
 from PySide6.QtCore import Qt,QAbstractAnimation,QObject,QEvent,QPoint,QPointF,QRect,QRectF,QSize,QTimer,QVariantAnimation,QEasingCurve
 from PySide6.QtGui import QColor,QCursor,QFontMetrics,QPainter,QPainterPath,QPen
 from PySide6.QtWidgets import QWidget,QToolTip,QApplication
@@ -21,6 +21,7 @@ class HintBubble(QWidget):
     def __init__(self):
         flags=Qt.WindowType.Tool|Qt.WindowType.FramelessWindowHint|Qt.WindowType.WindowDoesNotAcceptFocus|Qt.WindowType.WindowTransparentForInput
         super().__init__(None,flags)
+        if sys.platform=='darwin':from mac_native import overlay;overlay(self)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -33,10 +34,13 @@ class HintBubble(QWidget):
         self.title=str(title);self.subtitle=str(subtitle)
         width,height=self.hint_size()
         bubble=getattr(owner,'bubble',None) or (owner if hasattr(owner,'owner_pet') else None)
-        if bubble is not None:
+        if sys.platform=='darwin':
+            from mac_native import refresh,set_surface_owner
+            set_surface_owner(self,owner)
+        if bubble is not None and QApplication.platformName()!='cocoa':
             from surface_policy import card_layer,update_qt_layer
             update_qt_layer(self,card_layer(bubble))
-        elif bool(self.windowFlags()&Qt.WindowType.WindowStaysOnTopHint)!=bool(topmost):
+        elif bubble is None and bool(self.windowFlags()&Qt.WindowType.WindowStaysOnTopHint)!=bool(topmost):
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint,bool(topmost))
         # A report is an owned native Tool window above the main card. Merely
         # raising an unrelated Tool surface does not establish that hierarchy.
@@ -73,6 +77,7 @@ class HintBubble(QWidget):
                 try:self.native_seeded=publish(self,self.grab() if initial_level>=1. else None)
                 except OSError:self.native_seeded=False
             self.show()
+        if sys.platform=='darwin':refresh(self)
         self.raise_()
         self._animate(1.)
         # An already opaque surface has no alpha delta to drive paintEvent.
@@ -447,7 +452,8 @@ class TrayHints(QObject):
         self.hovering=False;self.hook=TrayMouseHook(self.enter,self.dismiss)
         self.delay=QTimer(self);self.delay.setSingleShot(True);self.delay.setInterval(HOVER_DELAY_MS);self.delay.timeout.connect(self._show)
         self.watch=QTimer(self);self.watch.setInterval(100);self.watch.timeout.connect(self._check)
-        tray.installEventFilter(self);tray.activated.connect(lambda *_:self.dismiss())
+        if sys.platform!='darwin':tray.installEventFilter(self)
+        tray.activated.connect(lambda *_:self.dismiss())
         if hasattr(tray,'native_hover'):tray.native_hover.connect(self.enter)
         self.menu=None;self.set_context_menu(tray.contextMenu())
         parent.destroyed.connect(self.popup.deleteLater)
@@ -473,6 +479,7 @@ class TrayHints(QObject):
                 except (OSError,ValueError) as error:self.hook.error=str(error)
 
     def set_text(self,title,subtitle):
+        if sys.platform=='darwin':self.tray.setToolTip(title+'\n'+subtitle)
         changed=(self.title,self.subtitle)!=(title,subtitle);self.title=title;self.subtitle=subtitle
         if changed and self.popup.isVisible():self._show()
 

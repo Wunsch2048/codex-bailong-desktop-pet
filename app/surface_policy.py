@@ -14,6 +14,13 @@ class SurfacePolicy(QObject):
             from video_fullscreen import WindowAPI
             api=WindowAPI()
         self.api=api
+        self.mac=None
+        if api is None and QApplication.platformName()=='cocoa':
+            import mac_native
+            if mac_native.cocoa():
+                self.mac=mac_native
+                self.mac.set_surface_owner(pet,pet)
+                self.mac.set_surface_owner(pet.bubble,pet)
         self.timer=QTimer(self);self.timer.setInterval(300);self.timer.timeout.connect(self.poll_focus)
         if self.api is not None:QApplication.instance().installEventFilter(self)
 
@@ -42,6 +49,9 @@ class SurfacePolicy(QObject):
         self.queued=False
         pet=self.pet;layer=pet.settings['window_layer']
         force_bottom=self.force_bottom;self.force_bottom=False
+        if self.mac is not None:
+            self.mac.refresh_surfaces(pet)
+            return
         if self.api is None:
             for widget in (pet,pet.bubble):
                 update_qt_layer(widget,layer)
@@ -66,8 +76,12 @@ class SurfacePolicy(QObject):
 
     def stack_roots(self):
         pet=self.pet;bubble=pet.bubble
-        if (self.api is None or pet._video_yielded or pet._fullscreen_yielded or
+        if ((self.api is None and self.mac is None) or pet._video_yielded or pet._fullscreen_yielded or
                 bubble.panel_page!='status' or not pet.isVisible() or not bubble.isVisible()):return
+        if self.api is None:
+            # AppKit levels keep top-layer surfaces together; lower layers restack the card with the character.
+            if pet.settings['window_layer']!='top':self.mac.stack_card(pet)
+            return
         if pet.settings['window_layer']=='top':
             transition=bubble.size_transition
             if not (transition.preparing or transition.running or transition.landing.image is not None):

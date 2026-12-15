@@ -1,4 +1,5 @@
 """Fixed native canvas, blended snapshots and queued explicit navigation."""
+import sys
 from settings_controls import play_animation
 from theme_registry import color as theme_color
 from PySide6.QtCore import QObject,QVariantAnimation,QEasingCurve,QRect,QRectF,QPoint,Qt,QEvent,QTimer
@@ -14,7 +15,8 @@ def present_barrier():
 
     Offscreen Qt tests deliberately do not exercise this presentation boundary.
     """
-    if QApplication.platformName() != 'windows':return
+    # Tests may report a 'windows' platform name on other hosts; DWM exists only on win32.
+    if sys.platform != 'win32' or QApplication.platformName() != 'windows':return
     import ctypes
     result=ctypes.windll.dwmapi.DwmFlush()
     return result == 0
@@ -66,6 +68,7 @@ class NativeLanding(QWidget):
     def __init__(self,bubble):
         flags=Qt.WindowType.Tool|Qt.WindowType.FramelessWindowHint|Qt.WindowType.WindowTransparentForInput|Qt.WindowType.WindowDoesNotAcceptFocus
         super().__init__(bubble,flags);self.image=None;self.paints=0;self.native_published=False;self.native_error=''
+        if sys.platform=='darwin':from mac_native import overlay;overlay(self)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -355,6 +358,7 @@ class PanelTransition(QObject):
         self.cover.setGeometry(b.rect());self.cover.show();self.cover.raise_()
         b.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents,True)
         if b.windowHandle():b.windowHandle().setFlag(Qt.WindowType.WindowTransparentForInput,True)
+        if sys.platform=='darwin':from mac_native import refresh;refresh(b) # Qt recomputes the window level on flag changes
         if b.report:b.report.dismiss()
         self._end_preparation()
         self.animation.setDuration(DISMISS_MS);self.animation.setEasingCurve(QEasingCurve.Type.Linear);self.cover.repaint();play_animation(self.animation)

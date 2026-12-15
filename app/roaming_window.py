@@ -1,10 +1,18 @@
 """Read only foreground geometry on this pet's monitor. No titles or contents."""
-import ctypes,os
+import ctypes,os,sys
 from ctypes import wintypes
 
 class ForegroundGeometry:
     def __init__(self):self.api=None
     def read(self,pet):
+        if sys.platform=='darwin':
+            try:
+                from mac_native import foreground_geometry
+                screen=pet.screen()
+                if screen is None:return None
+                g=screen.geometry()
+                return foreground_geometry((g.x(),g.y(),g.width(),g.height()),os.getpid())
+            except (OSError,ValueError,AttributeError):return None
         if os.name!='nt':return None
         try:
             if self.api is None:

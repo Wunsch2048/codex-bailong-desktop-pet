@@ -754,7 +754,7 @@ class EnhancedPet(Pet):
             self.tray.setIcon(self._tray_quota_icon(window,value,valid))
             self._tray_icon_key=key
         self._tray_quota_hint=self._tray_quota_text(window,value,valid)
-        if self.tray.toolTip():self.tray.setToolTip('')
+        if sys.platform!='darwin' and self.tray.toolTip():self.tray.setToolTip('')
         if hasattr(self,'tray_hover'):
             name={'一周':'周','5小时':'5小时'}.get(window.get('name'),'')
             amount=f'{value:g}%' if valid else ('待刷新' if window.get('pending') else '未知')
@@ -1085,6 +1085,8 @@ class EnhancedPet(Pet):
 
 
 def main():
+    if sys.platform=='darwin' and any(arg in sys.argv for arg in ('--apply-program-update','--manage','--smoke-video-probe','--card-surface-probe','--interaction-probe','--chat-probe')):
+        print('此功能仅适用于 Windows 安装版。',file=sys.__stderr__);return 2
     from process_launch import configure_frozen_qt
     configure_frozen_qt()
     if '--cost-extension-probe' in sys.argv:
@@ -1180,7 +1182,14 @@ def main():
             if index+1<len(sys.argv):
                 destination=Path(sys.argv[index+1]);destination.parent.mkdir(parents=True,exist_ok=True);save_json(destination,report)
         return 0
+    # macOS: raise_() must only order windows; Qt otherwise activates the app, and the bubble is re-raised every 700 ms.
+    if sys.platform=='darwin':os.environ.setdefault('QT_MAC_SET_RAISE_PROCESS','0')
     app=QApplication(sys.argv)
+    if sys.platform=='darwin':
+        from mac_native import set_accessory_app
+        set_accessory_app() # source runs: no Python Dock icon; the bundle sets LSUIElement
+        # The UI is painted light; a dark system appearance would turn native check boxes near-invisible.
+        app.styleHints().setColorScheme(Qt.ColorScheme.Light)
     app.setWindowIcon(QIcon(str(ROOT/'app/branding/bailong.ico')))
     from typography import install_ui_font
     install_ui_font(app)
@@ -1213,6 +1222,10 @@ def main():
         if peer.bytesAvailable():receive()
         peer.disconnected.connect(peer.deleteLater)
     server.newConnection.connect(incoming)
+    if sys.platform=='darwin':
+        # Opening the running bundle again sends a reopen event instead of starting a second process.
+        from mac_native import on_reopen
+        on_reopen(pet.recover)
     if hasattr(pet,'apply_surface_visibility'):pet.apply_surface_visibility()
     else:pet.show()
     if sys.platform=='win32' and pet.isVisible():ctypes.windll.user32.ShowWindow(int(pet.winId()),4)

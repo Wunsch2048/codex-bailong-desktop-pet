@@ -17,6 +17,7 @@ def wait_for(condition,timeout=2):
 
 class FakeTray(QObject):
     activated=Signal(int)
+    def setToolTip(self,text):self.tooltip=text
     def isVisible(self):return True
     def geometry(self):return QRect(100,700,24,24)
     def contextMenu(self):return None

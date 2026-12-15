@@ -187,5 +187,7 @@ class AnimatedContextMenu(QMenu):
 
 def ContextMenu(parent=None):
     # QMenu.exec on Windows 11 must retain the platform menu implementation.
-    if QApplication.platformName()=='windows':return QMenu(parent)
+    # On macOS (PySide6 6.9, Cocoa) exec on the Python QMenu subclass dereferences a
+    # null QMenu and terminates the process before the menu appears; keep plain QMenu.
+    if QApplication.platformName() in ('windows','cocoa'):return QMenu(parent)
     return AnimatedContextMenu(parent)

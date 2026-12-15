@@ -142,13 +142,20 @@ class DesktopPet(EnhancedPet):
         self._tray_update_hint=''
         self._refresh_tray_icon()
         self.tray.activated.disconnect()
-        self.tray.activated.connect(lambda reason:self.recover() if reason in (QSystemTrayIcon.ActivationReason.Trigger,QSystemTrayIcon.ActivationReason.DoubleClick) else None)
+        # On macOS every click on the menu-bar item opens the native menu, which consumes a second click, so no
+        # double-click is ever reported; recovering on the click would undo settings the user only meant to view.
+        # Recovery there is the menu's own item, or reopening the app.
+        if sys.platform!='darwin':self.tray.activated.connect(lambda reason:self.recover() if reason in (QSystemTrayIcon.ActivationReason.Trigger,QSystemTrayIcon.ActivationReason.DoubleClick) else None)
         from popup_motion import ContextMenu
         self.tray_menu=ContextMenu();self.tray_menu.aboutToShow.connect(self.populate_tray)
         self.tray.setContextMenu(self.tray_menu);self.tray_hover.set_context_menu(self.tray_menu)
         if monitor and sys.platform=='win32':
             from video_yield import VideoYield
             self.video_yield=VideoYield(self)
+        elif sys.platform=='darwin':
+            if monitor:
+                from mac_native import FullScreenGuard
+                self.full_screen_guard=FullScreenGuard(self)
         self.save_settings()
         self.schedule_animation()
         if monitor and self._materials_missing and self.settings.get('character','builtin')=='builtin' and self.settings.get('character_visible',True) and not self.material_store.card_only:
@@ -857,13 +864,15 @@ class DesktopPet(EnhancedPet):
         if values.get('bubble') is False:
             self.bubble.size_transition.cancel();self.bubble.panel_page='status';self.bubble.expanded=False
             self.bubble._editor_origin=None;self.bubble._editor_positioned=False;self.bubble._editing_flags(False)
+        if self.surface_policy.mac is not None:self.surface_policy.configure()
         self.bubble.redraw();self.position_bubble()
         if guarded:self.bubble.size_transition.commit()
         if getattr(self,'edge_dock',None):self.edge_dock.reconcile()
         if self._visibility_ready:self.apply_surface_visibility()
         if values.get("bubble") is False:self.bubble.hide()
         if self.video_yield:self.video_yield.reconcile()
-        self.surface_policy.configure()
+        elif sys.platform=='darwin':self.sync_full_screen()
+        if self.surface_policy.mac is None:self.surface_policy.configure()
         self.next_chain=time.monotonic()+self.settings['random_interval'];self.next_talk=time.monotonic()+self.settings['talk_min']
         self.schedule_animation()
         if save:
@@ -1029,6 +1038,7 @@ class DesktopPet(EnhancedPet):
         self._fullscreen_yielded=hidden
         self.edge_dock.reconcile()
         if hidden:
+            self.hide_card_companions()
             self.stop_walk();self.throwing=False;self.cancel_pointer();self.hide();self.bubble.hide();self.tick.stop();self.pause_hidden_animation()
         else:self.apply_surface_visibility()
     def card_surface_visible(self):
@@ -1040,11 +1050,16 @@ class DesktopPet(EnhancedPet):
         return self._focus_editor_override or (getattr(bubble,'panel_page','status')!='status' and bubble.isActiveWindow())
     def set_focus_hidden(self,hidden):
         if hidden==self._focus_hidden:
-            if hidden and self.bubble.isVisible() and not self.editing_while_focus_hidden():self.bubble.hide()
+            if hidden and self.bubble.isVisible() and not self.editing_while_focus_hidden():
+                self.hide_card_companions();self.bubble.hide()
             return
         self._focus_hidden=hidden
-        if hidden and not self.editing_while_focus_hidden() and self.bubble.report:self.bubble.report.hide()
+        if hidden and not self.editing_while_focus_hidden():
+            if self.surface_policy.mac is not None:self.hide_card_companions()
+            elif self.bubble.report:self.bubble.report.hide()
         self.apply_surface_visibility()
+    def hide_card_companions(self):
+        if self.surface_policy.mac is not None:self.surface_policy.mac.hide_card_companions(self)
     def apply_surface_visibility(self):
         if not self._visibility_ready:return
         self.edge_dock.reconcile()
@@ -1108,7 +1123,9 @@ class DesktopPet(EnhancedPet):
         if self.enhanced_ready and not self.card_surface_visible():self.bubble.hide()
     def sync_attached_panel_stack(self):
         policy=getattr(self,'surface_policy',None)
-        if policy is None or policy.api is None:return
+        if policy is None or (policy.api is None and policy.mac is None):return
+        # AppKit levels keep top-layer surfaces together on macOS; only the Windows API restacks them.
+        if policy.api is None and self.settings['window_layer']=='top':return
         now=time.monotonic()
         if now<getattr(self,'_next_attached_stack_check',0.):return
         self._next_attached_stack_check=now+.12
@@ -1136,11 +1153,23 @@ class DesktopPet(EnhancedPet):
                 if visible:
                     panel.setWindowState(state);panel.show()
                     if active:panel.raise_();panel.activateWindow()
+    def sync_full_screen(self):
+        """macOS uses general full-screen yielding, independent of unread reminders."""
+        from mac_native import set_full_screen,set_yield
+        yielding=self.settings.get('fullscreen_yield_mode')!='off'
+        set_yield(yielding);set_full_screen(self.settings['window_layer']=='top' and not yielding)
     def show_panel(self,panel):
+        if sys.platform=='darwin':
+            if self._fullscreen_yielded:return
+            from mac_native import activate_app
+            activate_app() # raise_() no longer activates the app on macOS; user-opened panels need keyboard focus
         if not panel.isWindow():
-            if self._focus_hidden:self._focus_editor_override=True
+            if self._focus_hidden or self.surface_policy.mac is not None:self._focus_editor_override=True
             if not self.bubble.enabled:self.set_option('bubble',True)
             self.stop_walk();self.throwing=False;self._desktop_hidden=False;self.apply_surface_visibility()
+            if self.surface_policy.mac is not None:
+                # Cocoa refuses key-window status while the passive card is input-transparent.
+                self.bubble._editing_flags(True)
             # First activation can synchronously polish the native editor and
             # take a full frame. Do it before the snapshot animation starts so
             # the visible morph has an uninterrupted clock.

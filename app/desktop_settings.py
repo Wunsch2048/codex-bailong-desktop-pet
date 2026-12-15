@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QFormLayout,QTabW
     QCheckBox,QDoubleSpinBox,QPlainTextEdit,QPushButton,QComboBox,QLabel,QFileDialog,QMessageBox,QScrollArea,QLineEdit,QSizePolicy,QLayout)
 from desktop_core import DEFAULTS,VERSION
 from desktop_services import autostart_enabled,set_autostart,import_character,validate_character,all_items
+from platform_paths import MACOS
 from settings_draft import SettingsDraft
 from connection_widgets import CapabilityPanel
 from ui_theme import MUTED,PRIMARY,BORDER,PANEL,SURFACE,SELECTED,INK,ACCENT,editor_stylesheet,hide_scrollbars
@@ -242,10 +243,10 @@ class SettingsDialog(QDialog):
         layer.currentIndexChanged.connect(lambda:self.edited('window_layer'))
         for key,title in [('codex_focus_only','仅在 Codex 前台时显示'),('mouse_through','鼠标穿透（可从托盘恢复）')]:
             self.check(advanced,key,title)
-        self.fullscreen_mode=self.presentation_segments([('关闭','off'),('仅视频','video'),('游戏和视频','game_video')])
-        advanced.addRow('全屏时让位',self.fullscreen_mode);self.fields['fullscreen_yield_mode']=self.fullscreen_mode;self.field_tabs['fullscreen_yield_mode']=0;self.field_titles['fullscreen_yield_mode']='全屏时让位'
+        self.fullscreen_mode=self.presentation_segments([('关闭','off'),('开启','game_video')] if MACOS else [('关闭','off'),('仅视频','video'),('游戏和视频','game_video')])
+        advanced.addRow('全屏应用时让位' if MACOS else '全屏时让位',self.fullscreen_mode);self.fields['fullscreen_yield_mode']=self.fullscreen_mode;self.field_tabs['fullscreen_yield_mode']=0;self.field_titles['fullscreen_yield_mode']='全屏应用时让位' if MACOS else '全屏时让位'
         self.fullscreen_mode.currentIndexChanged.connect(lambda:self.edited('fullscreen_yield_mode'))
-        note=QLabel('仅在桌宠所在屏幕有全屏窗口时生效。游戏和视频模式会隐藏人物与面板，托盘仍可查看额度。')
+        note=QLabel('其他应用占满所在屏幕时隐藏人物和面板，完成提醒不会打断全屏；退出后恢复显示。' if MACOS else '仅在桌宠所在屏幕有全屏窗口时生效。游戏和视频模式会隐藏人物与面板，托盘仍可查看额度。')
         note.setWordWrap(True);set_theme_style(note,f'font-size:11px;color:{MUTED};');advanced.addRow(note)
         self.section(advanced,'胶囊快捷入口',None)
         from quick_actions import ACTIONS

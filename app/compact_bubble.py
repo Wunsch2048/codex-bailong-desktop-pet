@@ -3,6 +3,7 @@ from settings_controls import play_animation
 from theme_registry import color as theme_color
 from theme_runtime import set_theme_style,theme_style_source
 import math
+import sys
 import time
 from PySide6.QtCore import Qt,QRectF,QSize,Signal,QTimer,QVariantAnimation,QEasingCurve,QAbstractAnimation
 from PySide6.QtGui import QColor,QFont,QFontMetrics,QPainter,QPen,QTextLayout,QTextOption,QIcon,QPixmap,QPolygonF,QPalette
@@ -665,6 +666,9 @@ class CompactBubble(Bubble):
         self.editor_stack.setCurrentWidget(widget);widget.show();self.panel_page=key;self.expanded=True
         if entering:self._editor_positioned=False
         self._editing_flags(True);self.redraw();self.size_transition.commit()
+    def native_editor_active(self):
+        owner=self.owner_pet()
+        return self.panel_page!='status' or getattr(owner,'_focus_editor_override',False)
     def _editing_flags(self,editing):
         owner=self.owner_pet();dialog=getattr(owner,'settings_dialog',None)
         if dialog is not None:
@@ -677,6 +681,10 @@ class CompactBubble(Bubble):
         through=bool(getattr(self.owner_pet(),'settings',{}).get('mouse_through',False)) and not editing
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents,through)
         if self.windowHandle():self.windowHandle().setFlag(Qt.WindowType.WindowTransparentForInput,through)
+        if sys.platform=='darwin':
+            from mac_native import refresh,refresh_surfaces
+            refresh(self) # Qt recomputes the window level on flag changes.
+            if owner is not None:refresh_surfaces(owner)
     def navigation(self):
         if self._navigation_widget is not None:
             toolbar=self._navigation_widget;tabs=self._navigation_segments

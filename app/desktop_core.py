@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -92,6 +93,7 @@ def normalized(raw):
     if out.get('fullscreen_yield_mode')=='all':out['fullscreen_yield_mode']='game_video'
     if out.get('fullscreen_yield_mode') not in ('off','video','game_video'):
         out['fullscreen_yield_mode']='video' if out.get('video_fullscreen_yield',True) else 'off'
+    if sys.platform=='darwin' and out['fullscreen_yield_mode']!='off':out['fullscreen_yield_mode']='game_video'
     # Keep the pre-mode key as a compatibility mirror for older diagnostics.
     out['video_fullscreen_yield']=out['fullscreen_yield_mode']=='video'
     if out['bubble_mode'] not in ('auto','mini','minimal'):out['bubble_mode']='auto'

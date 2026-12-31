@@ -10,6 +10,7 @@ from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication,QWidget
 from status_indicator import StatusIndicator
 from status_ribbon import RibbonMotion
+from status_ink import _surface
 from compact_bubble import CompactBubble
 
 app=QApplication.instance() or QApplication([])
@@ -17,7 +18,8 @@ app=QApplication.instance() or QApplication([])
 class IndicatorTests(unittest.TestCase):
     def test_precise_cadence_and_frames_do_not_repeat_semantic_ui_sync(self):
         self.assertEqual(self.icon.timer.timerType(),Qt.TimerType.PreciseTimer)
-        self.assertFalse(self.icon.timer.isActive())
+        self.assertTrue(self.icon.timer.isActive())
+        self.assertEqual(self.icon.timer.interval(),40)
         self.icon.observe(dict(state='working',active=1))
         self.assertEqual(self.icon.timer.interval(),16)
         self.assertTrue(self.icon.timer.isActive())
@@ -27,7 +29,7 @@ class IndicatorTests(unittest.TestCase):
         self.icon.observe(dict(state='idle',active=0))
         self.assertEqual(self.icon.timer.interval(),16)  # Complete the morph first.
         self.assertTrue(self.icon.timer.isActive())
-        self.now+=.6;self.icon._tick();self.assertFalse(self.icon.timer.isActive())
+        self.now+=.6;self.icon._tick();self.assertEqual(self.icon.timer.interval(),40)
         self.icon.hide();self.assertFalse(self.icon.timer.isActive())
     def setUp(self):
         self.enterContext(patch('settings_controls._system_motion_enabled',return_value=True))
@@ -49,29 +51,21 @@ class IndicatorTests(unittest.TestCase):
             self.assertNotEqual(self.icon.motion.sample(self.now),before)
         self.assertEqual(self.icon.busy_since,start);self.assertEqual(self.icon.visual(),'busy')
         self.assertTrue(self.icon.timer.isActive())
-    def test_ribbon_and_arcs_stay_inside_and_keep_stroke_identity_across_loop_seams(self):
-        for state in ('think','work','reply'):
+    def test_rotating_coils_never_jump_or_clip_during_long_runs(self):
+        for state in ('think','work','reply','other'):
             motion=RibbonMotion(0);motion.set_state(state,0,animate=False)
-            for frame in range(1081):
+            last=motion.sample(0)
+            for frame in range(1,1081):
                 pose=motion.sample(frame/100)
-                self.assertEqual(len(pose),2)
-                for part in pose:
-                    self.assertGreater(min(min(x,y,16-x,16-y) for x,y in part.p)-part.w/2,.8)
-            if state=='think':
-                # Slowdown after six seconds postpones the six-beat boundary.
-                a,b=6.,12.
-                for _ in range(48):
-                    m=(a+b)/2;x=m-6
-                    if 6+.58*x+.42*(1-math.exp(-x))<8.16:a=m
-                    else:b=m
-                period=b
-            else:period=1.43 if state=='work' else 1.38
-            for first,last in zip(motion.sample(0),motion.sample(period)):
-                self.assertLess(max(math.dist(u,v) for u,v in zip(first.p,last.p)),1e-8)
-                self.assertAlmostEqual(first.w,last.w)
-                for ca,cb in zip(first.c,last.c):self.assertLess(math.dist(ca,cb),1e-8)
-            for left,right in zip(motion.sample(period-.0001),motion.sample(period+.0001)):
-                self.assertLess(max(math.dist(u,v) for u,v in zip(left.p,right.p)),.02)
+                self.assertEqual(len(pose.body.strands),2)
+                for part,previous in zip(pose.body.strands,last.body.strands):
+                    # Projected thickness includes both depth and tapered tails.
+                    for (x,y),normal in zip(part.p,_surface(part)[1]):
+                        half=math.hypot(*normal)*.56
+                        self.assertGreater(min(x,y,16-x,16-y)-half,.64)
+                    self.assertLess(max(math.dist(u,v) for u,v in zip(previous.p,part.p)),.56)
+                last=pose
+            self.assertNotEqual(last,motion.sample(0))
     def test_busy_render_has_two_visible_arcs_and_no_clipped_edges(self):
         self.icon.observe(dict(state='working',active=1))
         self.icon.motion.settle()
@@ -80,15 +74,15 @@ class IndicatorTests(unittest.TestCase):
             for scale in (1,1.25,1.5,2,4):
                 for elapsed in (0,.4,.95,1.6,2.75,4.55,10.799):
                     self.now=100+elapsed
-                    side=round(16*scale)
+                    side=round(self.icon.width()*scale)
                     image=QImage(side,side,QImage.Format.Format_ARGB32_Premultiplied)
                     image.fill(Qt.GlobalColor.transparent)
                     painter=QPainter(image);painter.scale(scale,scale)
                     self.icon.render(painter,QPoint(),QRegion(),QWidget.RenderFlag.DrawChildren);painter.end()
                     if scale==4:
-                        for stroke in self.icon.motion.sample(self.icon._motion_now()):
-                            x,y=stroke.p[16]
-                            self.assertGreater(image.pixelColor(round(x*scale),round(y*scale)).alpha(),250)
+                        for stroke in self.icon.motion.sample(self.icon._motion_now()).body.strands:
+                            x,y=stroke.p[len(stroke.p)//2]
+                            self.assertGreater(image.pixelColor(round(x*side/16),round(y*side/16)).alpha(),250)
                         self.assertEqual(image.pixelColor(side//2,side//2).alpha(),0)
                     self.assertTrue(any(image.pixelColor(x,y).alpha()>150 for x in range(side) for y in range(side)))
                     border=[(i,0) for i in range(side)]+[(i,side-1) for i in range(side)]+[(0,i) for i in range(side)]+[(side-1,i) for i in range(side)]
@@ -101,7 +95,7 @@ class IndicatorTests(unittest.TestCase):
         self.icon.observe(dict(state='complete',active=0));self.now+=.5
         self.assertFalse(self.icon.notify_complete(event));self.assertEqual(self.icon.completed_at,100.)
         self.now+=2;self.icon._tick()
-        self.assertEqual(self.icon.visual(),'attention');self.assertFalse(self.icon.timer.isActive())
+        self.assertEqual(self.icon.visual(),'attention');self.assertEqual(self.icon.timer.interval(),40)
         self.icon.observe(dict(state='idle',active=0));self.assertEqual(self.icon.visual(),'attention')
         QTest.mouseClick(self.icon,Qt.MouseButton.LeftButton)
         QTest.keyClick(self.icon,Qt.Key.Key_Return);QTest.keyClick(self.icon,Qt.Key.Key_Space)
@@ -121,13 +115,14 @@ class IndicatorTests(unittest.TestCase):
         self.icon.acknowledge();self.assertEqual(self.icon.visual(),'busy')
         self.assertNotIn('完成提醒',self.icon.accessibleName())
         self.now+=1;self.icon._tick();self.assertEqual(self.icon.visual(),'busy');self.assertTrue(self.icon.timer.isActive())
-    def test_collaboration_is_a_static_chat_symbol_and_not_a_request(self):
+    def test_collaboration_is_a_slow_coil_and_not_a_request(self):
         self.icon.notify_complete(dict(session='a',turn='1'))
         self.icon.observe(dict(state='working',active=1,display='正在等待其他聊天'))
-        self.now+=.25;self.icon._tick()
+        self.now+=.30;self.icon._tick()
         self.assertEqual((self.icon.motion.state,self.icon.visual(),self.icon.waiting),('other','busy',0))
         self.assertIn('无需你操作',self.icon.accessibleName())
-        self.assertFalse(self.icon.timer.isActive())
+        self.assertTrue(self.icon.timer.isActive())
+        self.assertEqual(self.icon.timer.interval(),32)
         self.icon.observe(dict(state='working',active=1,display='已等待聊天'))
         self.assertEqual(self.icon.motion.state,'work')
         self.assertTrue(self.icon.timer.isActive())
@@ -178,17 +173,17 @@ class IndicatorTests(unittest.TestCase):
             restored=StatusIndicator();restored.set_store(store,home)
             self.assertEqual(restored.unread,[('b','done')]);self.assertFalse(restored.notify_complete(dict(session='a',turn='old')))
             restored.deleteLater()
-    def test_idle_and_hidden_do_not_tick_but_visible_work_resumes(self):
-        self.assertFalse(self.icon.timer.isActive())
+    def test_hidden_pauses_breathing_and_visible_work_resumes(self):
+        self.assertEqual(self.icon.timer.interval(),40)
         pose=self.icon.motion.sample(self.icon._motion_now())
         self.icon.hide();self.assertFalse(self.icon.timer.isActive())
         self.now+=10;self.assertEqual(pose,self.icon.motion.sample(self.icon._motion_now()))
-        self.icon.show();self.assertFalse(self.icon.timer.isActive())
+        self.icon.show();self.assertTrue(self.icon.timer.isActive())
         self.icon.observe(dict(state='working',active=1));start=self.icon.busy_since
         self.icon.hide();self.assertFalse(self.icon.timer.isActive());self.now+=10
         self.icon.show();self.assertTrue(self.icon.timer.isActive());self.assertEqual(self.icon.busy_since,start)
         self.icon.notify_complete(dict(session='visible-task',turn='completed-turn'));self.icon.hide();self.now+=3;self.icon.show()
-        self.assertEqual(self.icon.visual(),'attention');self.assertFalse(self.icon.timer.isActive())
+        self.assertEqual(self.icon.visual(),'attention');self.assertEqual(self.icon.timer.interval(),40)
     def test_ambiguous_status_keeps_notice_and_actual_reply_acknowledges(self):
         self.icon.notify_complete(dict(session='a',turn='1'))
         self.icon.notify_complete(dict(session='b',turn='1'))
@@ -200,7 +195,8 @@ class IndicatorTests(unittest.TestCase):
         self.assertEqual(self.icon.unread,[('b','1')]);self.assertEqual(self.icon.visual(),'busy')
         self.assertEqual(self.icon.glyph_key(),'think')
         self.icon.observe(dict(state='thinking',session='b',user_message=True,active=2))
-        self.assertEqual(self.icon.glyph_key(),'work');self.assertFalse(self.icon.unread)
+        self.assertEqual(self.icon.glyph_key(),'think');self.assertFalse(self.icon.unread)
+        self.assertEqual(self.icon.motion.secondary,'')  # Count alone cannot identify another phase.
         self.now+=1;self.icon._tick();self.assertEqual(self.icon.visual(),'busy')
 
     def test_relay_work_retires_only_resumed_session_and_restores_running_row(self):
@@ -278,13 +274,14 @@ class IndicatorTests(unittest.TestCase):
                 self.assertFalse(restored.notify_complete(dict(session='a',turn='one')))
                 self.assertTrue(restored.notify_complete(dict(session='a',turn='two')))
             finally:restored.close();restored.deleteLater()
-    def test_unread_survives_restart_as_a_static_envelope(self):
+    def test_unread_survives_restart_without_a_second_bounce(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'notifications.json';self.icon.set_store(path)
             self.icon.notify_complete(dict(session='a',turn='1'))
             restored=StatusIndicator(clock=lambda:self.now);restored.set_store(path);restored.show()
             try:
-                self.assertEqual(restored.visual(),'attention');self.assertFalse(restored.timer.isActive())
+                self.assertEqual(restored.visual(),'attention');self.assertEqual(restored.timer.interval(),40)
+                self.assertIsNone(restored.motion._kick)
                 self.assertFalse(restored.notify_complete(dict(session='a',turn='1')))
                 restored.acknowledge();self.assertFalse(json.loads(path.read_text())['unread'])
                 again=StatusIndicator(clock=lambda:self.now);again.set_store(path)
@@ -296,7 +293,7 @@ class IndicatorTests(unittest.TestCase):
         self.assertEqual(self.icon.visual(),'warning');self.assertEqual(self.icon.unread,[('a','1')])
         self.now+=.2;self.icon._tick();self.assertFalse(self.icon.timer.isActive())
         self.icon.observe(dict(state='idle',active=0));self.now+=.3;self.icon._tick()
-        self.assertEqual(self.icon.visual(),'attention');self.assertFalse(self.icon.timer.isActive())
+        self.assertEqual(self.icon.visual(),'attention');self.assertEqual(self.icon.timer.interval(),40)
 
     def test_warning_is_static_and_no_false_completion_from_text(self):
         self.icon.observe(dict(state='working',active=1,text='部分测试已完成，继续工作'))
@@ -319,7 +316,7 @@ class IndicatorTests(unittest.TestCase):
             app.sendPostedEvents(None,QEvent.Type.DeferredDelete);app.processEvents()
             title=bubble.findChild(__import__('PySide6.QtWidgets',fromlist=['QToolButton']).QToolButton,'open_codex')
             gap=title.mapTo(bubble,title.rect().topLeft()).x()-icon.mapTo(bubble,icon.rect().topRight()).x()-1
-            self.assertEqual(gap,4)
+            self.assertEqual(gap,3)
         finally:bubble.close();bubble.deleteLater()
 
 if __name__=='__main__':unittest.main()

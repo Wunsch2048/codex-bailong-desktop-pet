@@ -13,6 +13,7 @@ WEEK=604800
 
 
 def migrate(db):
+    from quota_ledger import migrate_accounts
     db.execute('''CREATE TABLE IF NOT EXISTS quota_observations (
         stamp REAL NOT NULL, deadline REAL NOT NULL, remaining REAL NOT NULL,
         source TEXT NOT NULL, plan TEXT NOT NULL DEFAULT '', boundary REAL,
@@ -21,6 +22,7 @@ def migrate(db):
     db.execute('CREATE INDEX IF NOT EXISTS quota_observation_time ON quota_observations(stamp)')
     db.execute('CREATE TABLE IF NOT EXISTS quota_history_files (path TEXT PRIMARY KEY, offset INTEGER NOT NULL)')
     db.execute('CREATE TABLE IF NOT EXISTS quota_cycle_snapshots (id TEXT PRIMARY KEY, record TEXT NOT NULL)')
+    migrate_accounts(db)
 
 
 def valid_sample(stamp,deadline,remaining):
@@ -55,7 +57,9 @@ def record_line(db,line):
         from token_analytics import stamp_of
         stamp=stamp_of(obj)
         for w in windows_from_limits(limits):
-            if w['name']=='一周':store(db,stamp,w.get('resetsAt'),w['remaining'],plan=w.get('plan'))
+            if w['name']=='一周' and store(db,stamp,w.get('resetsAt'),w['remaining'],plan=w.get('plan')):
+                from quota_ledger import link_event
+                link_event(db,obj,stamp,w,info)
     except (ValueError,TypeError,AttributeError):return
 
 
@@ -195,11 +199,12 @@ def partition(samples):
     return cycles
 
 
-def token_span(db,start,end,models=False):
+def token_span(db,start,end,models=False,*,scoped=False):
+    source='quota_filtered_usage' if scoped else 'usage'
     if models:
-        return list(db.execute('''SELECT model,SUM(tokens),SUM(input_tokens),SUM(output_tokens),MIN(known)
-            FROM usage WHERE stamp>? AND stamp<=? GROUP BY model ORDER BY SUM(tokens) DESC''',(start,end)))
-    return db.execute('SELECT COALESCE(SUM(tokens),0),COUNT(*) FROM usage WHERE stamp>? AND stamp<=?',(start,end)).fetchone()
+        return list(db.execute(f'''SELECT model,SUM(tokens),SUM(input_tokens),SUM(output_tokens),MIN(known)
+            FROM {source} WHERE stamp>? AND stamp<=? GROUP BY model ORDER BY SUM(tokens) DESC''',(start,end)))
+    return db.execute(f'SELECT COALESCE(SUM(tokens),0),COUNT(*) FROM {source} WHERE stamp>? AND stamp<=?',(start,end)).fetchone()
 
 
 REFERENCE_BADGE_MIN=5
@@ -212,7 +217,7 @@ SEGMENT_MIN_PAIRS=3
 SEGMENT_MAX_GAP=6*3600
 
 
-def quota_segments(db,cycle,known_by=None):
+def quota_segments(db,cycle,known_by=None,*,scoped=False):
     """Use disjoint intervals; a reset, correction or observation gap breaks the anchor."""
     from quota_workload import profile
     segments=[];anchor=None;last=None
@@ -232,8 +237,8 @@ def quota_segments(db,cycle,known_by=None):
         if drop<SEGMENT_DROP:continue
         start=anchor[0];anchor=last
         if remaining<=0:continue  # The meter clips at zero; the interval's real drop is unknown.
-        workload=profile(db,start,stamp,known_by)
-        tokens=workload['tokens'] or token_span(db,start,stamp)[0]
+        workload=profile(db,start,stamp,known_by,scoped=scoped)
+        tokens=workload['tokens'] or token_span(db,start,stamp,scoped=scoped)[0]
         if tokens<=0:continue
         segments.append(dict(start=start,end=stamp,drop=drop,tokens=tokens,total=tokens*100/drop,low=tokens*100/(drop+1),
                              high=tokens*100/(drop-1),workload=workload))
@@ -290,23 +295,51 @@ def match_segments(current,previous):
     return [(current[i],previous[j]) for j,i in assigned.items()]
 
 
+def _missing_workload(segments):
+    missing={f for s in segments for f in s['workload'].get('missing',())}
+    fields=[]
+    if '速度档位' in missing:fields.append('速度')
+    if '推理档位' in missing:fields.append('推理')
+    if fields:return '缺少'+'和'.join(fields)+'档位记录'
+    return '缺少模型或缓存记录'
+
+
 def matched_comparison(current,history):
-    result=dict(pairs=0,reason='尚无同套餐、同重置类型的可比周期')
-    if not current.get('plan'):return dict(result,reason='缺少套餐记录')
+    result=dict(pairs=0,reason='尚无同套餐、同重置类型的可比周期',blocked='baseline')
+    if not current.get('plan'):return dict(result,reason='缺少套餐记录',blocked='records')
     if current.get('corrected') or current.get('rise_pending') or not current.get('complete') or not current.get('fresh'):
-        return dict(result,reason='额度读数或用量记录尚未稳定')
+        return dict(result,reason='额度读数或用量记录尚未稳定',blocked='pending')
     segments=current['segments']
-    if not segments:return dict(result,reason='等待一段至少消耗 5 个百分点的有效记录')
-    if not any(usable_workload(s) for s in segments):
-        return dict(result,reason='片段缺少模型、缓存或档位记录')
+    history=list(history)
+    if not history:
+        return dict(result,reason='当前账号还没有可对照的已结束周期')
+    usable=sum(bool(usable_workload(s)) for s in segments)
     for old in history:
         if old.get('plan') and old['plan']!=current['plan']:break
         if (not old.get('closed') or not old.get('complete') or old.get('corrected') or old.get('rise_pending')
                 or old.get('plan')!=current['plan'] or 'changed' in (old['kind'],current['kind'])
                 or (old['kind']=='extra')!=(current['kind']=='extra')):continue
-        pairs=match_segments(segments,old.get('segments',[]))
+        if not segments:
+            return dict(result,reason='等待一段至少消耗 5 个百分点的有效记录',blocked='pending')
+        if not usable:
+            return dict(result,reason='本轮'+_missing_workload(segments),blocked='records')
+        prior=old.get('segments',[])
+        pairs=match_segments(segments,prior)
         if len(pairs)<SEGMENT_MIN_PAIRS:
-            result=dict(pairs=max(result['pairs'],len(pairs)),reason='相近用法的片段不足')
+            if len(pairs)<result['pairs']:continue
+            if len(segments)>=SEGMENT_MIN_PAIRS and usable<SEGMENT_MIN_PAIRS:
+                reason='本轮部分片段'+_missing_workload(segments)
+                block='records'
+            elif len(prior)<SEGMENT_MIN_PAIRS:
+                reason='对照周期的有效片段不足'
+                block='baseline'
+            elif sum(bool(usable_workload(s)) for s in prior)<SEGMENT_MIN_PAIRS:
+                reason='对照周期'+_missing_workload(prior)
+                block='records'
+            else:
+                reason='相近用法的片段不足'
+                block='pending'
+            result=dict(pairs=len(pairs),reason=reason,blocked=block)
             continue
         estimates=[a['total']/b['total']-1 for a,b in pairs]
         a=matched_totals([a for a,_ in pairs]);b=matched_totals([b for _,b in pairs])
@@ -319,7 +352,7 @@ def matched_comparison(current,history):
     return result
 
 
-def recent_reference_totals(db,samples,drop,estimate):
+def recent_reference_totals(db,samples,drop,estimate,*,scoped=False):
     """Three cumulative readings across at least four observed quota points."""
     totals=[estimate]
     first=samples[0]
@@ -327,20 +360,26 @@ def recent_reference_totals(db,samples,drop,estimate):
         covered=first[2]-remaining
         if covered>drop-2*len(totals):continue
         if covered<5:break
-        tokens,_=token_span(db,first[0],stamp)
+        tokens,_=token_span(db,first[0],stamp,scoped=scoped)
         if tokens<=0:break
         totals.append(round(tokens*100/covered))
         if len(totals)==3:break
     return totals
 
 
-def summarize_cycles(db,now=None,complete=True,pending=False,*,segmented=False,speed_evidence=True):
+def summarize_cycles(db,now=None,complete=True,pending=False,*,segmented=False,speed_evidence=True,
+                     periods=None,gaps=(),owner=None,prefix=()):
     from quota_workload import profile
+    from bisect import bisect_left,bisect_right
     now=time.time() if now is None else now
-    rows=db.execute('''SELECT stamp,deadline,remaining,source,plan,boundary,reset_kind
-        FROM quota_observations WHERE stamp<=? ORDER BY stamp,source''',(now,)).fetchall()
-    periods=partition(rows);result=[]
-    for c in periods:
+    scoped=periods is not None
+    source='quota_filtered_usage' if scoped else 'usage'
+    if not scoped:
+        rows=db.execute('''SELECT stamp,deadline,remaining,source,plan,boundary,reset_kind
+            FROM quota_observations WHERE stamp<=? ORDER BY stamp,source''',(now,)).fetchall()
+        periods=partition(rows)
+    result=[dict(item) for item in prefix]
+    for c in periods[len(prefix):]:
         samples=c['samples']
         if not samples:continue
         first,last=samples[0],samples[-1]
@@ -352,17 +391,19 @@ def summarize_cycles(db,now=None,complete=True,pending=False,*,segmented=False,s
         # A transition event belongs to the new period. Current observations
         # include the last sample, while a closed interval excludes its end.
         upper='<' if closed else '<='
-        used,records=db.execute(f'''SELECT COALESCE(SUM(tokens),0),COUNT(*) FROM usage
+        gap=(bisect_left if closed else bisect_right)(gaps,end)>bisect_left(gaps,c['start'])
+        reliable=bool(complete and not pending and not gap)
+        used,records=db.execute(f'''SELECT COALESCE(SUM(tokens),0),COUNT(*) FROM {source}
             WHERE stamp>=? AND stamp{upper}?''',(c['start'],end)).fetchone()
-        observed,observed_records=token_span(db,first[0],last[0])
+        observed,observed_records=token_span(db,first[0],last[0],scoped=scoped)
         drop=first[2]-last[2]
         fresh=closed or now-last[0]<=900
         rise_pending=bool(c.get('rise_candidate'))
-        reference_valid=bool(complete and not pending and fresh and not rise_pending and
+        reference_valid=bool(reliable and fresh and not rise_pending and
             not c.get('corrected') and drop>=1 and observed>0)
         valid=reference_valid and drop>=5
         estimate=round(observed*100/drop) if valid else None
-        mix=token_span(db,first[0],last[0],True)
+        mix=token_span(db,first[0],last[0],True,scoped=scoped)
         model=mix[0][0] if mix else ''
         share=(mix[0][1]/observed if mix and observed else 0)
         known=bool(mix) and all(x[4] for x in mix)
@@ -370,8 +411,9 @@ def summarize_cycles(db,now=None,complete=True,pending=False,*,segmented=False,s
         # Wide observation coverage and stable workload are needed to compare.
         eligible=bool(valid and drop>=20 and len({s[2] for s in samples})>=3 and
             model and model!='未识别模型' and share>=.7 and known)
-        recent=recent_reference_totals(db,samples,drop,estimate) if not segmented and c is periods[-1] and not closed and valid and drop>=REFERENCE_BADGE_DROP else []
-        result.append(dict(id=c['id'],start=c['start'],end=end,through=last[0],reset_at=reset_at,interval_version=2,
+        recent=recent_reference_totals(db,samples,drop,estimate,scoped=scoped) if not segmented and c is periods[-1] and not closed and valid and drop>=REFERENCE_BADGE_DROP else []
+        cycle_id=c['id'] if owner is None else f"{owner}/{c['id']}"
+        result.append(dict(id=cycle_id,start=c['start'],end=end,through=last[0],reset_at=reset_at,interval_version=2,
             kind=c['kind'],closed=closed,remaining=last[2],used=used,records=records,
             estimated_total=estimate,per_percent=estimate/100 if estimate else None,
             reference_total=round(observed*100/drop) if reference_valid else None,
@@ -379,13 +421,14 @@ def summarize_cycles(db,now=None,complete=True,pending=False,*,segmented=False,s
             estimate_low=round(observed*100/(drop+1)) if valid else None,
             estimate_high=round(observed*100/max(1,drop-1)) if valid else None,
             observed_tokens=observed,drop=round(max(0,drop),1),sample_count=len(samples),distinct_readings=len({s[2] for s in samples}),
-            complete=bool(complete and not pending),fresh=fresh,corrected=bool(c.get('corrected')),rise_pending=rise_pending,
+            complete=reliable,fresh=fresh,corrected=bool(c.get('corrected')),rise_pending=rise_pending,
             capacity_factor=c.get('capacity_factor',1),capacity_changes=c.get('capacity_changes',[]),
             model=model,model_share=share,output_share=output,plan=c['plan'],eligible=eligible,
-            workload={} if segmented else profile(db,first[0],last[0]),
+            workload={} if segmented else profile(db,first[0],last[0],scoped=scoped),
             change=None,baseline=None,comparison_scope='previous',comparison_reason='尚无上一周期记录'))
+        if gap:result[-1]['unassigned']=True
         if segmented:
-            segments=quota_segments(db,c,now if speed_evidence else None) if complete and not pending and fresh and not rise_pending and not c.get('corrected') else []
+            segments=quota_segments(db,c,now if speed_evidence else None,scoped=scoped) if reliable and fresh and not rise_pending and not c.get('corrected') else []
             totals=segment_totals(segments) if segments else {}
             recent=[round(median(s['total'] for s in segments[:end]))
                     for end in range(max(1,len(segments)-2),len(segments)+1)]
@@ -393,7 +436,7 @@ def summarize_cycles(db,now=None,complete=True,pending=False,*,segmented=False,s
                 estimated_total=totals.get('total'),per_percent=totals['total']/100 if totals else None,
                 reference_total=totals.get('total'),estimate_low=totals.get('low'),estimate_high=totals.get('high'),
                 recent_reference_totals=recent)
-    compare_cycles(result)
+    compare_cycles(result,unchanged=len(prefix))
     return list(reversed(result))
 
 
@@ -469,9 +512,10 @@ def comparison_baseline(current,history):
     return None,reason
 
 
-def compare_cycles(result):
-    """Re-evaluate policy even when a closed capacity came from cache."""
-    for i,item in enumerate(result):
+def compare_cycles(result,*,unchanged=0):
+    """Re-evaluate persisted records. Only a verified same-process prefix can skip matching."""
+    for i in range(unchanged,len(result)):
+        item=result[i]
         reference=capacity_reference(item,result[i-1] if i else None)
         item.update(reference_change=reference['change'],reference_reason=reference['reason'],
                     reference_preliminary=reference['preliminary'])
@@ -582,6 +626,7 @@ def visible_anomaly(snapshot,windows,now=None,decline_threshold=10,increase_thre
     """Do not display an older-cycle warning while new quota/Token data arrive."""
     now=time.time() if now is None else now
     snapshot=snapshot or {};history=snapshot.get('quota_history') or {};warning=history.get('anomaly')
+    if history.get('conflict') or ('active' in history and not history['active']):return None
     if history.get('cycles'):
         warning=anomaly(history['cycles'],now,decline_threshold,increase_threshold)
     if warning and warning.get('comparison_version') not in (1,2):return None
@@ -603,7 +648,8 @@ def segment_hover(current,match=None,reason=''):
     from token_calendar import compact_tokens
     match=match or current.get('segment_comparison',{})
     n=len(current.get('segments',()))
-    lines=[f"已观察 {current.get('drop',0):g} 个百分点 · {n} 个有效片段"]
+    observed=current.get('segment_drop',current.get('drop',0))
+    lines=[f"有效观察 {observed:g} 个百分点，{n} 个片段"]
     if current.get('estimate_low') and current.get('estimate_high'):
         low,high=(compact_tokens(current[key]) for key in ('estimate_low','estimate_high'))
         lines.append(f'本轮估算 {low}–{high} Token')
@@ -611,8 +657,10 @@ def segment_hover(current,match=None,reason=''):
     pairs=match.get('pairs',0)
     if 'low' in match:
         lines.append(f"{pairs} 对相近片段 · 差异 {match['low']:+.0f}% 至 {match['high']:+.0f}%")
-    else:lines.append(f'相近片段 {pairs}/{SEGMENT_MIN_PAIRS} 对')
+    elif match.get('blocked')!='baseline':lines.append(f'相近片段 {pairs}/{SEGMENT_MIN_PAIRS} 对')
     if reason:lines.append(reason.rstrip('。')+'。')
+    if match.get('blocked')=='baseline' and n and not any(usable_workload(s) for s in current['segments']):
+        lines.append('本轮还'+_missing_workload(current['segments'])+'。')
     return '\n'.join(lines)
 
 
@@ -625,6 +673,7 @@ def visible_quota_change(snapshot,windows,now=None,decline_threshold=10,increase
     if alert:return alert
     now=time.time() if now is None else now
     snapshot=snapshot or {};history=snapshot.get('quota_history') or {}
+    if history.get('conflict') or ('active' in history and not history['active']):return None
     if any(snapshot.get(k) for k in ('partial','unavailable','refresh_failed')) or history.get('pending') or history.get('partial'):return None
     cycles=history.get('cycles') or []
     if not cycles:return None
@@ -653,10 +702,25 @@ def visible_quota_change(snapshot,windows,now=None,decline_threshold=10,increase
                     else '相近片段差异未达到提醒门槛')
         else:reason=match.get('reason') or reference['reason']
         change=reference['change']
-        if change is not None and abs(change)<REFERENCE_BADGE_MIN:change=None
+        status='观察中'
+        if change is not None and abs(change)<REFERENCE_BADGE_MIN:
+            change=None
+            status='差异小'
+            reason+=f'。参考差异不足 {REFERENCE_BADGE_MIN}%'
+        elif change is None:
+            if reference.get('observing'):
+                if previous.get('segment_drop',previous['drop'])<REFERENCE_BASELINE_DROP:
+                    status='待对照'
+                    reason='对照周期的有效观测不足'
+                else:
+                    reason=reference['observing'].rstrip('。')+'。'+reason
+            elif match.get('blocked')=='baseline':
+                status='待对照'
+            elif match.get('blocked')=='records':
+                status='缺记录'
         note=segment_hover(current,match,reason)
         if change is not None:note+='\n参考值按两轮各自用法估算。'
-        return dict(kind='reference',change=change,preliminary=reference['preliminary'],hover_note=note,
+        return dict(kind='reference',change=change,status=status,preliminary=reference['preliminary'],hover_note=note,
                     description=note+'\n点击查看额度详情。')
     if observing:
         return dict(kind='reference',change=None,hover_note=observing,

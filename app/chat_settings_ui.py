@@ -161,7 +161,8 @@ class ChatSettingsPage(ChatSettingsPane):
         self.disconnect.setVisible(connected and not locked)
         models=[('自动选择',''),*((label,key) for key,label in self.chat.chatgpt_models.items())]
         if config.get('chatgpt_model') and not any(key==config['chatgpt_model'] for _,key in models):
-            models.append((config['chatgpt_model'],config['chatgpt_model']))
+            label='原模型不可用' if self.chat.chatgpt_models else config['chatgpt_model']
+            models.append((label,config['chatgpt_model']))
         blocked=self.models.blockSignals(True)
         if models!=[(self.models.itemText(i),self.models.itemData(i)) for i in range(self.models.count())]:
             self.models.clear()

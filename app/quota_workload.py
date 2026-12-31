@@ -9,7 +9,7 @@ import math
 
 VERSION=1
 SPEEDS=('standard','default','priority','fast','ultrafast','flex')
-EFFORTS=('none','minimal','low','medium','high','xhigh','max','ultra')
+EFFORTS=('none','minimal','low','medium','high','xhigh','max','ultra','persistent')
 
 
 def migrate(db):
@@ -38,6 +38,7 @@ def context(state,p):
     state['speed']=label(p.get('service_tier'),SPEEDS)
     state['effort']=label(p.get('effort') or p.get('reasoning_effort'),EFFORTS)
     state['model']=p.get('model') if isinstance(p.get('model'),str) else ''
+    state['context_turn']=p['turn_id'][:128] if isinstance(p.get('turn_id'),str) else ''
 
 
 def event_context(state,model,p,info):
@@ -72,7 +73,7 @@ def save(db,path,offset,state):
     db.execute('INSERT OR REPLACE INTO quota_workload_files VALUES(?,?,?)',(path,offset,json.dumps(state,separators=(',',':'))))
 
 
-def profile(db,start,end,known_by=None):
+def profile(db,start,end,known_by=None,*,scoped=False):
     result=dict(version=VERSION,complete=False,models={},settings={},tokens=0)
     columns={r[1] for r in db.execute('PRAGMA table_info(usage)')}
     if 'fingerprint' not in columns or not db.execute("SELECT 1 FROM sqlite_master WHERE name='quota_workload_events'").fetchone():return result
@@ -83,10 +84,11 @@ def profile(db,start,end,known_by=None):
         join='LEFT JOIN quota_speed_evidence e ON e.fingerprint=u.fingerprint AND e.known_at<=?'
         speed=f"COALESCE(NULLIF({speed},''),NULLIF(e.tier,''))"
         params.append(known_by)
+    source='quota_filtered_usage' if scoped else 'usage'
     rows=db.execute(f'''SELECT u.model,{speed} AS tier,w.effort,SUM(u.tokens),SUM(u.input_tokens),SUM(u.output_tokens),SUM(w.cached),
         MIN(CASE WHEN u.known=1 AND w.model=u.model AND w.tokens=u.tokens AND w.cached>=0 AND w.cached<=u.input_tokens
           AND u.input_tokens+u.output_tokens=u.tokens THEN 1 ELSE 0 END)
-        FROM usage u LEFT JOIN quota_workload_events w ON w.fingerprint=u.fingerprint
+        FROM {source} u LEFT JOIN quota_workload_events w ON w.fingerprint=u.fingerprint
         {join} WHERE u.stamp>? AND u.stamp<=? GROUP BY 1,2,3''',(*params,start,end)).fetchall()
     if not rows:return result
     complete=True;missing=set()

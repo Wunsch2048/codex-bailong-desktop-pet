@@ -179,7 +179,7 @@ class CostActions(QFrame):
 
 class SessionButton(QToolButton):
     def __init__(self,session):
-        super().__init__();self.session=session;self.title=' '.join(str(session['name']).split());self.setAccessibleName(self.title);self.setAccessibleDescription('查看会话回合明细');self.setFixedHeight(71 if session.get('directory') else 57);self.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Fixed);self.setMinimumWidth(0);self.setCursor(Qt.CursorShape.PointingHandCursor)
+        super().__init__();self.session=session;self.title=' '.join(str(session['name']).split());self.setAccessibleName(self.title);self.setAccessibleDescription('查看会话回合明细');self.setFixedHeight(57);self.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Fixed);self.setMinimumWidth(0);self.setCursor(Qt.CursorShape.PointingHandCursor)
         set_theme_style(self,'QToolButton{background:transparent;border:0;border-radius:7px;}QToolButton:hover{background:#f5f0f8;}')
     def paintEvent(self,event):
         super().paintEvent(event);p=QPainter(self);p.setFont(font(12,True));p.setPen(QColor(color('#393343')));amount=detail_amount(self.session)+' ›';aw=min(self.width()-40,QFontMetrics(p.font()).horizontalAdvance(amount)+4)
@@ -187,8 +187,6 @@ class SessionButton(QToolButton):
         p.drawText(self.title_rect,Qt.AlignmentFlag.AlignVCenter,QFontMetrics(p.font()).elidedText(self.title,Qt.TextElideMode.ElideRight,round(self.title_rect.width())))
         p.drawText(QRectF(self.width()-aw-8,5,aw,21),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,amount)
         p.setFont(font(11));p.setPen(QColor(color('#706879')));p.drawText(8,45,compact_tokens(self.session['tokens'])+' Token')
-        directory=self.session.get('directory')
-        if directory:p.drawText(8,61,QFontMetrics(p.font()).elidedText(directory,Qt.TextElideMode.ElideMiddle,max(0,self.width()-16)))
 
 def estimated(cost,tokens,pending):return dollars(None if pending and pending>=tokens else cost)
 
@@ -359,7 +357,7 @@ class SmoothCostScroll(QObject):
 class CostDelegate(QStyledItemDelegate):
     def sizeHint(self,option,index):
         data=index.data(Qt.ItemDataRole.UserRole) or {}
-        return QSize(100,124 if '_summary' in data else 82 if data.get('duplicate') else 64)
+        return QSize(100,124 if '_summary' in data else 64)
     def paint(self,p,option,index):
         item=index.data(Qt.ItemDataRole.UserRole)
         if not item:return
@@ -372,14 +370,12 @@ class CostDelegate(QStyledItemDelegate):
         p.setFont(amount_font(amount,r.width()-78,16));p.setPen(QColor(color('#75618d')));aw=QFontMetrics(p.font()).horizontalAdvance(amount)+6
         p.drawText(r.adjusted(9,0,-9,26-r.height()),Qt.AlignmentFlag.AlignVCenter|Qt.AlignmentFlag.AlignRight,amount)
         p.setFont(font(12,True));p.setPen(QColor(color('#393343')));p.drawText(9,19,QFontMetrics(p.font()).elidedText(item['name'],Qt.TextElideMode.ElideRight,max(8,int(r.width())-aw-24)))
-        p.setFont(font(11));p.setPen(QColor(color('#706879')));y=39
-        if item.get('duplicate'):
-            p.drawText(9,y,QFontMetrics(p.font()).elidedText(item['path'],Qt.TextElideMode.ElideMiddle,int(r.width())-18));y+=18
-        line=QRectF(9,y-15,r.width()-18,19)
+        p.setFont(font(11));p.setPen(QColor(color('#706879')))
+        line=QRectF(9,24,r.width()-18,19)
         p.drawText(line,Qt.AlignmentFlag.AlignVCenter,compact_tokens(item['tokens'])+' Token')
         p.drawText(line,Qt.AlignmentFlag.AlignVCenter|Qt.AlignmentFlag.AlignRight,str(item['sessions'])+' 会话')
-        p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(color('#f5f0f8')));p.drawRoundedRect(QRectF(9,y+9,r.width()-18,3),1.5,1.5)
-        p.setBrush(QColor(color('#8b78a6')));p.drawRoundedRect(QRectF(9,y+9,(r.width()-18)*item.get('share',0),3),1.5,1.5);p.restore()
+        p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(color('#f5f0f8')));p.drawRoundedRect(QRectF(9,48,r.width()-18,3),1.5,1.5)
+        p.setBrush(QColor(color('#8b78a6')));p.drawRoundedRect(QRectF(9,48,(r.width()-18)*item.get('share',0),3),1.5,1.5);p.restore()
 
 class ProjectCosts(QWidget):
     changed=Signal()
@@ -756,8 +752,6 @@ class ProjectCosts(QWidget):
         else:self.search.setVisible(not selected)
         self.archive_control.setVisible(not selected);self.back.setVisible(bool(selected))
         ids=[p['id'] for p in rows]
-        name_counts={}
-        for p in rows:name_counts[p['name']]=name_counts.get(p['name'],0)+1
         if self._row_ids!=ids or not self.list.count():
             self.list_scroll.animation.stop()
             position=self.list.verticalScrollBar().value()
@@ -767,7 +761,7 @@ class ProjectCosts(QWidget):
             self._row_ids=ids;self.list.verticalScrollBar().setValue(position)
         cost=sum(p['cost'] for p in rows);tokens=sum(p['tokens'] for p in rows);unknown=sum(p['pending_tokens'] for p in rows)
         for i,p in enumerate(rows):
-            item=dict(p,share=p['cost']/max(1e-12,cost),duplicate=name_counts[p['name']]>1)
+            item=dict(p,share=p['cost']/max(1e-12,cost))
             if self.list.item(i+1).data(Qt.ItemDataRole.UserRole)!=item:self.list.item(i+1).setData(Qt.ItemDataRole.UserRole,item)
         if selected:
             self.request_sessions(selected)

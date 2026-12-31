@@ -56,8 +56,19 @@ def backup_budget(database_bytes,wal_bytes=0):
     """Bounded large-ledger allowance; tiny databases retain the old limit."""
     return min(180.,max(15.,10.+(database_bytes+wal_bytes)/(32*1024*1024)))
 
+QUOTA_IDENTITY_FILE = 'quota-identity.key'
+
+def _managed_data(name):
+    return (Path(name).suffix.lower() in ('.json','.sqlite','.sqlite3','.db')
+        and name not in ('runtime.json','codex-connection-check.json'))
+
+def _snapshot_file(name):
+    # Only this local pseudonym seed binds saved quota records to their labels.
+    # Never include arbitrary .key files.
+    return name == QUOTA_IDENTITY_FILE or _managed_data(name)
+
 def backup_data(data_root,install_root,previous):
-    """Closed-app JSON snapshots and SQLite backup API; exclude asset/download caches."""
+    """Closed-app settings, local quota identity and consistent SQLite snapshots."""
     data_root=plain(data_root);install_root=plain(install_root)
     base=plain_path(install_root/'deployment-backups');base.mkdir(parents=True,exist_ok=True)
     destination=base/(time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]);destination.mkdir()
@@ -66,8 +77,7 @@ def backup_data(data_root,install_root,previous):
     if data_root.exists():
         for path in sorted(data_root.iterdir()):
             plain_path(path)
-            if not path.is_file() or path.name in ('runtime.json','codex-connection-check.json'):continue
-            if path.suffix.lower() not in ('.json','.sqlite','.sqlite3','.db'):continue
+            if not path.is_file() or not _snapshot_file(path.name):continue
             target=destination/path.name
             if path.suffix.lower() in ('.sqlite','.sqlite3','.db'):
                 from index_maintenance import sqlite_path
@@ -101,9 +111,8 @@ def restore_data(data_root,backup,install_root):
     if backup.parent!=base:raise ValueError('数据备份路径无效')
     proof=json.loads((backup/'backup.json').read_text(encoding='utf-8'))
     if proof.get('complete') is not True or not isinstance(proof.get('files'),dict):raise ValueError('用户数据备份未完成')
-    def eligible(name):return Path(name).suffix.lower() in ('.json','.sqlite','.sqlite3','.db') and name not in ('runtime.json','codex-connection-check.json')
     for name,record in proof['files'].items():
-        if Path(name).name!=name or not eligible(name):raise ValueError('用户数据备份文件名无效')
+        if Path(name).name!=name or not _snapshot_file(name):raise ValueError('用户数据备份文件名无效')
         path=plain_path(backup/name)
         with path.open('rb') as stream:sha=hashlib.file_digest(stream,'sha256').hexdigest()
         if path.stat().st_size!=record['bytes'] or sha!=record['sha256']:raise ValueError('用户数据备份校验失败')
@@ -111,8 +120,9 @@ def restore_data(data_root,backup,install_root):
     for path in data_root.iterdir():
         plain_path(path)
         if not path.is_file():continue
-        if eligible(path.name) and path.name not in proof['files']:path.unlink()
-        elif path.name.endswith(('-wal','-shm')) and eligible(path.name.rsplit('-',1)[0]):path.unlink()
+        # Backups made before account separation have no seed. Keep the local one.
+        if _managed_data(path.name) and path.name not in proof['files']:path.unlink()
+        elif path.name.endswith(('-wal','-shm')) and _managed_data(path.name.rsplit('-',1)[0]):path.unlink()
     for name in proof['files']:
         target=data_root/name;temp=target.with_name(name+'.restore.tmp')
         shutil.copy2(backup/name,temp);os.replace(temp,target)

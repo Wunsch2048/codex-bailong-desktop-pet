@@ -137,6 +137,26 @@ class WorkloadTests(unittest.TestCase):
         self.assertFalse(self.profile()['complete'])
         self.assertEqual(self.db.execute('SELECT speed,effort FROM quota_workload_events').fetchone(),('',''))
 
+    def test_explicit_persistent_effort_and_turn_without_context(self):
+        self.log.append(dict(type='event_msg',timestamp=self.event(1,0,0,0)['timestamp'],
+                             payload=dict(type='task_started',turn_id='first')))
+        self.context('standard','persistent')
+        self.log.append(self.event(10,80,20,40));self.scan()
+        self.assertTrue(self.profile()['complete'])
+        self.assertEqual(self.profile()['settings'],{'["sol","standard","persistent"]':100})
+        self.log.append(dict(type='event_msg',timestamp=self.event(11,0,0,0)['timestamp'],
+                             payload=dict(type='task_started',turn_id='second')))
+        self.log.append(self.event(20,160,40,80));self.scan()
+        self.assertFalse(self.profile()['complete'])
+        self.assertEqual(self.profile()['missing'],['推理档位','速度档位'])
+
+    def test_persistent_must_not_match_another_effort(self):
+        self.context('standard','persistent');self.log.append(self.event(10,80,20,40));self.scan()
+        profile=self.profile()
+        self.assertFalse(w.mismatch(dict(workload=profile),dict(workload=profile)))
+        other=dict(profile,settings={'["sol","standard","high"]':100})
+        self.assertIn('档位',w.mismatch(dict(workload=profile),dict(workload=other)))
+
     def segmented_cycle(self,start,rows):
         store(self.db,start+1,start+WEEK,100,plan='pro')
         for i,(model,tokens) in enumerate(rows,1):
@@ -238,6 +258,31 @@ class WorkloadTests(unittest.TestCase):
         self.assertIn('档位记录',hint['hover_note'])
         self.assertIn('各自用法',hint['hover_note'])
         self.assertIsNone(result['anomaly'])
+
+    def test_first_account_period_is_not_a_permanent_sampling_wait(self):
+        from quota_history import visible_quota_change
+        self.segmented_cycle(self.start,[('sol',1000)]*4)
+        self.db.execute("UPDATE quota_workload_events SET speed=''")
+        now=self.start+401
+        result=snapshot(self.db,None,now,True,dict(pending=False,errors=0))
+        current=result['cycles'][0]
+        result.update(active=1,recovered=[dict(recovered=True,closed=True,plan='pro')])
+        week=dict(name='一周',plan='pro',remaining=60,resetsAt=current['reset_at'])
+        hint=visible_quota_change(dict(quota_history=result),[week],now)
+        self.assertEqual(hint['status'],'待对照')
+        self.assertIn('当前账号',hint['hover_note'])
+        self.assertIn('缺少速度档位记录',hint['hover_note'])
+        self.assertNotIn('0/3',hint['hover_note'])
+        self.assertIsNone(result['anomaly'])
+
+    def test_both_strict_directions_require_consistent_complete_evidence(self):
+        self.segmented_cycle(self.start,[('sol',1000)]*4)
+        self.segmented_cycle(self.start+WEEK,[('sol',1300)]*4)
+        now=self.start+WEEK+401
+        self.db.execute("UPDATE quota_workload_events SET effort='persistent'")
+        self.assertEqual(anomaly(summarize_cycles(self.db,now,segmented=True),now)['change'],30)
+        self.db.execute("UPDATE quota_workload_events SET effort='high' WHERE fingerprint IN (SELECT fingerprint FROM usage WHERE stamp<?)",(self.start+WEEK,))
+        self.assertIsNone(anomaly(summarize_cycles(self.db,now,segmented=True),now))
 
 
 if __name__=='__main__':unittest.main()

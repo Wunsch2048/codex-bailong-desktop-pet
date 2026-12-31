@@ -455,7 +455,9 @@ class BackgroundTests(unittest.TestCase):
         from enhanced import ActivityThread
         with tempfile.TemporaryDirectory() as folder,patch('enhanced.STATE_DIR',Path(folder)):
             worker=ActivityThread(home=folder);events=[];worker.event.connect(events.append)
-            def slow_index(now=None,stop=lambda:False):
+            def slow_index(now=None,stop=lambda:False,*,account=None,quota_readings=()):
+                self.assertEqual(account,'')
+                self.assertFalse(quota_readings)
                 deadline=time.monotonic()+5
                 while not stop() and time.monotonic()<deadline:time.sleep(.01)
                 return {}

@@ -28,17 +28,79 @@ class StableTrayTests(unittest.TestCase):
         self.assertFalse(tray._restart.isActive());tray.deleteLater()
     def tray(self):
         image=QPixmap(24,24);image.fill(QColor('#75618d'));return StableTray(QIcon(image))
+    def test_quota_switch_reconnect_keeps_global_events_and_pipe_separate(self):
+        from PySide6.QtCore import QEvent,QObject
+        from PySide6.QtNetwork import QLocalSocket
+        from PySide6.QtTest import QTest
+        from enhanced import EnhancedPet
+        from shiboken6 import isValid
+        import base64,time
+        from PySide6.QtGui import QImage
+        bad=[]
+        class Filter(QObject):
+            def eventFilter(self,obj,event):
+                if not isinstance(event,QEvent):bad.append(type(event).__name__)
+                return False
+        audit=Filter()
+        APP.installEventFilter(audit)
+        self.addCleanup(APP.removeEventFilter,audit)
+        def wait(predicate):
+            end=time.monotonic()+2
+            while not predicate() and not bad and time.monotonic()<end:QTest.qWait(1)
+            self.assertEqual(bad,[])
+            self.assertTrue(predicate())
+        for i in range(24):
+            tray=self.tray()
+            client=QLocalSocket()
+            try:
+                self.assertTrue(tray.server.listen(tray.pipe))
+                client.connectToServer(tray.pipe)
+                self.assertTrue(client.waitForConnected(1000))
+                for kind in ('connected','ready'):
+                    client.write((json.dumps(dict(kind=kind,secret=tray.nonce,ok=True))+'\n').encode())
+                client.flush()
+                wait(lambda:tray.ready and client.canReadLine())
+                client.readLine()
+                pet=EnhancedPet.__new__(EnhancedPet)
+                pet.tray=tray;pet._tray_icon_key=None
+                images=[]
+                for value in (62,None,9,None,62):
+                    pet.quota_windows=[dict(name='一周',remaining=value)] if value is not None else []
+                    pet._refresh_tray_icon()
+                    wait(client.canReadLine)
+                    icon=json.loads(bytes(client.readLine()))
+                    image=QImage.fromData(base64.b64decode(icon['png']))
+                    self.assertFalse(image.isNull())
+                    self.assertEqual(image,tray.icon().pixmap(32,32).toImage().convertToFormat(image.format()))
+                    images.append(image)
+                self.assertEqual(images[0],images[-1])
+                self.assertEqual(images[1],images[3])
+                self.assertNotEqual(images[0],images[2])
+                self.assertNotEqual(images[1],images[2])
+                self.assertTrue(isValid(tray.socket))
+                client.abort()
+                wait(lambda:tray.socket is None)
+            finally:
+                client.abort();tray.hide()
+                tray.deleteLater();client.deleteLater()
+                APP.sendPostedEvents(None,QEvent.Type.DeferredDelete)
+        self.assertEqual(bad,[])
     def test_authenticated_handshake_sends_existing_icon_and_ready(self):
         tray=self.tray();socket=Socket((json.dumps(dict(kind='connected',secret=tray.nonce))+'\n'+json.dumps(dict(kind='ready',secret=tray.nonce,ok=True))+'\n').encode());tray.socket=socket
         tray._read();self.assertTrue(tray.ready);self.assertTrue(json.loads(socket.sent[0])['png']);self.assertEqual(tray.toolTip(),'');tray.socket=None;tray.deleteLater()
     def test_live_pipe_recovers_wrapper_and_delivers_latest_quota(self):
         import base64
-        from PySide6.QtNetwork import QLocalSocket
+        from PySide6.QtNetwork import QLocalSocket,QLocalServer
         from PySide6.QtTest import QTest
         from PySide6.QtGui import QImage
         from enhanced import EnhancedPet
         from shiboken6 import invalidate,isValid
-        tray=self.tray();peer=QLocalSocket()
+        # A Python-created pipe stays valid through shiboken.invalidate().
+        # Use Qt's native accept path to exercise the recovery path for an
+        # actual invalidated wrapper on a still-connected pipe.
+        with patch('stable_tray.LocalServer',QLocalServer):
+            tray=self.tray()
+        peer=QLocalSocket()
         self.addCleanup(tray.deleteLater);self.addCleanup(tray.hide)
         self.addCleanup(peer.deleteLater);self.addCleanup(peer.abort)
         self.assertTrue(tray.server.listen(tray.pipe))

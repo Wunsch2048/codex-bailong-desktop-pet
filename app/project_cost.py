@@ -120,29 +120,66 @@ def scan(db,path,stop,deadline):
     from project_cost_store import scan as scan_revision
     return scan_revision(db,path,stop,deadline,parse_line)
 
+def source_key(path,indexed):
+    # Catalog entries are normally absolute. Resolve only possible aliases
+    # (including directory junctions), not every known log on every slice.
+    key=str(path)
+    if key in indexed:return key
+    try:return str(Path(path).resolve())
+    except (OSError,RuntimeError,ValueError):return key
+
 def update(db,files,stop=lambda:False,budget=.35):
+    """Advance one sorted pass. Its frontier commits with the indexed rows."""
     from project_cost_store import migrate as migrate_sources
-    migrate(db);migrate_sources(db);deadline=time.monotonic()+budget;pending=False;errors=0
-    paths=sorted(files);saved=db.execute("SELECT value FROM cost_cursor WHERE key='path'").fetchone()
-    cursor=saved[0] if saved else '';cut=next((i for i,p in enumerate(paths) if str(p)>cursor),len(paths))
-    paths=paths[cut:]+paths[:cut]
-    last=None
-    for path in paths:
-        if stop() or time.monotonic()>=deadline:pending=True;break
+    migrate(db);migrate_sources(db)
+    paths=sorted(files,key=str)
+    saved=db.execute("SELECT value FROM cost_cursor WHERE key='pass_v1'").fetchone()
+    # The legacy wrapping cursor has no end-of-pass information. Start fresh
+    # once on upgrade. Never use a persisted path to open a file.
+    last,errors,deferred='',0,False
+    if saved:
         try:
-            unfinished=scan(db,path,stop,deadline);pending=unfinished or pending
-            # Finish a budgeted source before rotating. Otherwise large-file
-            # hash checkpoints are evicted by the next files before completion.
-            if unfinished and (stop() or time.monotonic()>=deadline):break
-            last=str(path)
-        except (OSError,ValueError):errors+=1
-    if last is not None:db.execute("INSERT OR REPLACE INTO cost_cursor VALUES('path',?)",(last,))
+            cursor=json.loads(saved[0])
+            if (isinstance(cursor,list) and len(cursor)==3 and isinstance(cursor[0],str)
+                and type(cursor[1]) is int and cursor[1]>=0 and type(cursor[2]) is bool):
+                last,errors,deferred=cursor
+        except (ValueError,TypeError):
+            pass  # An unreadable progress marker only costs a fresh pass.
+    deadline=time.monotonic()+budget
+    paused=False
+    for path in paths:
+        if str(path)<=last:continue
+        if stop() or time.monotonic()>=deadline:
+            paused=True
+            break
+        try:
+            if scan(db,path,stop,deadline):
+                # Resume a budgeted source first so its digest isn't evicted.
+                if stop() or time.monotonic()>=deadline:
+                    paused=True
+                    break
+                # Incomplete line or concurrent rewrite. Let the other logs
+                # finish, then wait for the next poll instead of busy-looping.
+                deferred=True
+        except (OSError,ValueError):
+            errors+=1
+        last=str(path)
+    if paused:
+        value=json.dumps((last,errors,deferred),separators=(',',':'))
+        if not saved or value!=saved[0]:
+            db.execute("INSERT OR REPLACE INTO cost_cursor VALUES('pass_v1',?)",(value,))
+    elif saved:
+        db.execute("DELETE FROM cost_cursor WHERE key='pass_v1'")
     if not stop() and time.monotonic()<deadline:
         from index_maintenance import prune_slice
         prune_slice(db)
-    indexed={row[0] for row in db.execute('SELECT path FROM cost_source_active')}
-    initial=pending and any(str(Path(path).resolve()) not in indexed for path in files)
-    return dict(pending=pending,initial_pending=initial,syncing=pending and not initial,errors=errors)
+    pending=paused or deferred
+    initial=False
+    if pending:
+        indexed={row[0] for row in db.execute('SELECT path FROM cost_source_active')}
+        initial=any(source_key(path,indexed) not in indexed for path in paths)
+    return dict(pending=pending,initial_pending=initial,syncing=pending and not initial,
+                waiting_tail=deferred and not paused,errors=errors)
 
 def cost_parts(a,c,b,prices):
     return [(a-c)*prices[0]/1e6,c*prices[1]/1e6,b*prices[2]/1e6]
@@ -177,9 +214,13 @@ def snapshot(db,now,progress,files=None,home=None,calendar_range=None):
             a=archived_meta.get(sid,False)
             if assignments.get(sid)!=(directory,a):db.execute('INSERT OR REPLACE INTO cost_session_assignment VALUES (?,?,?)',(sid,directory,int(a)))
             assignments[sid]=(directory,a)
-    present={str(p.resolve()) for p in files} if files is not None else None
     from project_cost_store import file_metadata
-    for path,state,archived in file_metadata(db):
+    sources=list(file_metadata(db))
+    present=None
+    if files is not None:
+        indexed={path for path,_,_ in sources}
+        present={source_key(p,indexed) for p in files}
+    for path,state,archived in sources:
         meta=json.loads(state);sid=meta.get('session')
         if sid and sid not in assignments and meta.get('project'):assignments[sid]=(project_path(meta['project']),bool(archived))
         if sid and (present is None or path in present):statuses.setdefault(sid,[]).append(bool(archived))

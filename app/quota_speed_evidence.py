@@ -18,6 +18,7 @@ _TAGS = re.compile(r'\btags_json\s*=\s*(?=\{)')
 _DECODER = json.JSONDecoder()
 _RANGE_LIMIT = 8 * 1024 * 1024
 _PASS_LIMIT = 32 * 1024 * 1024
+_NON_EVENT = re.compile(rb'^\{\s*(?:"timestamp"\s*:\s*"[^"]{1,48}"\s*,\s*)?(?:"ordinal"\s*:\s*\d+\s*,\s*)?"type"\s*:\s*"(?:compacted|response_item)"\s*[,}]')
 
 
 def sampling_record(thread, body):
@@ -47,25 +48,49 @@ def _readonly(path):
     return sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=.15)
 
 
-def rollout_tokens(path, thread, turn, start, end, earliest):
-    """Verify both turn boundaries before attributing indexed Token fingerprints."""
+def _read_prefix(path, thread, turn, start, end, previous=None):
+    """Read complete lines, resuming only from a verified start of this turn."""
     from token_analytics import stamp_of, usage_fingerprint
     from token_calendar import counter
+    offset = previous['offset'] if previous else start
     try:
         with path.open('rb') as stream:
             header=json.loads(stream.readline(1024*1024))
             if header.get('type')!='session_meta' or (header.get('payload') or {}).get('id')!=thread:
                 return None
-            stream.seek(start)
-            data=stream.read(end-start)
+            stream.seek(offset)
+            data=stream.read(end-offset)
     except (OSError, ValueError, TypeError, AttributeError):return None
-    if len(data)!=end-start or not data.endswith(b'\n'):return None
-    began=False;finished=False;items={}
+    if len(data)!=end-offset:return None
+    # Compaction snapshots can be larger than an entire read budget. Only
+    # discard a split line when its top-level type rules out a turn or token.
+    skip=previous and previous['skip']
+    if skip:
+        split=data.find(b'\n')
+        if split<0:return dict(previous,offset=end)
+        offset+=split+1
+        data=data[split+1:]
+    split=data.rfind(b'\n')+1
+    skip=split<len(data) and bool(_NON_EVENT.match(data[split:split+128]))
+    cursor=end if skip else offset+split
+    if cursor<=(previous['offset'] if previous else start):return None
+    data=data[:split]
+    began=bool(previous);finished=False
+    items=dict(previous['items']) if previous else {}
+    persistent=dict(previous['persistent']) if previous else {}
+    context=previous['context'] if previous else ''
     for line in data.splitlines():
-        if not any(k in line for k in (b'task_started',b'turn_started',b'task_complete',b'turn_completed',b'token_count')):
+        if _NON_EVENT.match(line):continue
+        if not any(k in line for k in (b'task_started',b'turn_started',b'task_complete',b'turn_completed',
+                                       b'turn_aborted',b'turn_context',b'token_count')):
             continue
         try:
             obj=json.loads(line);payload=obj.get('payload') or {}
+            if obj.get('type')=='turn_context' and began:
+                if payload.get('turn_id') not in (None,turn):return None
+                context=(payload.get('model') if payload.get('turn_id')==turn
+                         and (payload.get('effort') or payload.get('reasoning_effort'))=='persistent' else '')
+                continue
             if obj.get('type')!='event_msg':continue
             kind=payload.get('type')
             if kind in ('task_started','turn_started'):
@@ -74,19 +99,63 @@ def rollout_tokens(path, thread, turn, start, end, earliest):
             elif kind in ('task_complete','turn_completed'):
                 if not began or finished or payload.get('turn_id')!=turn:return None
                 finished=True
+            elif kind=='turn_aborted':return None
             elif kind=='token_count' and began and not finished:
                 if payload.get('turn_id') not in (None,turn):return None
                 stamp=stamp_of(obj)
-                if stamp is None or stamp<earliest:continue
-                usage=(payload.get('info') or {}).get('total_token_usage') or {}
+                if stamp is None:continue
+                info=payload.get('info') or {}
+                usage=info.get('total_token_usage') or {}
                 total=counter(usage.get('total_tokens'))
                 if total is None:
                     a,b=(counter(usage.get(k)) for k in ('input_tokens','output_tokens'))
                     if a is None or b is None:continue
                     total=a+b
-                if total:items[usage_fingerprint(obj,total,usage)]=stamp
+                if total:
+                    key=usage_fingerprint(obj,total,usage)
+                    items[key]=stamp
+                    if any(k in src for src in (info,payload) for k in ('effort','reasoning_effort')):
+                        context=''
+                    if context and isinstance(context,str) and (payload.get('model') or info.get('model') or context)==context:
+                        persistent[key]=context
         except (ValueError, TypeError, AttributeError):return None
-    return tuple(items.items()) if began and finished else None
+    if not began or len(items)>16384:return None
+    return dict(offset=cursor,skip=skip,finished=finished,items=items,persistent=persistent,context=context)
+
+
+def rollout_tokens(path,thread,turn,start,end,earliest):
+    """Closed-turn reader for offline replay. Both exact boundaries are required."""
+    state=_read_prefix(path,thread,turn,start,end)
+    if state and state['offset']==end and state['finished'] and not state['skip']:
+        return tuple((k,t) for k,t in state['items'].items() if t>=earliest)
+
+
+def _indexed_turn(path,thread,turn,start,limit,live,cache,result,stop):
+    """Bound work on large rollouts and keep only fingerprints in the read cache."""
+    from token_analytics import _edge_digest
+    info=path.stat()
+    if not isinstance(limit,int) or not 0<=start<limit<=info.st_size:return None
+    key=(path,info.st_dev,info.st_ino,thread,turn,start)
+    state=cache.get(key)
+    if state and (state['offset']>limit or
+                  (state['offset']==limit and state['mtime']!=info.st_mtime_ns and info.st_size==state['size']) or
+                  (state['offset']<limit and state['edge']!=_edge_digest(path,state['offset']))):
+        state=None
+        cache.pop(key,None)
+    while not state or state['offset']<limit:
+        pos=state['offset'] if state else start
+        # A first read of a large turn may take multiple passes. Never count
+        # an interval before its whole indexed prefix has been verified.
+        if stop() or result['rolloutBytes']>=_PASS_LIMIT or (state and state['finished']):return None
+        end=min(limit,pos+_RANGE_LIMIT,pos+_PASS_LIMIT-result['rolloutBytes'])
+        result['rolloutBytes']+=end-pos
+        state=_read_prefix(path,thread,turn,start,end,state)
+        if not state:return None
+        state.update(edge=_edge_digest(path,state['offset']),mtime=info.st_mtime_ns,size=info.st_size)
+        if len(cache)>=512 and key not in cache:cache.pop(next(iter(cache)))
+        cache[key]=state
+    if state['finished']==live or state['skip']:return None
+    return state
 
 
 def distinct_sampling_matches(db,thread,observations,items):
@@ -102,7 +171,7 @@ def distinct_sampling_matches(db,thread,observations,items):
 
 
 def backfill(db, home, now, stop=lambda: False, *, verified=None):
-    """Use completed, identity-checked rollout turns with observed sampling settings.
+    """Use identity-checked rollout intervals with explicit sampling settings.
 
     No nearest-timestamp match is sufficient on its own. Older installations
     or missing files can leave a turn unprovable.
@@ -115,8 +184,9 @@ def backfill(db, home, now, stop=lambda: False, *, verified=None):
     db.execute('SAVEPOINT quota_speed_backfill')
     try:
         files=defaultdict(list)
-        for thread,name in db.execute("SELECT session,path FROM files WHERE session<>''"):
-            files[thread].append(Path(name))
+        cache=verified if verified is not None else {}
+        for thread,name,indexed,turn in db.execute("SELECT session,path,offset,turn FROM files WHERE session<>''"):
+            files[thread].append((Path(name),indexed,turn))
         with closing(_readonly(logs)) as telemetry, closing(_readonly(turns)) as history:
             first = max(0, int(now)-45*86400)
             groups = defaultdict(list)
@@ -142,44 +212,56 @@ def backfill(db, home, now, stop=lambda: False, *, verified=None):
                     WHERE thread_id=? AND turn_id=?''',(thread,turn)).fetchone()
                 if not bounds:continue
                 start,end,status,offset,limit = bounds
-                if not start or not end or status!='completed' or end<=start or end+1>now:continue
-                # Do not classify a turn that could have sampling rows before the retained slice.
+                live=status=='inProgress' and not end
+                if not start or not isinstance(offset,int) or offset<0:continue
+                if not live and (not end or status!='completed' or end<=start or end+1>now):continue
                 if result['samplingRows']>8000 and start<=oldest:continue
-                if not isinstance(offset,int) or not isinstance(limit,int) or not 0<=offset<limit or limit-offset>_RANGE_LIMIT:continue
-                if any(not start<=stamp<end+1 for stamp,_,_ in samples):continue
-                choices = {(model,tier) for _,model,tier in samples}
-                earliest = min(s[0] for s in samples)
-                items={}
-                for file in files[thread]:
+                finish=now if live else end+1
+                if any(not start<=stamp<finish for stamp,_,_ in samples):continue
+                choices={(model,tier) for _,model,tier in samples}
+                model,tier=next(iter(choices)) if len(choices)==1 else ('','')
+                if not model:tier=''
+                boundaries=sorted({stamp for stamp,_,_ in samples})
+                if live and len(boundaries)<2:continue
+                items={};efforts={}
+                for file,indexed,current_turn in files[thread]:
                     try:
                         file=file.resolve()
                         if not file.is_relative_to(root.resolve()) or file.suffix!='.jsonl':continue
-                        info=file.stat()
+                        if live and current_turn!=turn:continue
+                        if not live and (not isinstance(limit,int) or not isinstance(indexed,int) or indexed<limit):continue
+                        state=_indexed_turn(file,thread,turn,offset,indexed if live else limit,live,cache,result,stop)
                     except OSError:continue
-                    if info.st_size<limit:continue
-                    cache_key=(file,info.st_ino,thread,turn,offset,limit,earliest)
-                    if verified is not None and cache_key in verified:
-                        fingerprints=verified[cache_key]
-                    else:
-                        if result['rolloutBytes']+limit-offset>_PASS_LIMIT:continue
-                        result['rolloutBytes']+=limit-offset
-                        fingerprints=rollout_tokens(file,thread,turn,offset,limit,earliest)
-                        if fingerprints is not None and verified is not None and len(verified)<1024:
-                            verified[cache_key]=fingerprints
-                    if fingerprints:items.update(fingerprints)
+                    if not state:continue
+                    # Only directly recorded turn settings can repair an older
+                    # index that did not recognise persistent reasoning.
+                    efforts.update(state['persistent'])
+                    items.update((k,t) for k,t in state['items'].items() if boundaries[0]<=t<finish)
+                if stop():break
+                if efforts and model:
+                    db.executemany("""UPDATE quota_workload_events SET effort='persistent'
+                        WHERE fingerprint=? AND model=? AND tokens>0 AND COALESCE(effort,'')=''
+                        AND EXISTS(SELECT 1 FROM usage u WHERE u.fingerprint=quota_workload_events.fingerprint
+                          AND u.session=? AND u.model=quota_workload_events.model AND u.tokens=quota_workload_events.tokens)""",
+                        ((key,model,thread) for key,value in efforts.items() if value==model))
                 if not items:continue
-                model,tier=next(iter(choices)) if len(choices)==1 else ('','')
-                if not model:tier=''
                 if not tier:result['conflicts']+=1
                 keys=distinct_sampling_matches(db,thread,samples,items) if tier else items
+                # During a long task the last sampling interval has no end.
+                # Wait for the next observed start in the very same turn. Do
+                # not extrapolate into that open interval or a different task.
+                if live:keys=[key for key in keys if items[key]<boundaries[-1]]
                 if not keys:continue
-                result['matchedTurns'] += 1
+                result['matchedTurns']+=1
+                def known_at(key):
+                    if not live:return finish
+                    return boundaries[bisect_right(boundaries,items[key])]
                 changed = db.executemany('''INSERT INTO quota_speed_evidence(fingerprint,tier,known_at)
                     SELECT u.fingerprint,?,? FROM usage u LEFT JOIN quota_workload_events w ON w.fingerprint=u.fingerprint
                     WHERE u.fingerprint=? AND u.session=? AND (?='' OR u.model=?) AND COALESCE(w.speed,'')=''
                     ON CONFLICT(fingerprint) DO UPDATE SET tier='', known_at=excluded.known_at
                     WHERE quota_speed_evidence.tier<>'' AND quota_speed_evidence.tier<>excluded.tier''',
-                    ((tier,end+1,key,thread,model,model) for key in keys))
+                    ((tier,known_at(key),key,thread,model,model) for key in keys))
                 result['newEvidence'] += changed.rowcount
         db.execute('RELEASE quota_speed_backfill')
     except (OSError, sqlite3.Error, ValueError, TypeError):

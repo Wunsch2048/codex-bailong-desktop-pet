@@ -77,7 +77,8 @@ class StatusIsland(QWidget):
         self.animation.valueChanged.connect(self._advance);self.animation.finished.connect(self._settle)
         self.refresh()
     def refresh(self):
-        full=short_status(self.icon);budget=self.width()-12-10-16-5-2
+        step=self.icon.width()+3
+        full=short_status(self.icon);budget=self.width()-9-9-step-2
         old=self.text.text();old_font=self.text.font();self.text.setFont(ui_font(12,True));text=full
         if QFontMetrics(self.text.font()).horizontalAdvance(text)>budget:
             self.text.setFont(ui_font(11,True))
@@ -87,8 +88,8 @@ class StatusIsland(QWidget):
             suffix=tail.group();text=metrics.elidedText(text[:tail.start()],Qt.TextElideMode.ElideRight,max(1,budget-metrics.horizontalAdvance(suffix)))+suffix
         else:text=metrics.elidedText(text,Qt.TextElideMode.ElideRight,budget)
         ink=QFontMetricsF(self.text.font()).tightBoundingRect(text)
-        width=max(1,math.ceil(ink.width())+2);group=16+5+width
-        left=(self.width()-group)/2;target=(left,left+21,float(width))
+        width=max(1,math.ceil(ink.width())+2);group=step+width
+        left=(self.width()-group)/2;target=(left,left+step,float(width))
         self.setAccessibleName('Codex '+full+'；点击打开正常面板')
         if self._ready and old==text and self._target==target:return
         from settings_controls import motion_enabled
@@ -106,11 +107,14 @@ class StatusIsland(QWidget):
         self._ready=True
     def _advance(self,fraction):
         self._pose=tuple(a+(b-a)*fraction for a,b in zip(self._start,self._target))
-        x,tx,width=self._pose;self.icon.move(round(x),(self.height()-self.icon.height())//2+ICON_OPTICAL_Y)
+        # Round the group's origin once. Independently rounding two .5
+        # positions at an odd distance would alternately add or lose a pixel.
+        x,tx,width=self._pose;left=math.floor(x+.5)
+        self.icon.move(left,(self.height()-self.icon.height())//2+ICON_OPTICAL_Y)
         # Keep enough text viewport for both strings. Only their clipped
         # drawing and local x position change, never the outer native window.
         viewport=max(width,self._start[2],self._target[2]) if fraction<1 else width
-        self.text.setGeometry(round(tx),0,max(1,round(viewport)),self.height())
+        self.text.setGeometry(left+round(tx-x),0,max(1,round(viewport)),self.height())
         self.text.progress=fraction;self.text.update()
     def _settle(self):
         self._advance(1.);self.text.previous=self.text.text();self.text.previous_font=self.text.font()

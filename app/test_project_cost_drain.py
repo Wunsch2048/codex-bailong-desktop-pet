@@ -1,8 +1,84 @@
 import unittest
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 from unittest.mock import patch
 from project_cost_drain import drain
 
 class DrainTests(unittest.TestCase):
+    def test_bad_pass_marker_starts_a_fresh_pass(self):
+        import project_cost
+        files=[Path('a'),Path('b')]
+        with closing(sqlite3.connect(':memory:')) as db,patch.object(project_cost,'scan',return_value=False) as scan:
+            project_cost.migrate(db)
+            for value in (None,'{','["z", -1, false]','[null, 1, "true"]'):
+                with db:
+                    db.execute("INSERT OR REPLACE INTO cost_cursor VALUES('pass_v1',?)",(value,))
+                    result=project_cost.update(db,files,budget=2)
+                self.assertEqual([call.args[1] for call in scan.call_args_list],files)
+                self.assertFalse(result['pending'] or result['errors'])
+                scan.reset_mock()
+
+    def test_budgeted_pass_finishes_each_source_once_and_next_pass_rechecks(self):
+        import project_cost
+        files=[Path(f'{i:02}.jsonl') for i in range(11)]
+        now=[0.];seen=[]
+        def scan(db,path,stop,deadline):
+            now[0]+=.061;seen.append(path)
+            return False
+        with closing(sqlite3.connect(':memory:')) as db,patch.object(project_cost,'scan',scan),patch('project_cost.time.monotonic',lambda:now[0]):
+            for batch in range(8):
+                with db:result=project_cost.update(db,files,budget=.15)
+                if not result['pending']:break
+            self.assertEqual((batch+1,seen,result['pending']),(4,files,False))
+            seen.clear()
+            with db:result=project_cost.update(db,files+[Path('01a.jsonl')],budget=1.)
+            self.assertEqual(seen,sorted(files+[Path('01a.jsonl')]))
+            self.assertFalse(result['pending'])
+
+    def test_rollback_retries_same_frontier_counts_errors_and_keeps_large_file(self):
+        import project_cost
+        files=list(map(Path,'abcde'));seen=[];now=[0.]
+        def scan(db,path,stop,deadline):
+            seen.append(str(path));now[0]+=.08
+            if str(path)=='a':raise OSError()
+            return str(path)=='b' and seen.count('b')==1
+        with closing(sqlite3.connect(':memory:')) as db,patch.object(project_cost,'scan',scan),patch('project_cost.time.monotonic',lambda:now[0]):
+            def step():return project_cost.update(db,files,budget=.15)
+            with db:first=step()
+            self.assertEqual((seen,first['errors']),(['a','b'],1))
+            with self.assertRaises(RuntimeError),db:
+                step()
+                raise RuntimeError('snapshot failed')
+            with db:second=step()
+            with db:last=step()
+            self.assertEqual(seen,list('abbcbcde'))
+            self.assertEqual((second['pending'],last['pending'],last['errors']),(True,False,1))
+
+    def test_fragment_waits_for_next_poll_and_does_not_block_others(self):
+        import project_cost
+        files=list(map(Path,'abc'));seen=[];published=[]
+        def scan(db,path,stop,deadline):
+            seen.append(path)
+            return path==files[0]
+        with closing(sqlite3.connect(':memory:')) as db,patch.object(project_cost,'scan',scan):
+            def step():
+                with db:return project_cost.update(db,files)
+            drain(step,published.append,lambda:False,lambda s:len(seen)>5,lambda:False)
+            self.assertEqual(seen,files)
+            self.assertTrue(published[0]['pending'] and published[0]['waiting_tail'])
+
+    def test_known_paths_do_not_need_repeated_resolves(self):
+        import project_cost
+        from project_cost_store import migrate
+        with closing(sqlite3.connect(':memory:')) as db,db:
+            migrate(db)
+            paths=[Path(f'{i:02}.jsonl').absolute() for i in range(20)]
+            db.executemany('INSERT INTO cost_source_active(path) VALUES(?)',[(str(p),) for p in paths])
+            with patch.object(Path,'resolve',side_effect=AssertionError('redundant resolve')):
+                result=project_cost.update(db,paths,budget=0)
+            self.assertTrue(result['syncing'])
+
     def run_drain(self,count=8,interrupt=999):
         now=[0.];calls=[];published=[]
         def wait(seconds):now[0]+=seconds;return False

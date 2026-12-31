@@ -112,6 +112,28 @@ def child_environment():
     else:env['CODEX_HOME']=str(data_home())
     return env
 
+APPX_PACKAGES_KEY=r'Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages'
+
+def _appx_package_roots(prefix='openai.codex_'):
+    roots=set()
+    if sys.platform!='win32':return roots
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,APPX_PACKAGES_KEY) as packages:
+            index=0
+            while True:
+                try:name=winreg.EnumKey(packages,index);index+=1
+                except OSError:break
+                if not name.lower().startswith(prefix):continue
+                try:
+                    with winreg.OpenKey(packages,name) as pkg:
+                        folder,kind=winreg.QueryValueEx(pkg,'PackageRootFolder')
+                    if kind in (winreg.REG_SZ,winreg.REG_EXPAND_SZ) and isinstance(folder,str) and folder.strip():
+                        roots.add(Path(os.path.expandvars(folder.strip()))/'app')
+                except OSError:continue
+    except OSError:pass
+    return roots
+
 def packaged_roots():
     roots=set()
     try:
@@ -124,10 +146,7 @@ def packaged_roots():
             except (psutil.NoSuchProcess,psutil.AccessDenied,OSError):pass
     except ImportError:pass
     if not roots and sys.platform=='win32':
-        try:
-            result=subprocess.run(['powershell.exe','-NoProfile','-Command',"Get-AppxPackage -Name OpenAI.Codex | Select-Object -ExpandProperty InstallLocation"],capture_output=True,text=True,timeout=5,creationflags=0x08000000)
-            roots.update(Path(line.strip())/'app' for line in result.stdout.splitlines() if line.strip())
-        except (OSError,subprocess.TimeoutExpired):pass
+        roots.update(_appx_package_roots())
     return roots
 
 def find_executable():
@@ -149,10 +168,11 @@ def find_executable():
     for name in ('codex.exe','codex'):
         candidate=shutil.which(name)
         if candidate and (sys.platform!='win32' or Path(candidate).suffix.lower()=='.exe'):return candidate
-    for root in packaged_roots():
+    packaged=[root/'resources/codex.exe' for root in packaged_roots() if (root/'resources/codex.exe').is_file()]
+    if packaged:
         # The app/Codex.exe GUI is intentionally excluded; use its real CLI.
-        candidate=root/'resources/codex.exe'
-        if candidate.is_file():return str(candidate)
+        try:return str(max(packaged,key=lambda p:p.stat().st_mtime))
+        except OSError:return str(packaged[0])
     npm=Path(os.environ.get('APPDATA') or Path.home()/'AppData/Roaming')/'npm/node_modules/@openai'
     for pattern in ('codex/vendor/*/codex/codex.exe','codex-win32-*/vendor/*/codex/codex.exe'):
         for path in npm.glob(pattern):

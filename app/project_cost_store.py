@@ -62,7 +62,7 @@ def digest(path,limit,deadline,token):
 
 def scan(db,path,stop,deadline,parse_line):
     migrate(db);path=Path(path);key=str(path.resolve());archived=int('archived_sessions' in path.parts)
-    active=db.execute('SELECT revision,session,offset,state,fingerprint,checked FROM cost_source_active WHERE path=?',(key,)).fetchone()
+    active=db.execute('SELECT revision,session,offset,state,fingerprint,checked,archived FROM cost_source_active WHERE path=?',(key,)).fetchone()
     work=db.execute('SELECT revision,offset,state,fingerprint FROM cost_source_work WHERE path=?',(key,)).fetchone()
     stat=path.stat();now=time.time();hasher=None
     upgrade=False
@@ -93,8 +93,12 @@ def scan(db,path,stop,deadline,parse_line):
         if active and not upgrade:
             old=json.loads(active[4]);unchanged=stat.st_size==old['size'] and stat.st_mtime_ns==old['mtime'] and [stat.st_dev,stat.st_ino]==old['file']
             due=now-active[5]>=AUDIT_SECONDS
-            if unchanged and not due:
-                db.execute('UPDATE cost_source_active SET archived=? WHERE path=?',(archived,key));return False
+            # The post-read stat may already include a concurrent append.
+            # Only a verified partial line can be left alone past the offset.
+            if unchanged and not due and (stat.st_size==active[2] or old.get('partial_tail')):
+                if active[6]!=archived:
+                    db.execute('UPDATE cost_source_active SET archived=? WHERE path=?',(archived,key))
+                return stat.st_size>active[2]
             valid=stat.st_size>=active[2] and same_boundary(path,old)
             if valid:
                 # Cached SHA state extends append-only prefixes. Restart, cache
@@ -135,6 +139,7 @@ def scan(db,path,stop,deadline,parse_line):
                 db.execute('INSERT OR IGNORE INTO cost_source_events VALUES (?,?,?)',(key,revision,event[0]))
     current=fingerprint(path,offset)
     if not same_boundary(path,before) or (current['size']==before['size'] and current['mtime']!=before['mtime']):return True
+    if partial and current['size']==initial_size:current['partial_tail']=True
     current['digest']=hasher.hexdigest()
     remember(path,revision,offset,hasher)
     db.execute('INSERT OR REPLACE INTO cost_source_work VALUES (?,?,?,?,?)',(key,revision,offset,json.dumps(state),json.dumps(current)))

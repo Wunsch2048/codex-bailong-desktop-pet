@@ -205,6 +205,11 @@ def trim_messages(messages,count,chars):
     return result
 
 
+def chat_authorization(record):
+    """In-memory only. The chat grant is independent of the monitored Codex login."""
+    return (record.get('subject'),record.get('client_id')) if record and record.get('subject') else None
+
+
 def chat_target(config):
     """Identify the displayed destination without reading or retaining a secret."""
     if not config:return None
@@ -463,7 +468,7 @@ class ChatWindow(QWidget):
         self.stream=None;self.partial='';self.busy=False;self.provider_dialog=None
         self.provider_page=None;self.settings_page=None;self.preferences_page=None;self._provider_from_settings=False
         self.session_actions=None
-        self.account_job=None;self.account_preparing=False;self.chatgpt_models={}
+        self.account_job=None;self.account_preparing=False;self.chatgpt_models={};self._chat_authorization=None
         self._replacing_answer=False
         self._stream_pending=[];self._rendered_text='';self._rendered_session=None
         self.stream_timer=QTimer(self);self.stream_timer.setSingleShot(True);self.stream_timer.setInterval(33);self.stream_timer.timeout.connect(self.flush_stream)
@@ -516,6 +521,7 @@ class ChatWindow(QWidget):
             service=next((p for p in config.get('providers',[]) if p['id']==config.get('active')),None)
         except OSError:config={};service=None
         self._displayed_target=chat_target(config)
+        self._selected_model_unavailable=False
         self._service_name=service.get('name','自定义 API') if service else '自定义 API'
         self._service_model=service.get('model','') if service else '尚未配置'
         connected=bool(service)
@@ -525,9 +531,18 @@ class ChatWindow(QWidget):
             model=config.get('chatgpt_model','')
             connected=False
             try:
-                connected=bool(ChatGPTAccount(self.root).record())
+                owner=chat_authorization(ChatGPTAccount(self.root).record())
+                if owner!=self._chat_authorization:
+                    self.chatgpt_models={}
+                    self._chat_authorization=owner
+                connected=bool(owner)
                 self._service_model=self.chatgpt_models.get(model,model or '已连接') if connected else '待授权'
-            except OSError:self._service_model='授权不可读'
+                if connected and model and self.chatgpt_models and model not in self.chatgpt_models:
+                    self._selected_model_unavailable=True
+                    self._service_model='请重选模型'
+            except OSError:
+                self._service_model='授权不可读'
+                self.chatgpt_models={};self._chat_authorization=None
         summary=' / '.join(part for part in (self._service_name,self._service_model) if part)
         self.service_button.setToolTip(summary)
         self.service_button.setAccessibleDescription(summary)
@@ -709,7 +724,9 @@ class ChatWindow(QWidget):
             finished(value,error)
         def progress(stage):
             if self.account_job is not job:return
-            if stage=='connected':self.refresh_service_summary()
+            if stage=='connected':
+                self.chatgpt_models={}
+                self.refresh_service_summary()
             self.status.setText({
                 'exchange':'已收到浏览器授权，正在兑换凭据…',
                 'verify':'正在核验 ChatGPT 账户…',
@@ -726,20 +743,29 @@ class ChatWindow(QWidget):
         from chatgpt_oauth import ChatGPTAccount
         account=ChatGPTAccount(self.root)
         authorized=threading.Event()
+        owner=None
         def work(job):
+            nonlocal owner
             account.login(job.browser.emit,job.cancelled.is_set,job.progress.emit)
             authorized.set()
+            owner=chat_authorization(account.record())
             job.progress.emit('connected')
             if job.cancelled.is_set():return None
             return account.models(account.access_token())
         def finished(models,error):
-            if authorized.is_set():self.chatgpt_models=models or {}
+            if authorized.is_set():
+                self._chat_authorization=owner
+                self.chatgpt_models=models or {}
             self.refresh_service_summary()
-            if error and authorized.is_set():
+            if authorized.is_set() and self._chat_authorization!=owner:
+                self.status.setText('ChatGPT 授权已变更，请确认当前连接。')
+            elif error and authorized.is_set():
                 self.status.setText('ChatGPT 已连接，模型列表暂不可用。发送时会重试。'+error)
             elif error:
                 previous='仍保留原授权。' if self._service_model not in ('待授权','授权不可读') else ''
                 self.status.setText('本次 ChatGPT 授权失败。'+previous+error)
+            elif self._selected_model_unavailable:
+                self.status.setText('已连接，原模型不可用。请重新选择模型。')
             else:self.status.setText('ChatGPT 已连接，可以发送消息。')
         self.status.setText('请在浏览器完成 ChatGPT 授权。')
         self.launch_account_job(work,finished)
@@ -758,6 +784,7 @@ class ChatWindow(QWidget):
         account=ChatGPTAccount(self.root)
         def finished(_,error):
             self.chatgpt_models={}
+            self._chat_authorization=None
             self.refresh_service_summary()
             self.status.setText('断开本机授权失败。'+error if error else '已断开本机 ChatGPT 授权。')
         # A cancelled refresh may still hold the token lock during network I/O.
@@ -820,10 +847,15 @@ class ChatWindow(QWidget):
         if self.account_job:return
         from chatgpt_oauth import ChatGPTAccount
         account=ChatGPTAccount(self.root)
-        try:connected=bool(account.record())
+        try:owner=chat_authorization(account.record())
         except OSError as error:self.status.setText(str(error));return
-        if not connected:
+        if not owner:
+            self.refresh_service_summary()
             self.status.setText('请先在聊天服务菜单连接 ChatGPT。')
+            return
+        if owner!=self._chat_authorization:
+            self.refresh_service_summary()
+            self.status.setText('ChatGPT 账号已变更，请确认后重新发送。输入已保留。')
             return
         cached=self.chatgpt_models.copy()
         revision=self.input.document().revision()
@@ -834,6 +866,12 @@ class ChatWindow(QWidget):
             self.account_preparing=False;self.busy=False
             if error:self.status.setText(error);self.render();return
             key,models=value
+            try:record=account.record()
+            except OSError as failure:self.status.setText(str(failure));self.render();return
+            if chat_authorization(record)!=owner or (record.get('access_token') and record['access_token']!=key):
+                self.refresh_service_summary()
+                self.status.setText('ChatGPT 账号已变更，请确认后重新发送。输入已保留。')
+                self.render();return
             self.chatgpt_models=models
             try:target=chat_target(load_chat_config(self.root))
             except OSError as failure:self.status.setText(str(failure));self.render();return
@@ -843,6 +881,7 @@ class ChatWindow(QWidget):
                 self.render();return
             selected=config['chatgpt_model']
             if selected and selected not in models:
+                self.refresh_service_summary()
                 self.status.setText('此前选择的模型已不可用，请在聊天服务菜单重新选择。');self.render();return
             model=selected or next(iter(models))
             self.start_stream(ChatGPTStream,dict(model=model),key,text,retry,config,revision=revision)

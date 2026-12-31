@@ -19,6 +19,9 @@ NON_GAME_PROCESSES={'explorer.exe','applicationframehost.exe','searchhost.exe','
     'gamebar.exe','obs64.exe','obs32.exe','teams.exe','slack.exe','discord.exe','wechat.exe','qq.exe'}
 NON_GAME_CLASSES={'progman','workerw','shell_traywnd','cabinetwclass','applicationframewindow',
     'windows.ui.core.corewindow','chrome_widgetwin_1','mozillawindowclass','opera_windowclass'}
+SHELL_OVERLAYS={'progman','workerw','shell_traywnd','shell_secondarytraywnd','notifyiconoverflowwindow',
+                'toplevelwindowforoverflowxamlisland','xamlexplorerhostislandwindow',
+                '#32768','tooltips_class32','sysshadow','ime','msctfime ui','cicerouiwndframe'}
 VIDEO_ROLES=('video','视频','影片','video player','视频播放器','影片播放器')
 FULLSCREEN_LABELS=('全屏','full screen','fullscreen')
 PLAY_LABELS=('播放','暂停','play','pause')
@@ -68,6 +71,12 @@ class WindowAPI:
         self.u.GetMonitorInfoW.argtypes=[wintypes.HANDLE,ctypes.POINTER(MONITORINFO)]
         self.u.GetWindowLongPtrW.argtypes=[wintypes.HWND,ctypes.c_int];self.u.GetWindowLongPtrW.restype=ctypes.c_ssize_t
         self.u.SetWindowPos.argtypes=[wintypes.HWND,wintypes.HWND,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,wintypes.UINT]
+        try:
+            self.dwm_attribute=ctypes.WinDLL('dwmapi').DwmGetWindowAttribute
+            self.dwm_attribute.argtypes=[wintypes.HWND,wintypes.DWORD,ctypes.c_void_p,wintypes.DWORD]
+            self.dwm_attribute.restype=ctypes.c_long
+        except (OSError,AttributeError):
+            self.dwm_attribute=None
     def foreground(self):return int(self.u.GetForegroundWindow() or 0)
     def mouse_button_down(self):
         return any(self.u.GetAsyncKeyState(button)<0 for button in (1,2,4))
@@ -79,6 +88,40 @@ class WindowAPI:
         if not self.u.GetWindowRect(hwnd,ctypes.byref(r)):return None
         return (r.left,r.top,r.right,r.bottom)
     def topmost(self,hwnd):return bool(self.u.GetWindowLongPtrW(hwnd,-20)&8)
+    def presented(self,hwnd):
+        if not self.valid(hwnd) or not self.u.IsWindowVisible(hwnd) or self.u.IsIconic(hwnd):return False
+        if self.dwm_attribute is not None:
+            cloaked=wintypes.DWORD()
+            if self.dwm_attribute(hwnd,14,ctypes.byref(cloaked),ctypes.sizeof(cloaked))==0 and cloaked.value:
+                return False
+        return True
+
+    def topmost_cover(self,hwnd):
+        """Bounded Z-order probe. No process enumeration, titles or pixels."""
+        rect=self.rect(hwnd)
+        if not rect or not intersection(rect,rect):return None
+        seen={hwnd};current=hwnd
+        for _ in range(64):
+            current=self.u.GetWindow(current,3)  # GW_HWNDPREV
+            if not current or current in seen:break
+            seen.add(current)
+            pid=self.window_pid(current)
+            if not pid or pid==os.getpid():continue
+            style=self.u.GetWindowLongPtrW(current,-20)
+            if not style&8 or style&0x20:continue  # Ordinary or click-through overlay.
+            bounds=self.rect(current)
+            # Only ask DWM about a window that can actually cover this root.
+            if not bounds or not intersection(rect,bounds) or not self.presented(current):continue
+            cls=ctypes.create_unicode_buffer(256)
+            if not self.u.GetClassNameW(current,cls,len(cls)):continue
+            name=cls.value.casefold()
+            if name in SHELL_OVERLAYS or 'tooltip' in name or name.endswith('popup'):continue
+            return (int(current),pid)
+        return None
+
+    def reassert_topmost(self,hwnd):
+        if self.window_pid(hwnd)!=os.getpid() or not self.presented(hwnd):return False
+        return bool(self.u.SetWindowPos(hwnd,wintypes.HWND(-1),0,0,0,0,0x0213))
     def above(self,hwnd,target):
         seen=set()
         while target and target not in seen:

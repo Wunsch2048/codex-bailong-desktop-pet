@@ -99,11 +99,13 @@ class SustainedPlayback:
         def run():
             try:
                 if stop.is_set():return
-                cache.begin(('sustained-working-set',size),reserve=cache.limit,cancel=stop.is_set)
-                for path,start,end in jobs:
+                work=[(path,start,end,StreamPlayer.cache_key(path,size,start,end)) for path,start,end in jobs]
+                cache.retain({job[3] for job in work},stop.is_set)
+                for path,start,end,key in work:
                     if stop.is_set():return
-                    key=StreamPlayer.cache_key(path,size,start,end);existing=cache.get(key)
+                    existing=cache.get(key)
                     source=path==p['source']
+                    seed_indices={v['start'] for v in choices} if source else {start}
                     if existing is not None:
                         seeds[key]=existing[0][:2]
                         if source:
@@ -116,6 +118,7 @@ class SustainedPlayback:
                         if existing is None:
                             for index in range(start,end+1):
                                 if stop.is_set():return
+                                if not collect and index not in seed_indices:continue
                                 image.seek(index);image.load();STATS.add('decoded_frames')
                                 raw=image.convert('RGBA').resize((size,size),Image.Resampling.LANCZOS).tobytes()
                                 data=zlib.compress(raw,1);delay=max(.015,float(image.info.get('duration',1000/24))/1000)

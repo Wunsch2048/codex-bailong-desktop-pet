@@ -4,6 +4,8 @@ import copy,hashlib,time,math
 CAPABILITIES={'tasks':'任务状态','completion':'完成提醒','read':'自动已读','quota':'账户额度','tokens':'Token 统计','compaction':'压缩状态'}
 TTL={'tasks':25,'completion':25,'read':25,'quota':300,'tokens':100,'compaction':25}
 LABELS={'available':'正常','degraded':'受限','unavailable':'不可用','unknown':'待检测'}
+IPC_LABELS={'starting':'待检测','ipc_disconnected':'未连接','ipc_protocol':'协议不兼容',
+            'ipc_waiting':'等待快照','ipc_ready':'已连接'}
 REASONS={
     'wsl_stopped':'所选 WSL 发行版未运行或不可用；请启动后重试。',
     'wsl_logs_only':'WSL 使用日志状态；Windows 桌面实时通道和自动已读不适用。',
@@ -19,6 +21,7 @@ REASONS={
     'index_maintenance':'正在整理本机统计索引，已有统计会保留；完成后继续更新。',
     'codex_closed':'Codex 未运行；打开后继续自动确认。',
     'authentication':'请在 Codex 中重新登录。',
+    'account_changed':'登录状态已变更，正在重新读取当前账号额度。',
     'network':'额度接口暂不可达；检查网络后重试。',
     'timeout':'额度查询超时；稍后重试。',
     'cli_missing':'未找到 CLI；检查连接路径。',
@@ -30,6 +33,8 @@ REASONS={
     'cli_startup_blocked':'Codex上次启动失败，自动额度查询保持暂停，可点击刷新重试。',
     'quota_expired':'额度窗口已到期，等待重新查询。',
     'token_partial':'部分日志不可读，保留已知统计。',
+    'token_scanning':'正在扫描会话日志。',
+    'token_migrating':'旧统计暂不可读，将自动重试。',
     'token_cached':'源日志缺失，当前显示本机历史统计。',
     'token_missing':'未找到可读日志，暂不能确认用量。',
     'token_schema':'日志格式暂不识别，不能确认新的用量。',
@@ -47,6 +52,22 @@ def sample(state,code='ok',success_at=None):
     if success_at is not None:result['success_at']=success_at
     return result
 
+def token_health(snapshot):
+    """Partial totals are not themselves a read error or a successful scan."""
+    readable=snapshot.get('readable_files')
+    if snapshot.get('format_unknown') and not readable:
+        return sample('unavailable' if snapshot.get('unavailable') else 'degraded','token_schema')
+    if snapshot.get('scan_errors') or snapshot.get('format_unknown'):
+        return sample('unavailable' if snapshot.get('unavailable') else 'degraded','token_partial')
+    if snapshot.get('legacy_migration_pending'):
+        return sample('degraded','token_migrating')
+    if snapshot.get('scan_pending'):
+        return dict(state='unknown',code='token_scanning',scanned=readable or 0,total=snapshot.get('log_files',0))
+    if snapshot.get('unavailable'):return sample('unavailable','token_missing')
+    if readable==0:return sample('degraded','token_cached')
+    if snapshot.get('partial'):return sample('degraded','token_partial')
+    return sample('available','ok',snapshot.get('checked'))
+
 class CapabilityHealth:
     def __init__(self,home,previous=None,clock=time.time):
         self.clock=clock;self.home_key=hashlib.sha256(str(home).encode()).hexdigest()[:20];self.records={}
@@ -62,15 +83,28 @@ class CapabilityHealth:
         state=value.get('state','unknown');state=state if state in LABELS else 'unknown'
         code=value.get('code','unavailable');code=code if code in REASONS else 'unavailable'
         now=self.clock();old=self.records[key];stamp=value.get('success_at')
+        if key=='quota' and code in ('account_changed','authentication'):
+            old=dict(old,last_success=None)
         if stamp is None and state=='available':stamp=now
         if not isinstance(stamp,(int,float)) or isinstance(stamp,bool) or not math.isfinite(stamp) or stamp<0 or stamp>now+5:stamp=None
         self.records[key]=dict(state=state,code=code,checked=now,last_success=max(old['last_success'] or 0,stamp) if stamp is not None else old['last_success'])
+        if key=='tokens' and code=='token_scanning':
+            scanned,total=value.get('scanned'),value.get('total')
+            if type(scanned) is int and type(total) is int and 0<=scanned<=total:
+                self.records[key].update(scanned=scanned,total=total)
+        if key=='compaction' and value.get('ipc_code') in IPC_LABELS:
+            self.records[key].update(ipc_code=value['ipc_code'],compacting=value.get('compacting') is True)
+            for name in ('ipc_at','pre_at','post_at'):
+                actual=value.get(name)
+                if type(actual) in (float,int) and math.isfinite(actual) and 0<actual<=now+5:
+                    self.records[key][name]=actual
     def update(self,values):
         for key,value in values.items():self.record(key,value)
     def snapshot(self):
         result=copy.deepcopy(self.records);now=self.clock()
         for key,value in result.items():
-            if value['state']=='available' and now-value['checked']>TTL[key]:value.update(state='degraded',code='stale')
+            if (value['state']=='available' or value['code']=='token_scanning') and now-value['checked']>TTL[key]:
+                value.update(state='degraded',code='stale')
         return dict(home_key=self.home_key,capabilities=result)
 
 def success_time(value,now=None):

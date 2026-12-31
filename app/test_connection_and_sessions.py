@@ -1,7 +1,7 @@
 import os,sys,json,sqlite3,tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch
-from codex_connection import data_home,find_executable
+from codex_connection import data_home,find_executable,packaged_roots
 from session_read_state import seen_completed_turns,read_unread_sessions,session_id
 from conversation_roster import ConversationRoster
 
@@ -15,6 +15,37 @@ class DiscoveryTests(unittest.TestCase):
             root=Path(folder)/'store/app';(root/'resources').mkdir(parents=True)
             (root/'Codex.exe').write_bytes(b'gui');native=root/'resources/codex.exe';native.write_bytes(b'cli')
             with patch('codex_connection.packaged_roots',return_value={root}):self.assertEqual(Path(find_executable()),native)
+    def test_packaged_roots_reads_appmodel_registry_without_spawning_powershell(self):
+        if sys.platform!='win32':self.skipTest('Windows AppModel registry only')
+        import types
+        with tempfile.TemporaryDirectory() as folder:
+            store_dir=Path(folder)/'OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0'
+            runtime_dir=Path(folder)/'OpenAI.CodexPrimaryRuntime.v1_1.0_x64__abc'
+            entries={'OpenAI.CodexPrimaryRuntime.v1_1.0_x64__abc':str(runtime_dir),
+                     'OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0':str(store_dir),
+                     'Other.App_1.0_x64__xyz':str(Path(folder)/'Other')}
+            names=list(entries)
+            class Key:
+                def __init__(self,name=None):self.name=name
+                def __enter__(self):return self
+                def __exit__(self,*args):return False
+            fake_winreg=types.SimpleNamespace(
+                HKEY_CURRENT_USER='HKCU',REG_SZ=1,REG_EXPAND_SZ=2,
+                OpenKey=lambda parent,sub:Key(None if parent=='HKCU' else sub),
+                EnumKey=lambda key,idx:names[idx] if idx<len(names) else (_ for _ in ()).throw(OSError('no more')),
+                QueryValueEx=lambda key,val:(entries[key.name],1) if val=='PackageRootFolder' else (_ for _ in ()).throw(OSError('missing')),
+            )
+            with patch('psutil.process_iter',return_value=[]),patch.dict(sys.modules,{'winreg':fake_winreg}),patch('codex_connection.subprocess.run',side_effect=AssertionError('must not spawn subprocess')):
+                self.assertEqual(packaged_roots(),{store_dir/'app'})
+    def test_packaged_roots_handles_registry_error_safely(self):
+        if sys.platform!='win32':self.skipTest('Windows AppModel registry only')
+        import types
+        fake_winreg=types.SimpleNamespace(
+            HKEY_CURRENT_USER='HKCU',REG_SZ=1,REG_EXPAND_SZ=2,
+            OpenKey=lambda *args:(_ for _ in ()).throw(OSError('denied')),
+        )
+        with patch('psutil.process_iter',return_value=[]),patch.dict(sys.modules,{'winreg':fake_winreg}),patch('codex_connection.subprocess.run',side_effect=AssertionError('must not spawn subprocess')):
+            self.assertEqual(packaged_roots(),set())
     def test_custom_home_expands_and_all_adapters_share_it(self):
         from enhanced_core import RolloutTail
         from token_calendar import TokenUsageIndex

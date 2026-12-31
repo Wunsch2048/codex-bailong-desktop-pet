@@ -352,7 +352,13 @@ class DailyReport(QWidget):
     def set_snapshot(self,snapshot):
         snapshot=snapshot or {};previous=self.snapshot;self.snapshot=snapshot
         r=snapshot.get('report') or {};old=previous.get('report') or {}
-        if r==old and all(snapshot.get(k)==previous.get(k) for k in ('partial','unavailable','refresh_failed','readable_files','week_cycle','quota_history','projects')):return
+        if r==old and all(snapshot.get(k)==previous.get(k) for k in ('partial','unavailable','refresh_failed','readable_files','week_cycle','quota_history','projects')):
+            # Private identities intentionally do not participate in dict or JSON
+            # comparisons. A rebuilt ledger may reuse an account row number.
+            def handles(source):
+                history=source.get('quota_history') or {}
+                return tuple(getattr(row,'identity','') for row in history.get('accounts',()))
+            if handles(snapshot)==handles(previous):return
         self._data_revision+=1
         if r.get('day')!=old.get('day') or r.get('daily_models')!=old.get('daily_models'):self._series_cache.clear()
         if self._animating or self.follow.active:
@@ -1071,8 +1077,8 @@ class DailyReport(QWidget):
         self.calendar_picks['models'].clear();self.calendar_picks['projects'].clear()
         if 'cycle' in self._body_cache:
             view=self._body_cache['cycle']['refs']['cycle_view']
-            cycles=(self.snapshot.get('quota_history') or {}).get('cycles') or []
-            if cycles:view.select_id(cycles[0]['id'])
+            view.close_accounts()
+            view.follow_account()
         cached=self._body_cache.get('models')
         if not cached:return
         area=cached['refs']['scroll'];smooth=getattr(area,'_smooth_scroll',None)

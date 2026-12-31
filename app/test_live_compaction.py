@@ -135,6 +135,33 @@ class ReducerCompactionTests(unittest.TestCase):
         self.assertFalse(event['compacting'])
 
 class HookCompactionTests(unittest.TestCase):
+    def test_diagnostics_keep_hook_times_separate_from_checks_and_ipc_ownership(self):
+        import tempfile
+        from pathlib import Path
+        from compaction_hook import poll,record
+        from enhanced_core import Session
+        from connection_health import CapabilityHealth
+        r=ActivityReducer();r.sessions[SID]=Session(turn=OTHER,done=False,state='working')
+        times={};ipc=dict(state='available',code='ipc_ready',success_at=1290)
+        with tempfile.TemporaryDirectory() as folder:
+            home=Path(folder)
+            for name,stamp in [('PreCompact',1000),('PostCompact',1002)]:
+                record(home,dict(hook_event_name=name,session_id=SID,turn_id=OTHER),stamp)
+            changes,health=poll(home,{SID:SID},r,ipc,1300,ready_sessions={SID:1290},observed=times,diagnose=True)
+            self.assertEqual((changes,health),([],ipc))
+            self.assertEqual(times,dict(pre_at=1000,post_at=1002))
+            record(home,dict(hook_event_name='PreCompact',session_id=SID,turn_id=OTHER),1301)
+            self.assertEqual(poll(home,{SID:SID},r,ipc,1302,ready_sessions={SID:1302},
+                                  observed=times,diagnose=True),([],ipc))
+            self.assertEqual(times,dict(pre_at=1301,post_at=1002))
+            disconnected=dict(state='degraded',code='ipc_disconnected')
+            self.assertEqual(poll(home,{SID:SID},r,disconnected,1304,observed=times),([],disconnected))
+            self.assertFalse(r.sessions[SID].hook_compacting)
+            ledger=CapabilityHealth('test',clock=lambda:1305)
+            ledger.record('compaction',dict(ipc,ipc_code=ipc['code'],ipc_at=1290,**times))
+            entry=ledger.snapshot()['capabilities']['compaction']
+            self.assertEqual((entry['checked'],entry['ipc_at'],entry['pre_at'],entry['post_at']),(1305,1290,1301,1002))
+            self.assertNotIn(SID,str(entry))
     def test_start_end_expiry_and_ipc_precedence(self):
         import tempfile
         from pathlib import Path

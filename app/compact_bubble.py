@@ -15,7 +15,8 @@ from status_indicator import StatusIndicator
 from completion_badge import CompletionBadge,tones
 from slot_motion import SlotMotion
 from refresh_indicator import RefreshButton
-from hover_hints import HeaderHints
+from hover_hints import HeaderHints,context_description
+from session_context import EMPTY as EMPTY_CONTEXT
 from pet import Bubble
 from enhanced_core import clean_text
 from typography import FONT_FAMILIES,FONT_CSS,ui_font
@@ -164,6 +165,7 @@ class StatusScroller(QLabel):
         self.conversation_rows=False;self.extra=0;self.single_line=False;self.rows={};self.row_positions={}
         self.slot=SlotMotion(self)
         self.expanded_row=False;self.conversation_state=''
+        self.context_hint=None
         self.conversation_title='';self.conversation_id='';self.completed=False;self.short_title='';self.title_width=0;self.title_suffix=''
         self.name_hovered=False;self.name_pressed=False;self._blocked_press=False;self.setMouseTracking(True)
         self.overflow=QToolButton(self);self.overflow.setObjectName('conversation_overflow');self.overflow.setFixedSize(26,20);self.overflow.setFocusPolicy(Qt.FocusPolicy.NoFocus);self.overflow.hide()
@@ -199,7 +201,17 @@ class StatusScroller(QLabel):
         for row in self.rows.values():row.setFixedWidth(max(1,self.width()-(30 if self.extra else 0)))
         self.layout_title()
         super().resizeEvent(event)
-    def text_left(self):return max(self.title_width,getattr(self,'column_width',0))+14 if self.conversation_title else 0
+    def text_left(self):return max(self.title_width,getattr(self,'column_width',0))+22 if self.conversation_title else 0
+    def set_session_context(self,reading):
+        hint=(self.conversation_title,reading) if self.conversation_title else None
+        if self.context_hint==hint:return
+        self.context_hint=hint
+        self.setAccessibleDescription(context_description(reading) if hint else '')
+        hints=getattr(self.window(),'inline_explanations',None)
+        if hints:hints.refresh_target(self)
+        bounds=self.transition_regions()
+        region=bounds.get('context' if self.expanded_row else 'divider')
+        if region is not None:self.update(region.toAlignedRect())
     def _align_titles(self):
         # Share the divider only for similar lengths. Never reserve a long blank
         # column beside a short name on the compact surface.
@@ -249,6 +261,7 @@ class StatusScroller(QLabel):
             info=metadata.get(sid,{})
             row.expanded_row=full;row.row_last=index==len(items)-1;row.conversation_state=info.get('state','')
             row.conversation_id=sid;row.conversation_title=info.get('title','');row.completed=info.get('state')=='complete';row.title_suffix='';row.layout_title()
+            row.set_session_context(info.get('context',EMPTY_CONTEXT))
             row.set_status(text,full)
             row.setAccessibleName((row.conversation_title+' · '+text).strip(' ·'));row.show();row.update()
         self.rows={sid:self.rows[sid] for sid in keys}
@@ -352,30 +365,51 @@ class StatusScroller(QLabel):
         if self.conversation_title:
             if self.name_hovered or self.name_pressed:
                 p.setRenderHint(QPainter.RenderHint.Antialiasing);p.setPen(QPen(QColor(theme_color('#806095' if self.name_pressed else '#a087b3')),1))
-                p.setBrush(QColor(theme_color('#c5add9' if self.name_pressed else '#dfcfeb')));p.drawRoundedRect(QRectF(1,1,left-4,self.height()-2),4,4)
+                p.setBrush(QColor(theme_color('#c5add9' if self.name_pressed else '#dfcfeb')));p.drawRoundedRect(QRectF(1,1,left-17,self.height()-2),4,4)
             offset=1 if self.name_pressed else 0
             title_font=font(12,True);title_font.setUnderline(self.name_hovered or self.name_pressed)
             p.setFont(title_font);p.setPen(QColor(colors['ink' if self.name_pressed else 'accentText']))
             p.drawText(QRectF(5+offset,offset,self.title_width,self.height()),Qt.AlignmentFlag.AlignVCenter,self.short_title)
-            p.setPen(QColor(theme_color('#c1b4cc')));p.drawLine(left-5,4,left-5,self.height()-4)
+            self._paint_context_ring(p,left,colors)
         p.setFont(self.font());p.setPen(QColor(detail));p.setClipRect(left,0,max(0,self.width()-left-(30 if self.extra else 0)),self.height(),Qt.ClipOperation.IntersectClip)
         def draw(text,y):
             for i,line in enumerate(self.lines_for(text)):p.drawText(QRectF(left,y+i*self.line_height,self.width()-left,self.line_height),Qt.AlignmentFlag.AlignVCenter,line)
         if self.animation.state()==QAbstractAnimation.State.Running:
             old_y,new_y=self.offsets();draw(self.current,old_y);draw(self.incoming,new_y)
         else:draw(self.current,0)
+    def _paint_context_ring(self,p,left,colors):
+        value=self.context_hint[1] if self.context_hint else EMPTY_CONTEXT
+        fraction=value.fraction
+        # An eleven-pixel dial replaces the old divider. Keep the same slot
+        # while awaiting a sample so the status never shifts on first data.
+        center=QPointF(left-8.5,self.height()/2)
+        circle=QRectF(center.x()-4.6,center.y()-4.6,9.2,9.2)
+        p.save();p.setRenderHint(QPainter.RenderHint.Antialiasing);p.setBrush(Qt.BrushStyle.NoBrush)
+        if fraction is None:
+            p.setPen(QPen(QColor(colors['muted']),1.25,Qt.PenStyle.DotLine))
+            p.drawEllipse(circle)
+        else:
+            p.setPen(QPen(QColor(colors['track']),1.8))
+            p.drawEllipse(circle)
+            p.setPen(QPen(QColor(colors['warning' if value.near else 'accentText']),1.8,
+                          Qt.PenStyle.SolidLine,Qt.PenCapStyle.FlatCap))
+            p.drawArc(circle,90*16,-round(fraction*360*16))
+        p.restore()
     def _on_name(self,point):
         if self.expanded_row:return bool(self.conversation_id and self.conversation_title and self.rect().contains(point.toPoint()))
-        return bool(self.conversation_id and self.conversation_title and self.rect().contains(point.toPoint()) and 0<=point.x()<self.text_left())
+        return bool(self.conversation_id and self.conversation_title and self.rect().contains(point.toPoint()) and 0<=point.x()<self.text_left()-16)
     def transition_regions(self):
         """Semantic text bounds shared by the normal/detail morph, in local space."""
         if self.expanded_row:
-            return dict(title=QRectF(1,5,max(1,self.width()-65),17),
-                        detail=QRectF(1,22,max(1,self.width()-2),16),
+            width=QFontMetrics(ui_font(11,True)).horizontalAdvance('上下文 100%')+6 if self.conversation_title else 0
+            bounds=dict(title=QRectF(1,5,max(1,self.width()-65),17),
+                        detail=QRectF(1,22,max(1,self.width()-2-width),16),
                         badge=QRectF(max(0,self.width()-58),5,58,16))
+            if width:bounds['context']=QRectF(self.width()-width,22,width-1,16)
+            return bounds
         left=self.text_left()
-        return dict(title=QRectF(5,0,max(0,left-10),self.height()),
-                    divider=QRectF(max(0,left-5),0,1,self.height()) if left else QRectF(),
+        return dict(title=QRectF(5,0,max(0,left-21),self.height()),
+                    divider=QRectF(left-16,0,15,self.height()) if left else QRectF(),
                     detail=QRectF(left,0,max(1,self.width()-left),self.height()))
     def _paint_expanded_row(self,p):
         from theme_registry import palette
@@ -394,9 +428,13 @@ class StatusScroller(QLabel):
         fg,bg=tones(role)
         p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(bg));p.drawRoundedRect(tagrect,6,6)
         p.setPen(QColor(fg));p.drawText(tagrect,Qt.AlignmentFlag.AlignCenter,tag)
+        if 'context' in bounds:
+            value=self.context_hint[1] if self.context_hint else EMPTY_CONTEXT
+            p.setPen(QColor(colors['warningText' if value.near else 'accentText' if value.fraction is not None else 'muted']))
+            p.drawText(bounds['context'],Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,'上下文 '+value.percent)
         p.save();p.setClipRect(bounds['detail'],Qt.ClipOperation.IntersectClip);p.setFont(font(11));p.setPen(QColor(colors['muted']))
         def draw(text,offset):
-            text=QFontMetrics(p.font()).elidedText(text.replace('\n',' '),Qt.TextElideMode.ElideRight,max(1,self.width()-2))
+            text=QFontMetrics(p.font()).elidedText(text.replace('\n',' '),Qt.TextElideMode.ElideRight,int(bounds['detail'].width()))
             p.drawText(bounds['detail'].translated(0,offset),Qt.AlignmentFlag.AlignVCenter,text)
         if self.animation.state()==QAbstractAnimation.State.Running:
             old_y,new_y=self.offsets();draw(self.current,old_y);draw(self.incoming,new_y)
@@ -523,7 +561,7 @@ class CompactBubble(Bubble):
         self.token_range='all';self.detail_tab='quota';self.details_tabs=None;self.detail_scroll={}
         self._chart_entry=False;self._plot_resume=None
         from conversation_roster import ConversationRoster
-        self.roster=ConversationRoster();self._roster_pending=False
+        self.roster=ConversationRoster();self._roster_pending=False;self.session_contexts={}
         self._short_status_timer=QTimer(self)
         self._short_status_timer.setSingleShot(True)
         self._short_status_timer.timeout.connect(self.refresh_status)
@@ -845,6 +883,14 @@ class CompactBubble(Bubble):
         title.setToolTip('\n'.join(filter(None,(heading,count,'点击打开 Codex'))))
         title.setAccessibleName('；'.join(filter(None,(heading,count,'点击打开 Codex'))))
         header.layout().activate()
+    def set_session_contexts(self,readings):
+        if readings==self.session_contexts:return
+        self.session_contexts=readings
+        if self.panel_page!='status' or self.is_compact():return
+        if self.size_transition.running or self.size_transition.preparing:
+            self.size_transition.status_deferred=True;return
+        for sid,row in self.status_view.rows.items():
+            row.set_session_context(readings.get(sid,EMPTY_CONTEXT))
     def _refresh_conversation_rows(self):
         self._short_status_timer.stop()
         if self.expanded and getattr(self,'_task_count',None) is not None:
@@ -875,7 +921,8 @@ class CompactBubble(Bubble):
             if not self.roster.page and len(selected)==2 and selected[0]['state']=='complete' and selected[1]['state']!='complete':
                 selected=selected[::-1]
             rows=[(v['session'],'已完成' if v['state']=='complete' else clean_text(v['text'],80)) for v in selected]
-            metadata={v['session']:dict(title=clean_text(v['title'],160),state=v['state']) for v in selected}
+            metadata={v['session']:dict(title=clean_text(v['title'],160),state=v['state'],
+                        context=self.session_contexts.get(v['session'],EMPTY_CONTEXT)) for v in selected}
             self.status_view.set_conversations(rows,extra,self.expanded,metadata)
         else:
             self.status_view.clear_conversations()
@@ -916,7 +963,7 @@ class CompactBubble(Bubble):
             title.setAccessibleName('打开 Codex');title.clicked.connect(lambda:self.codexRequested.emit())
             self._status_title=title
             name_group=QWidget(header);name_group.setObjectName('codex_heading');name_group.setFixedHeight(26)
-            name_row=QHBoxLayout(name_group);name_row.setContentsMargins(0,0,0,0);name_row.setSpacing(4)
+            name_row=QHBoxLayout(name_group);name_row.setContentsMargins(0,0,0,0);name_row.setSpacing(3)
             name_row.addWidget(title,0,Qt.AlignmentFlag.AlignVCenter)
             header.completions=CompletionBadge(self.status_indicator,name_group)
             name_row.addWidget(header.completions,0,Qt.AlignmentFlag.AlignVCenter)

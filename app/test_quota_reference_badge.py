@@ -95,6 +95,25 @@ class ReferenceBadgeTests(unittest.TestCase):
         self.assertEqual(card.alert_badge.property('quotaComparisonValue'),'观察中')
         card.deleteLater()
 
+    def test_segment_badge_distinguishes_small_difference_and_no_prior_period(self):
+        current,old=self.snapshot['quota_history']['cycles']
+        current.update(segments=[],estimated_total=990,recent_reference_totals=[990,1000,990],
+                       segment_comparison=dict(pairs=0,blocked='records',reason='本轮缺少速度档位记录'))
+        small=visible_quota_change(self.snapshot,self.windows,self.now)
+        self.assertEqual((small['status'],small['change']),('差异小',None))
+        self.assertIn('不足 5%',small['hover_note'])
+        self.snapshot['quota_history']['cycles'].pop()
+        current.update(segment_comparison=dict(pairs=0,blocked='baseline',reason='当前账号还没有可对照的已结束周期'))
+        pending=visible_quota_change(self.snapshot,self.windows,self.now)
+        for expanded in (True,False):
+            card=QuotaSummary(self.windows,expanded=expanded,anomaly=pending)
+            self.assertEqual(card.alert_badge.text(),'待对照')
+            self.assertEqual(card.alert_badge.property('quotaComparisonValue'),'待对照')
+            self.assertIn('待对照',card.alert_badge.accessibleName())
+            card.set_anomaly(small)
+            self.assertEqual(card.alert_badge.text(),'差异小')
+            card.deleteLater()
+
     def test_early_spike_and_direction_flip_hide_the_number(self):
         current,previous=self.snapshot['quota_history']['cycles']
         for drop,totals in ((5,[2230]),(14,[1100,1110,1140]),(15,[743,870,1115]),(18,[850,920,980]),(30,[730,735])):

@@ -4,6 +4,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt,QObject,Signal,QRect,QPoint,QBuffer,QIODevice,QTimer
 from PySide6.QtGui import QCursor,QGuiApplication,QIcon
 from PySide6.QtNetwork import QLocalServer,QLocalSocket
+from local_ipc import LocalServer
 from shiboken6 import isValid
 from PySide6.QtWidgets import QSystemTrayIcon
 
@@ -43,7 +44,7 @@ class StableTray(QObject):
         self._connection='';self._authenticated=False
         self._restart_attempts=0
         self._restart=QTimer(self);self._restart.setSingleShot(True);self._restart.timeout.connect(self._start_host)
-        self.server=QLocalServer(self);self.server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+        self.server=LocalServer(self);self.server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
         self.server.newConnection.connect(self._connect)
         self.nonce=secrets.token_hex(24);self.pipe='BailongTray-'+str(os.getpid())+'-'+self.nonce[:12]
     def setToolTip(self,text):pass  # custom HintBubble owns text, never a native tooltip

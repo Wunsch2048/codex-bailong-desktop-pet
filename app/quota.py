@@ -76,7 +76,10 @@ def find_codex():
 
 def _read_quota_once(timeout=20, cancel=None):
     executable = find_codex()
-    from codex_connection import child_environment,cli_command
+    from codex_connection import child_environment,cli_command,data_home
+    from quota_identity import login_stamp,bind_response
+    home=data_home()
+    before=login_stamp(home)
     try:command=cli_command(executable,'app-server')
     except RuntimeError as error:raise QuotaFailure(str(error),'wsl_stopped','discovery') from error
     from process_launch import clean_dll_search
@@ -104,14 +107,19 @@ def _read_quota_once(timeout=20, cancel=None):
         try:process.stdin.write(json.dumps(message)+'\n'); process.stdin.flush()
         except (OSError,ValueError):raise cli_exit_failure(process,executable,'initialize' if message.get('id')==1 else 'rate_limits')
     def result(request_id):
-        while time.monotonic() < deadline:
+        until=min(deadline,time.monotonic()+1.) if request_id==3 else deadline
+        while time.monotonic() < until:
             if cancel and cancel.is_set():raise QuotaFailure('额度查询已取消','cancelled')
-            try: message = messages.get(timeout=min(.1,max(.01, deadline-time.monotonic())))
+            try: message = messages.get(timeout=min(.1,max(.01, until-time.monotonic())))
             except queue.Empty: continue
             phase='initialize' if request_id==1 else 'rate_limits'
             if message is None:raise cli_exit_failure(process,executable,phase)
+            if not isinstance(message,dict):continue
             if message.get('id') == request_id:
-                if 'error' in message: raise classify_error(message['error'].get('message','额度读取失败'),phase)
+                if 'error' in message:
+                    error=message['error']
+                    detail=error.get('message') if isinstance(error,dict) else None
+                    raise classify_error(detail if isinstance(detail,str) else '额度读取失败',phase)
                 return message['result']
         if request_id==1:raise QuotaFailure('Codex启动未响应，自动查询已暂停，点击刷新重试。','cli_startup_timeout','initialize',False,executable)
         raise QuotaFailure('额度加载超时，请检查网络或代理后再试。','timeout','rate_limits',True)
@@ -119,7 +127,24 @@ def _read_quota_once(timeout=20, cancel=None):
         send({'id':1,'method':'initialize','params':{'clientInfo':{'name':'bailong_pet','title':'白龙桌宠','version':VERSION}}})
         result(1); send({'method':'initialized'})
         send({'id':2,'method':'account/rateLimits/read'})
-        return result(2)
+        response=result(2)
+        def member():
+            try:
+                send({'id':3,'method':'account/read','params':{'refreshToken':False}})
+                return result(3)
+            except (QuotaFailure,OSError,KeyError):
+                if cancel and cancel.is_set():raise
+                return None
+        directory=data_dir()
+        data=bind_response(response,home,directory,member,stamp=before)
+        if home!=data_home() or before!=login_stamp(home):
+            raise QuotaFailure('账号已切换，正在重新读取额度。','account_changed','request',True)
+        if isinstance(data,dict):
+            mask=data.pop('_quota_mask','')
+            if mask:
+                from quota_names import names
+                names(directory).remember_mask(data.get('_quota_key'),mask,stamp=before)
+        return data
     finally:
         failing=sys.exc_info()[0] is not None
         try:close_cli(process)
@@ -142,8 +167,9 @@ def close_cli(process):
 
 def quota_windows(data,allow_empty=False):
     from enhanced_core import codex_limits,windows_from_limits
+    from quota_identity import QuotaWindows
     bucket=codex_limits(data)
-    if not bucket: raise RuntimeError('当前账户没有可读取的 Codex 额度。')
+    if not bucket: raise QuotaFailure('当前账户没有可读取的 Codex 额度。','no_windows')
     windows=windows_from_limits(bucket,allow_unknown=True)
-    if not windows and not allow_empty: raise RuntimeError('服务器暂未提供额度窗口。')
-    return windows
+    if not windows and not allow_empty: raise QuotaFailure('服务器暂未提供额度窗口。','no_windows')
+    return QuotaWindows(windows,data.get('_quota_key'))

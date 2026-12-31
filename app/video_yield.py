@@ -133,12 +133,14 @@ class VideoYield(QObject):
         self.queued=False
         if not self.stop.is_set():self.reconcile()
     def shutdown(self):
+        if self.stop.is_set():return
         if self.indicator is not None:
             try:self.indicator.changed.disconnect(self.reconcile)
             except (RuntimeError,TypeError):pass
         self.stop.set();self.frame=None;self.reconcile()
         QApplication.instance().removeEventFilter(self)
-        if self.worker:self.worker.join(.9)
+        # DesktopPet polls the worker along with the decoders. A COM query
+        # must not block the GUI thread while the application is closing.
 
 def smoke_probe(path):
     """Frozen dependency/native capability smoke, independent of user pet singleton."""

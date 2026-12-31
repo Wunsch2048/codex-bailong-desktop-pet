@@ -12,6 +12,22 @@ class DecodedLoopCache:
             value=self.entries.get(key)
             if value is None:return None
             self.entries.move_to_end(key);self.hits+=1;return value[0]
+    def retain(self,keys,cancel):
+        """Reserve room for a sustained action without evicting its own loops."""
+        with self.lock:
+            if cancel():return
+            for key in list(self.entries):
+                if key not in keys:
+                    _,size=self.entries.pop(key)
+                    self.bytes-=size
+    def discard_source(self,key):
+        # A sustained body may have supplied a slice to several variants.
+        # Drop ranges of this exact asset revision and resolution together.
+        with self.lock:
+            for other in list(self.entries):
+                if isinstance(other,tuple) and other[:-2]==key[:-2]:
+                    _,size=self.entries.pop(other)
+                    self.bytes-=size
     def begin(self,key,reserve=None,cancel=lambda:False):
         with self.lock:
             if cancel():return False

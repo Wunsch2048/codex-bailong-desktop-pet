@@ -6,6 +6,30 @@ os.environ['QT_QPA_PLATFORM']='offscreen'
 from project_cost import migrate,update,snapshot,search_rows
 
 class CostTests(unittest.TestCase):
+    def test_same_name_project_and_unassigned_session_never_draw_paths(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from project_cost_ui import ProjectCosts,SessionButton
+        app=QApplication.instance() or QApplication([])
+        rows=[dict(id=k,name='_vinyl_gen',path='D:/'+k+'/_vinyl_gen',cost=1.,parts=[.5,.1,.4],
+                   tokens=1000,pending_tokens=0,models=[],sessions=1,archived=False)
+              for k in ('one','two')]
+        view=ProjectCosts();self.addCleanup(view.close)
+        view.resize(268,360);view.set_data(dict(ranges={'all':rows}),'all');view.show();app.processEvents()
+        self.assertEqual(view.list.count(),3)
+        self.assertEqual([view.list.sizeHintForRow(i) for i in (1,2)],[64,64])
+        self.assertEqual({view.list.item(i).data(Qt.ItemDataRole.UserRole)['id'] for i in (1,2)},{'one','two'})
+        view.search.setText('two');app.processEvents()
+        self.assertEqual(view.list.count(),2)
+        self.assertEqual(view.list.item(1).data(Qt.ItemDataRole.UserRole)['id'],'two')
+        self.assertEqual(view.list.sizeHintForRow(1),64)
+        session=dict(name='会话',cost=1.,tokens=1234)
+        button=SessionButton(dict(session,directory=rows[0]['path']));button.resize(246,button.height())
+        self.assertEqual(button.height(),57)
+        first=button.grab().toImage()
+        button.session=session
+        self.assertEqual(button.grab().toImage(),first)
+
     def test_calendar_date_cost_summary_matches_detail_and_export(self):
         from datetime import date
         from cost_details import detail_snapshot,export_rows

@@ -113,6 +113,39 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(self.total(data),3000);self.assertTrue(data['pending']);self.assertTrue(data['syncing']);self.assertFalse(data['initial_pending'])
         self.assertEqual(self.db.execute('SELECT offset FROM cost_source_active').fetchone()[0],size)
         self.assertEqual(self.total(self.load([p])),4000)
+
+    def test_append_before_postread_fingerprint_is_not_mistaken_for_scanned_bytes(self):
+        import project_cost_store as store
+        from unittest.mock import patch
+        p=self.write(self.lines(2000))
+        original=store.fingerprint
+        appended=[]
+        def append_before_fingerprint(path,offset=None):
+            if offset and not appended:
+                with p.open('a',encoding='utf-8') as f:f.write(self.event(3000))
+                appended.append(True)
+            return original(path,offset)
+        with patch.object(store,'fingerprint',append_before_fingerprint):first=self.load([p])
+        self.assertTrue(first['pending'])
+        self.assertEqual(self.total(first),2000)
+        again=self.load([p])
+        self.assertEqual(self.total(again),3000)
+        self.assertFalse(again['pending'])
+
+    def test_unchanged_unfinished_line_waits_without_reparsing_until_append(self):
+        from unittest.mock import patch
+        p=self.write(self.lines(2000)+self.event(3000).rstrip())
+        first=self.load([p])
+        self.assertTrue(first['waiting_tail'])
+        with patch('project_cost_store.seed',side_effect=AssertionError('unchanged partial line')):
+            again=self.load([p])
+        self.assertTrue(again['waiting_tail'])
+        self.assertEqual(self.total(again),2000)
+        with p.open('a',encoding='utf-8') as f:f.write('\n')
+        data=self.load([p])
+        self.assertEqual(self.total(data),3000)
+        self.assertFalse(data['pending'])
+
     def test_periodic_audit_catches_middle_rewrite_even_with_a_growing_tail(self):
         text=self.lines(2000);header,event=text.split('\n',1)
         p=self.write(header+'\n'+' '*6000+'\n'+event+' '*6000+'\n');self.load([p])

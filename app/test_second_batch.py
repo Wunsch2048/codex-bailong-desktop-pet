@@ -21,6 +21,16 @@ APP=journeys.APP
 
 
 class HealthTests(unittest.TestCase):
+    def test_account_recheck_does_not_inherit_the_previous_quota_success(self):
+        h=CapabilityHealth('home',clock=lambda:1000)
+        h.record('quota',sample('available'));h.record('tokens',sample('available'))
+        h.record('quota',sample('unknown','account_changed'))
+        self.assertEqual(h.records['quota']['code'],'account_changed')
+        self.assertIsNone(h.records['quota']['last_success'])
+        self.assertEqual(h.records['tokens']['last_success'],1000)
+        h.record('quota',sample('available'))
+        self.assertEqual(h.records['quota']['last_success'],1000)
+
     def test_failure_keeps_last_success_and_each_capability_is_independent(self):
         now=[1000.];h=CapabilityHealth('home',clock=lambda:now[0]);h.record('tasks',sample('available'))
         now[0]=1002;h.record('read',sample('unavailable','read_schema'));h.record('tasks',sample('degraded','logs_unreadable'))
@@ -45,6 +55,29 @@ class HealthTests(unittest.TestCase):
             p.write_text(json.dumps(dict(type='session_meta',payload=dict(id='a')))+'\n',encoding='utf-8')
             # A rewritten file with equal length is a different fixture/index.
             s=TokenUsageIndex(root/'valid.sqlite',root).poll();self.assertFalse(s.get('unavailable',False));self.assertEqual(s['all_total'],0)
+    def test_scan_and_compaction_cards_use_distinct_progress_and_event_times(self):
+        from connection_widgets import CapabilityPanel
+        from connection_health import success_time,token_health
+        now=time.time();ledger=CapabilityHealth('test',clock=lambda:now)
+        ledger.update(dict(tokens=token_health(dict(scan_pending=True,partial=True,log_files=11,readable_files=3)),
+                           compaction=dict(state='degraded',code='ipc_disconnected',ipc_code='ipc_disconnected',
+                                           pre_at=now-20,post_at=now-10)))
+        panel=CapabilityPanel()
+        try:
+            panel.set_snapshot(ledger.snapshot())
+            state,stamp,detail=panel.labels['tokens']
+            self.assertEqual(state.text(),'扫描中')
+            self.assertEqual(stamp.text(),'尚无成功记录')
+            self.assertIn('3 / 11',detail.text())
+            state,stamp,detail=panel.labels['compaction']
+            self.assertIn('最近检查',stamp.text())
+            self.assertIn('IPC 未连接',detail.text())
+            self.assertIn('PreCompact '+success_time(now-20),detail.text())
+            self.assertIn('PostCompact '+success_time(now-10),detail.text())
+            self.assertIn('等待',detail.text())
+        finally:
+            panel.close();panel.deleteLater()
+
     def test_rollout_health_distinguishes_missing_unknown_and_ready(self):
         with tempfile.TemporaryDirectory() as folder:
             home=Path(folder);tail=RolloutTail(home);tail.poll();self.assertEqual(tail.health['code'],'logs_missing')

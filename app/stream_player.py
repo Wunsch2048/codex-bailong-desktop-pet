@@ -5,6 +5,7 @@ cumulative clock, without adding rounding drift to each 41/42 ms source frame.
 Use perf_counter here: Windows Python 3.11 monotonic is a coarse GetTickCount64.
 Business-state timestamps stay in their existing independent monotonic domain.
 """
+import math
 import queue
 import threading
 import time
@@ -16,24 +17,42 @@ from PySide6.QtGui import QImage,QPixmap
 from loop_cache import DecodedLoopCache
 from decode_runtime import STATS,opened
 
+def unpack_cached(cache,key,frame,index):
+    """Return one verified RGBA frame or let the caller resume at this index."""
+    try:
+        packed,delay,stored=frame
+        if stored!=index or not math.isfinite(delay) or delay<=0:raise ValueError
+        raw=zlib.decompress(packed)
+        if len(raw)!=key[1]*key[1]*4:raise ValueError
+        return raw,delay,index
+    except (zlib.error,ValueError,TypeError,OverflowError):
+        cache.discard_source(key)
+        STATS.add('cache_recoveries')
+        return None
+
 class PreparedSegment:
     """Decode a tail ahead of time; one first frame plus a six-frame queue."""
     def __init__(self,path,size,start,end,autostart=True,cache=None):
         self.path=Path(path);self.size=size;self.start=start;self.end=end;self.ready=threading.Event()
-        self.cache=cache;self.cache_key=(str(self.path),size,self.path.stat().st_mtime_ns,start,end) if cache is not None else None
+        self.cache=cache;self.cache_key=StreamPlayer.cache_key(self.path,size,start,end) if cache is not None else None
         self.stop=threading.Event();self.frames=queue.Queue(6);self.first=None;self.error=None
         self.thread=None
         def decode():
             try:
                 cached=self.cache.get(self.cache_key) if self.cache is not None else None
+                resume=start
                 if cached is not None:
-                    packed,delay,index=cached[0];self.first=(zlib.decompress(packed),delay,index);self.ready.set()
-                    for packed,delay,index in cached[1:]:
-                        if not self.emit((zlib.decompress(packed),delay,index)):return
-                    self.emit((None,0,None));return
+                    for index,entry in enumerate(cached,start):
+                        if self.stop.is_set():return
+                        frame=unpack_cached(self.cache,self.cache_key,entry,index)
+                        if frame is None:break
+                        if index==start:self.first=frame;self.ready.set()
+                        elif not self.emit(frame):return
+                        resume=index+1
+                    if resume>end:self.emit((None,0,None));return
                 opened(Path(path))
                 with Image.open(path) as image:
-                    self.produce(image)
+                    self.produce(image,resume=resume)
             except Exception as error:
                 self.fail(error)
         if autostart:self.thread=STATS.start(decode,'pet-tail-prefetch')
@@ -44,11 +63,12 @@ class PreparedSegment:
         return False
     def fail(self,error):
         self.error=type(error).__name__;self.ready.set();self.emit((None,0,self.error))
-    def produce(self,image,cancel=lambda:False):
+    def produce(self,image,cancel=lambda:False,*,resume=None):
         if not 0<=self.start<=self.end<image.n_frames:raise ValueError('动画帧范围超出素材')
-        collect=self.cache is not None and self.cache.begin(self.cache_key,cancel=self.stop.is_set)
+        if resume is None:resume=self.start
+        collect=resume==self.start and self.cache is not None and self.cache.begin(self.cache_key,cancel=self.stop.is_set)
         packed_frames=[];packed_size=0
-        for i in range(self.start,self.end+1):
+        for i in range(resume,self.end+1):
             if self.stop.is_set() or cancel():return
             image.seek(i);image.load();STATS.add('decoded_frames')
             raw=image.convert('RGBA').resize((self.size,self.size),Image.Resampling.LANCZOS).tobytes()
@@ -73,12 +93,13 @@ class StreamPlayer:
         self._cache_condition=threading.Condition()
         self._cache_job=None
         self._cache_worker=None
+        self._shutdown=False
 
     def _read_cached(self):
         condition=self._cache_condition
         while True:
             with condition:
-                if not condition.wait_for(lambda:self._cache_job is not None,timeout=.75):
+                if not condition.wait_for(lambda:self._shutdown or self._cache_job is not None,timeout=.75) or self._shutdown:
                     self._cache_worker=None
                     return
                 decode=self._cache_job
@@ -102,7 +123,8 @@ class StreamPlayer:
         return QPixmap.fromImage(QImage(raw,size,size,size*4,QImage.Format.Format_RGBA8888).copy())
     @staticmethod
     def cache_key(path,size,start_frame=0,end_frame=None):
-        path=Path(path);return (str(path),size,path.stat().st_mtime_ns,start_frame,end_frame)
+        path=Path(path);stat=path.stat()
+        return (str(path),size,stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns,start_frame,end_frame)
 
     def adopt(self,prepared,continuous=False):
         if not prepared.ready.is_set() or prepared.error or prepared.first is None:raise ValueError('收尾素材尚未准备好')
@@ -123,13 +145,12 @@ class StreamPlayer:
         cached=(cached_frames if cached_frames is not None else self.loop_cache.get(loop_key)) if cache_loop else None
         key=loop_key+(start_frame,)
         if key not in self.first:
-            if cached is not None:
-                packed,delay,_=cached[0];self.first[key]=(zlib.decompress(packed),delay)
-            elif seed is not None:
-                # The tiny prepared first frame survives full-loop eviction;
-                # reopening/late seeking is then confined to the worker.
-                self.first[key]=(zlib.decompress(seed[0]),seed[1])
+            # A prepared first frame survives full-loop eviction.
+            entry=cached[0] if cached else (*seed,start_frame) if seed is not None else None
+            frame=unpack_cached(self.loop_cache,loop_key,entry,start_frame) if entry is not None else None
+            if frame is not None:self.first[key]=frame[:2]
             else:
+                cached=None
                 opened(Path(path))
                 with Image.open(path) as src:
                     count=getattr(src,'n_frames',1)
@@ -154,34 +175,39 @@ class StreamPlayer:
             return False
         def decode():
             try:
+                resume=start_frame+1
                 if cached is not None:
-                    for packed,delay,i in cached[1:]:
+                    for i,entry in enumerate(cached[1:],resume):
                         if stop.is_set():return
-                        if not emit((zlib.decompress(packed),delay,i)):return
-                else:
-                    if stop.is_set():return
-                    collect=cache_loop and self.loop_cache.begin(loop_key,cancel=stop.is_set)
-                    packed_frames=[];packed_size=0
-                    if collect:
-                        packed=zlib.compress(first_raw,1);packed_frames.append((packed,first_delay,start_frame));packed_size=len(packed)
-                        if packed_size>self.loop_cache.entry_limit:
-                            self.loop_cache.skip(loop_key);packed_frames.clear();collect=False
-                    opened(Path(path))
-                    with Image.open(path) as src:
-                        count=getattr(src,'n_frames',1)
-                        for i in range(start_frame+1,min(count,end_frame+1 if end_frame is not None else count)):
-                            if stop.is_set():return
-                            src.seek(i)
-                            STATS.add('decoded_frames')
-                            raw=src.convert('RGBA').resize((size,size),Image.Resampling.LANCZOS).tobytes()
-                            delay=max(.015,float(src.info.get('duration',duration*1000/max(1,count)))/1000)
-                            if collect:
-                                packed=zlib.compress(raw,1);packed_size+=len(packed)
-                                if packed_size>self.loop_cache.entry_limit:
-                                    self.loop_cache.skip(loop_key);packed_frames.clear();collect=False
-                                else:packed_frames.append((packed,delay,i))
-                            if not emit((raw,delay,i)):return
-                    if collect and not stop.is_set():self.loop_cache.put(loop_key,packed_frames,packed_size,cancel=stop.is_set)
+                        frame=unpack_cached(self.loop_cache,loop_key,entry,i)
+                        if frame is None:break
+                        if not emit(frame):return
+                        resume=i+1
+                    else:
+                        emit((None,0,None));return
+                if stop.is_set():return
+                collect=cache_loop and resume==start_frame+1 and self.loop_cache.begin(loop_key,cancel=stop.is_set)
+                packed_frames=[];packed_size=0
+                if collect:
+                    packed=zlib.compress(first_raw,1);packed_frames.append((packed,first_delay,start_frame));packed_size=len(packed)
+                    if packed_size>self.loop_cache.entry_limit:
+                        self.loop_cache.skip(loop_key);packed_frames.clear();collect=False
+                opened(Path(path))
+                with Image.open(path) as src:
+                    count=getattr(src,'n_frames',1)
+                    for i in range(resume,min(count,end_frame+1 if end_frame is not None else count)):
+                        if stop.is_set():return
+                        src.seek(i)
+                        STATS.add('decoded_frames')
+                        raw=src.convert('RGBA').resize((size,size),Image.Resampling.LANCZOS).tobytes()
+                        delay=max(.015,float(src.info.get('duration',duration*1000/max(1,count)))/1000)
+                        if collect:
+                            packed=zlib.compress(raw,1);packed_size+=len(packed)
+                            if packed_size>self.loop_cache.entry_limit:
+                                self.loop_cache.skip(loop_key);packed_frames.clear();collect=False
+                            else:packed_frames.append((packed,delay,i))
+                        if not emit((raw,delay,i)):return
+                if collect and not stop.is_set():self.loop_cache.put(loop_key,packed_frames,packed_size,cancel=stop.is_set)
                 emit((None,0,None))
             except Exception as error:
                 if not stop.is_set():
@@ -209,6 +235,12 @@ class StreamPlayer:
         self.stop.set()
         STATS.add('asynchronous_cancels')
         self.thread=None
+    def shutdown(self):
+        self.close()
+        with self._cache_condition:
+            self._shutdown=True
+            self._cache_job=None
+            self._cache_condition.notify_all()
     def next_delay_ms(self,speed=1,now=None):
         if self.path is None or self.ended:return 16
         now=time.perf_counter() if now is None else now
@@ -216,5 +248,4 @@ class StreamPlayer:
         # Waiting for a slow decoder should not turn into 250 wakeups/sec.
         # Keep the existing 16ms retry ceiling, catch up immediately if ready.
         if remaining<=0:return 16 if self.frames.empty() else 1
-        import math
         return max(1,min(100,math.ceil(remaining*1000)))

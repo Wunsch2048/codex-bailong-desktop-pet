@@ -8,6 +8,28 @@ from video_yield import VideoYield
 APP=QApplication.instance() or QApplication([])
 M=(0,0,1920,1080)
 def frame(**values):return dict(dict(hwnd=700,monitor=M,fullscreen=True,video=True,reason='player'),**values)
+class TopmostCoverTests(unittest.TestCase):
+    def test_ignore_own_shell_invisible_transparent_and_separate_monitor(self):
+        from video_fullscreen import WindowAPI
+        from unittest.mock import Mock
+        api=object.__new__(WindowAPI);api.u=Mock()
+        api.u.GetWindow.side_effect=lambda h,d:h+1 if h<11 else 0
+        api.window_pid=lambda h:os.getpid() if h==2 else 12345678
+        api.presented=lambda h:h!=3
+        api.rect=lambda h:(-300,0,-10,100) if h==4 else M
+        api.u.GetWindowLongPtrW.side_effect=lambda h,index:0 if h==5 else 0x28 if h==6 else 8
+        def name(h,buf,n):
+            buf.value={7:'Shell_TrayWnd',8:'#32768',9:'tooltips_class32',10:'Shell_SecondaryTrayWnd'}.get(h,'TestWindow')
+            return len(buf.value)
+        api.u.GetClassNameW.side_effect=name
+        self.assertEqual(api.topmost_cover(1),(11,12345678))
+        api.u.GetWindow.side_effect=lambda h,d:2 if h==1 else 1
+        self.assertIsNone(api.topmost_cover(1))
+        api.u.GetWindow.reset_mock();api.u.GetWindow.side_effect=lambda h,d:h+1
+        api.presented=lambda h:False
+        self.assertIsNone(api.topmost_cover(1))
+        self.assertEqual(api.u.GetWindow.call_count,64)
+
 class ClassifierTests(unittest.TestCase):
     def test_probe_exception_keeps_known_fullscreen_until_recovery_or_timeout(self):
         g=VideoGate();g.update(frame(),0);g.update(frame(),1)

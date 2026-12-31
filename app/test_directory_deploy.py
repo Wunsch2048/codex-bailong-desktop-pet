@@ -67,6 +67,28 @@ class SourceTests(unittest.TestCase):
         with closing(sqlite3.connect(backup/'tokens.sqlite3')) as copy:self.assertEqual(copy.execute('SELECT value FROM events').fetchone()[0],42)
         self.assertFalse((backup/'runtime.json').exists());self.assertFalse((backup/'updates').exists())
         self.assertTrue(json.loads((backup/'backup.json').read_text())['complete'])
+    def test_local_quota_identity_follows_nicknames_only_when_backed_up(self):
+        from directory_deploy import restore_data
+        data=self.root/'quota-data';data.mkdir()
+        install=self.root/'quota-install';install.mkdir()
+        key=data/'quota-identity.key';names=data/'quota-names.json'
+        earlier=backup_data(data,install,'old')
+        key.write_bytes(b'a'*32)
+        restore_data(data,earlier,install)
+        self.assertEqual(key.read_bytes(),b'a'*32)
+        names.write_text('{"label":"local"}')
+        other=data/'unrelated.key';other.write_bytes(b'unrelated')
+        backup=backup_data(data,install,'previous')
+        self.assertTrue((backup/key.name).is_file())
+        self.assertFalse((backup/other.name).exists())
+        key.write_bytes(b'b'*32);names.write_text('{}')
+        restore_data(data,backup,install)
+        self.assertEqual(key.read_bytes(),b'a'*32)
+        self.assertEqual(names.read_text(),'{"label":"local"}')
+        self.assertEqual(other.read_bytes(),b'unrelated')
+        (backup/key.name).write_bytes(b'z'*32)
+        with self.assertRaises(ValueError):restore_data(data,backup,install)
+        self.assertEqual(key.read_bytes(),b'a'*32)
     def test_broken_build_does_not_stop_current_program(self):
         (self.source/'BailongEnhanced.exe').write_bytes(b'bad')
         with patch('installer.stop_existing') as stop,self.assertRaises(ValueError):deploy_directory(self.source,False,self.root/'install',self.root/'data')

@@ -1,5 +1,5 @@
 """One layering and foreground policy for the pet's native surfaces."""
-import os
+import os,time
 
 from PySide6.QtCore import QEvent, QObject, QTimer, Qt
 from PySide6.QtWidgets import QApplication, QWidget
@@ -15,6 +15,9 @@ class SurfacePolicy(QObject):
             api=WindowAPI()
         self.api=api
         self.timer=QTimer(self);self.timer.setInterval(300);self.timer.timeout.connect(self.poll_focus)
+        self.layer_timer=QTimer(self);self.layer_timer.setInterval(1000)
+        self.layer_timer.timeout.connect(self.check_topmost)
+        self.stopped=False;self.cover=None;self.last_cover=None;self.retry_at=0.;self.retry_delay=0.
         if self.api is not None:QApplication.instance().installEventFilter(self)
 
     def owned(self,widget):
@@ -30,6 +33,7 @@ class SurfacePolicy(QObject):
         return False
 
     def configure(self):
+        if self.stopped:return
         self.sync_layer()
         enabled=self.api is not None and self.pet.settings['codex_focus_only']
         if enabled:
@@ -40,7 +44,9 @@ class SurfacePolicy(QObject):
 
     def sync_layer(self):
         self.queued=False
+        if self.stopped:return
         pet=self.pet;layer=pet.settings['window_layer']
+        self.update_layer_timer()
         force_bottom=self.force_bottom;self.force_bottom=False
         if self.api is None:
             for widget in (pet,pet.bubble):
@@ -62,6 +68,65 @@ class SurfacePolicy(QObject):
                 if not self.api.set_layer(hwnd,layer,previous=='bottom'):continue
             desired[hwnd]=layer
         self.applied=desired
+        self.stack_roots()
+
+    def update_layer_timer(self):
+        pet=self.pet
+        enabled=(not self.stopped and self.api is not None and pet.settings['window_layer']=='top'
+                 and (pet.isVisible() or pet.bubble.isVisible()))
+        if enabled:
+            if not self.layer_timer.isActive():self.layer_timer.start()
+        else:
+            self.layer_timer.stop()
+            self.cover=self.last_cover=None
+            self.retry_at=self.retry_delay=0.
+        return enabled
+
+    def check_topmost(self):
+        """Repair lost flags or sustained external overlap without taking focus."""
+        pet=self.pet;bubble=pet.bubble
+        previous=self.cover;self.cover=None
+        if not self.update_layer_timer() or pet._video_yielded or pet._fullscreen_yielded:return
+        transition=bubble.size_transition
+        if (transition.preparing or transition.running or transition.landing.image is not None
+                or getattr(bubble.report,'_animating',False) or getattr(pet,'dragging',False)
+                or QApplication.activePopupWidget() or QApplication.activeModalWidget()):return
+        # winId() can create a native window. Never call it on a hidden or
+        # unrealised surface, including the character in card-only mode.
+        windows=[]
+        roots=(pet,bubble,bubble.report)
+        for widget in roots:
+            if not widget or not widget.isVisible():continue
+            if widget.isMinimized():return
+            if not widget.testAttribute(Qt.WidgetAttribute.WA_WState_Created):continue
+            hwnd=int(widget.winId())
+            if not self.api.presented(hwnd):return
+            windows.append(hwnd)
+        if not windows:return
+        missing=any(not self.api.topmost(hwnd) for hwnd in windows)
+        if not missing:
+            for hwnd in windows:
+                blocker=self.api.topmost_cover(hwnd)
+                if blocker:
+                    self.cover=(hwnd,blocker)
+                    break
+            if not self.cover or self.cover!=previous:return
+        # A hover tool, menu or handoff surface must stay above its owner.
+        if any(w not in roots and w.isVisible() and self.owned(w) for w in QApplication.topLevelWidgets()):
+            self.cover=None
+            return
+        if missing:
+            self.sync_layer()
+            return
+        now=time.monotonic()
+        # A persistent picture-in-picture window may keep reclaiming topmost.
+        if now<self.retry_at:return
+        if self.last_cover==blocker and now<self.retry_at+60:
+            self.retry_delay=min(60.,self.retry_delay*2)
+        else:self.retry_delay=5.
+        self.last_cover=blocker;self.retry_at=now+self.retry_delay
+        self.cover=None
+        for hwnd in windows:self.api.reassert_topmost(hwnd)
         self.stack_roots()
 
     def stack_roots(self):
@@ -106,7 +171,8 @@ class SurfacePolicy(QObject):
         return False
 
     def shutdown(self):
-        self.timer.stop()
+        self.stopped=True
+        self.timer.stop();self.layer_timer.stop()
         if self.api is not None:QApplication.instance().removeEventFilter(self)
 
 

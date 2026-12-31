@@ -218,4 +218,28 @@ class SegmentTests(unittest.TestCase):
         self.assertEqual(calls.count(self.seam),1)
         self.assertLessEqual(self.p.frames.qsize(),6)
 
+    def test_prewarm_reuses_only_matching_body_and_seam_in_same_memory_budget(self):
+        from decode_runtime import STATS
+        def prewarm(size):
+            self.s.profile=self.profile;self.s.phase='enter'
+            self.s.prewarm(self.p,size)
+            self.assertTrue(self.s.tail.ready.wait(4));self.assertIsNone(self.s.tail.error)
+            self.assertTrue(STATS.drain())
+            keys=list(self.p.loop_cache.entries)
+            self.assertEqual(len(keys),2)
+            self.assertLessEqual(self.p.loop_cache.bytes,self.p.loop_cache.limit)
+            return {key[0]:self.p.loop_cache.entries[key][0] for key in keys}
+        cold=prewarm(16)
+        hits=self.p.loop_cache.hits
+        warm=prewarm(16)
+        self.assertEqual(self.p.loop_cache.hits,hits+2)
+        for key in cold:self.assertIs(warm[key],cold[key])
+        resized=prewarm(32)
+        for key in cold:self.assertIsNot(resized[key],cold[key])
+        old=self.seam.stat()
+        os.utime(self.seam,ns=(old.st_atime_ns,old.st_mtime_ns+1000000000))
+        changed=prewarm(32)
+        self.assertIsNot(changed[str(self.seam)],resized[str(self.seam)])
+        self.assertIs(changed[str(self.source)],resized[str(self.source)])
+
 if __name__=='__main__':unittest.main()

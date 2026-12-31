@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 from PIL import Image
 from PySide6.QtWidgets import QApplication
-from stream_player import StreamPlayer
+from stream_player import StreamPlayer,PreparedSegment
 from loop_cache import DecodedLoopCache
 
 APP=QApplication.instance() or QApplication([])
@@ -34,6 +34,41 @@ class CacheTests(unittest.TestCase):
             again=p.start(self.path,16,cache_loop=True);warm=drain(p)
         self.assertEqual(first.toImage(),again.toImage());self.assertEqual(cold,warm)
         self.assertEqual(p.loop_cache.stats()['hits'],1);self.assertEqual(len(warm),11)
+    def test_bad_first_or_middle_frame_resumes_original_without_duplicates(self):
+        p=self.player
+        first=p.start(self.path,16,cache_loop=True);cold=drain(p)
+        key=p.cache_key(self.path,16)
+        frames=p.loop_cache.get(key)
+        for index,data in ((0,b'broken'),(5,b'broken'),(7,zlib.compress(b'wrong size')),(11,b'broken')):
+            damaged=list(frames);damaged[index]=(data,*frames[index][1:])
+            p.loop_cache.put(key,damaged,sum(len(f[0]) for f in damaged))
+            p.first.clear()
+            again=p.start(self.path,16,cache_loop=True)
+            self.assertEqual(first.toImage(),again.toImage())
+            self.assertEqual(drain(p),cold)
+            self.assertNotEqual(p.loop_cache.get(key),tuple(damaged))
+        p.shutdown()
+    def test_bad_landing_seed_falls_back_to_first_source_frame(self):
+        p=self.player
+        first=p.start(self.path,16,seed=(b'bad',.042))
+        played=drain(p)
+        p.first.clear()
+        original=p.start(self.path,16)
+        self.assertEqual(original.toImage(),first.toImage())
+        self.assertEqual(drain(p),played)
+    def test_broken_prefetched_tail_keeps_first_and_recovers_remainder(self):
+        p=self.player
+        original=PreparedSegment(self.path,16,4,11,cache=p.loop_cache)
+        self.assertTrue(original.ready.wait(2))
+        expected=drain(original)
+        key=original.cache_key;frames=list(p.loop_cache.get(key))
+        frames[3]=(b'bad',*frames[3][1:])
+        p.loop_cache.put(key,frames,sum(len(f[0]) for f in frames))
+        retry=PreparedSegment(self.path,16,4,11,cache=p.loop_cache)
+        self.assertTrue(retry.ready.wait(2))
+        self.assertEqual(retry.first,original.first)
+        self.assertEqual(drain(retry),expected)
+        self.assertIsNone(retry.error)
     def test_cancelled_clip_is_never_cached_as_a_complete_loop(self):
         p=self.player;p.start(self.path,16,cache_loop=True);time.sleep(.03);p.close()
         self.assertEqual(p.loop_cache.stats()['entries'],0)

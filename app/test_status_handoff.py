@@ -85,26 +85,29 @@ class StatusHandoffTests(unittest.TestCase):
             self.assertTrue(icon.timer.isActive())
             self.now+=.4;icon._tick()
             pose=icon.motion.sample(icon._motion_now())
-            self.assertEqual(pose,icon.motion.sample(icon._motion_now(),still=True))
-            self.assertEqual([p.p[0] for p in pose],[(8,2.3),(8,12.45)])
-            self.assertFalse(icon.timer.isActive())
-    def test_hidden_and_new_completion_preserve_static_envelope(self):
+            self.assertEqual(pose.body.ask,1.)
+            self.assertTrue(all(x==8 for s in pose.body.strands for x,y in s.p))
+            self.assertFalse(icon.motion.transitioning(icon._motion_now()))
+            self.assertEqual(icon.timer.interval(),32)
+    def test_hidden_old_completion_breathes_and_new_completion_responds_once(self):
         icon=self.icon;icon.notify_complete(dict(session='a',turn='one'))
         self.b.hide();self.now+=3;self.b.show();APP.processEvents()
-        self.assertFalse(icon.timer.isActive())
+        self.assertEqual(icon.timer.interval(),40)
+        self.assertIsNone(icon.motion._kick)
         pose=icon.motion.sample(icon._motion_now());since=icon.motion.since
         self.assertEqual(icon.motion.state,'done')
         icon.notify_complete(dict(session='b',turn='two'))
-        self.assertFalse(icon.timer.isActive())
+        self.assertEqual(icon.timer.interval(),16)
+        self.assertEqual(icon.motion.sample(icon._motion_now()),pose)
         self.assertEqual(icon.motion.since,since)
         self.now+=1.5;icon._tick()
-        self.assertEqual(icon.motion.sample(icon._motion_now()),pose)
-        self.assertFalse(icon.timer.isActive())
+        self.assertEqual(icon.motion.sample(icon._motion_now()).body.done,1.)
+        self.assertEqual(icon.timer.interval(),40)
         self.assertEqual(icon.visual(),'attention')
         self.assertEqual(icon.unread,[('a','one'),('b','two')])
-    def test_second_completion_during_navigation_keeps_envelope_after_landing(self):
+    def test_second_completion_during_navigation_keeps_pose_after_landing(self):
         icon=self.icon;icon.notify_complete(dict(session='a',turn='one'))
-        self.now+=3;icon._tick();self.assertFalse(icon.timer.isActive())
+        self.now+=3;icon._tick();self.assertEqual(icon.timer.interval(),40)
         pose=icon.motion.sample(icon._motion_now());since=icon.motion.since
         self.b.set_mode('mini');t=self.b.size_transition;t.animation.pause()
         self.assertFalse(icon.isVisible())
@@ -115,10 +118,10 @@ class StatusHandoffTests(unittest.TestCase):
         self.assertEqual(icon.unread,[('a','one'),('b','two')])
         self.assertEqual(icon.motion.sample(icon._motion_now()),pose)
         self.assertEqual(icon.motion.since,since)
-        self.assertFalse(icon.timer.isActive())
+        self.assertEqual(icon.timer.interval(),16)
         self.now+=1.5;icon._tick()
-        self.assertFalse(icon.timer.isActive())
-        self.assertEqual(icon.motion.sample(icon._motion_now()),pose)
+        self.assertEqual(icon.timer.interval(),40)
+        self.assertEqual(icon.motion.sample(icon._motion_now()).body.done,1.)
     def test_fast_input_then_reply_while_covered_uses_only_latest_target(self):
         self.working();icon=self.icon
         source=icon.motion.sample(icon._motion_now())
@@ -133,7 +136,8 @@ class StatusHandoffTests(unittest.TestCase):
         self.assertEqual(icon.motion.sample(icon._motion_now()),source)
         self.assertTrue(icon.timer.isActive())
         self.now+=.3;icon._tick()
-        self.assertEqual([round(p.p[0][1],2) for p in icon.motion.sample(icon._motion_now())],[5.15,10.85])
+        self.assertFalse(icon.motion.transitioning(icon._motion_now()))
+        self.assertTrue(all(0<s.taper<.25 for s in icon.motion.sample(icon._motion_now()).body.strands))
     def test_no_resize_and_cancelled_preparation_release_only_surface_hold(self):
         self.working();icon=self.icon;t=self.b.size_transition
         for end in (t.commit,t.cancel):

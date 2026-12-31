@@ -62,17 +62,17 @@ class QuotaSummary(QWidget):
     def _update_anomaly(self,anomaly):
         self.anomaly=anomaly;expanded=self.expanded
         change=anomaly.get('change',0) if anomaly else 0
-        badge_text=('观察中' if change is None else (f'{change:+.0f}%' if round(change) else '0%')) if anomaly else ''
+        badge_text=(anomaly.get('status','观察中') if change is None else (f'{change:+.0f}%' if round(change) else '0%')) if anomaly else ''
         self.alert_badge.setText(badge_text)
         self.alert_badge.setFixedSize(max(32 if expanded else 38,QFontMetrics(self.alert_badge.font()).horizontalAdvance(badge_text)+(8 if expanded else 10)),15 if expanded else 18)
         self.alert_badge.move(self.alert_rect().topLeft().toPoint())
         reference=bool(anomaly and anomaly.get('kind')=='reference')
-        self.alert_badge.setAccessibleName('周额度观察中，查看额度对比' if change is None else '周额度参考差异，查看额度对比' if reference else '周额度推测总量'+('上涨' if change>0 else '下降')+'提醒，查看额度对比')
+        self.alert_badge.setAccessibleName(f'周额度{badge_text}，查看额度对比' if change is None else '周额度参考差异，查看额度对比' if reference else '周额度推测总量'+('上涨' if change>0 else '下降')+'提醒，查看额度对比')
         description=anomaly['description'] if anomaly else ''
         self.alert_badge.setAccessibleDescription(description);self.alert_badge.setToolTip(description)
         self.alert_badge.setProperty('quotaComparisonTitle','额度参考' if reference else '额度对照')
         self.alert_badge.setProperty('quotaComparisonHint',anomaly.get('hover_note',description) if anomaly else '')
-        self.alert_badge.setProperty('quotaComparisonValue',('观察中' if change is None else f'{change:+.1f}%') if anomaly else None)
+        self.alert_badge.setProperty('quotaComparisonValue',(badge_text if change is None else f'{change:+.1f}%') if anomaly else None)
         self.refresh_theme_colors()
         self.alert_badge.setVisible(bool(anomaly and self.week_index is not None))
         hints=getattr(self.window(),'inline_explanations',None)

@@ -137,6 +137,7 @@ class ModeTests(unittest.TestCase):
             self.assertTrue(island.animation.state().value)
             for ms in (0,60,125,190,250):
                 island.animation.setCurrentTime(ms);self.assertEqual(self.b.geometry(),outer)
+                self.assertEqual(island.text.x()-island.icon.geometry().right()-1,3)
             end=island.text.x()+1+island.text.current_ink.width()
             self.assertAlmostEqual((island.icon.x()+end)/2,island.width()/2,delta=1)
             self.assertFalse(island.animation.state().value)

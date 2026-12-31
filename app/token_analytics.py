@@ -359,7 +359,11 @@ def _scan(index,db,path,stop,key,stat,old,row):
             elif kind=='turn_context':
                 model=model_name(p.get('model')) or model
                 workload.context(condition,p)
-            elif kind=='event_msg' and typ in ('task_started','turn_started'):turn=str(p.get('turn_id') or obj.get('timestamp',''))[:128]
+            elif kind=='event_msg' and typ in ('task_started','turn_started'):
+                turn=str(p.get('turn_id') or obj.get('timestamp',''))[:128]
+                # The next turn can start without a turn_context. A previous
+                # turn's explicit settings are not evidence for the new one.
+                if not turn or condition.get('context_turn')!=turn:condition.update(speed='',effort='')
             stamp=stamp_of(obj)
             if stamp is None:continue
             inherited=condition.get('fork') and stamp<(condition.get('created') or 0)

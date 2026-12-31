@@ -132,6 +132,7 @@ class LargeChatUiTests(unittest.TestCase):
         self.assertFalse(self.chat.session_actions.isVisible())
     def test_service_echo_preserves_motion_and_reverses_without_duplicating_forms(self):
         config=copy.deepcopy(CHAT_DEFAULT);chat=self.chat;chat.chatgpt_models={'demo':'演示模型'}
+        chat._chat_authorization=('demo',None)
         def switch(root,source,model=None):config.update(service=source)
         with patch('chat_window.load_chat_config',return_value=config),patch('chat_window.select_chat_service',side_effect=switch),patch('chatgpt_oauth.ChatGPTAccount.record',return_value={'subject':'demo'}),patch('settings_controls.motion_enabled',return_value=True):
             chat.open_chat_settings();chat.page_motion.clear();APP.processEvents()

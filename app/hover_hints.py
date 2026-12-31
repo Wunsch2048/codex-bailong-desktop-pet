@@ -4,7 +4,7 @@ from popup_motion import POPUP_OPEN,POPUP_CLOSE,POPUP_OPEN_MS,POPUP_CLOSE_MS,POP
 from theme_registry import color as theme_color,palette
 import weakref
 from PySide6.QtCore import Qt,QAbstractAnimation,QObject,QEvent,QPoint,QPointF,QRect,QRectF,QSize,QTimer,QVariantAnimation,QEasingCurve
-from PySide6.QtGui import QColor,QCursor,QFontMetrics,QPainter,QPainterPath,QPen
+from PySide6.QtGui import QColor,QCursor,QFontMetrics,QMouseEvent,QPainter,QPainterPath,QPen
 from PySide6.QtWidgets import QWidget,QToolTip,QApplication
 from typography import ui_font
 from ui_theme import SURFACE,INK,MUTED,BORDER
@@ -239,7 +239,7 @@ def detail_position(host,anchor,size):
 
 
 class DetailHint(HintBubble):
-    def paint_detail(self,painter,value):
+    def paint_detail(self,painter,value,*,caption=False):
         theme=palette()
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
         painter.fillRect(self.rect(),Qt.GlobalColor.transparent)
@@ -249,27 +249,91 @@ class DetailHint(HintBubble):
         self.paint_panel_shell(painter,body)
         painter.setBrush(QColor(theme['panel']));painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRoundedRect(body.adjusted(5,3,-5,-body.height()+28),6,6)
-        title_font=ui_font(13,True);value_font=ui_font(16,True)
+        title_font=ui_font(13,True);value_font=ui_font(12) if caption else ui_font(16,True)
         width=max(0,self.width()-22)
         value_width=min(width,QFontMetrics(value_font).horizontalAdvance(value))
         title_width=max(0,width-value_width-(8 if value_width else 0))
         title=QFontMetrics(title_font).elidedText(self.title,Qt.TextElideMode.ElideRight,title_width)
         painter.setFont(title_font);painter.setPen(QColor(theme['ink']))
         painter.drawText(QRectF(11,6,title_width,21),Qt.AlignmentFlag.AlignVCenter,title)
-        painter.setFont(value_font);painter.setPen(QColor(theme['accentText']))
+        painter.setFont(value_font);painter.setPen(QColor(theme['muted' if caption else 'accentText']))
         painter.drawText(QRectF(11+width-value_width,6,value_width,21),Qt.AlignmentFlag.AlignVCenter|Qt.AlignmentFlag.AlignRight,value)
         painter.setPen(QColor(theme['border']));painter.drawLine(11,30,self.width()-11,30)
         return theme
 
 
+def _context_amount(n):
+    if n is None:return '—'
+    if n<1000:return str(n)
+    if n<1_000_000:return f'{n/1000:.1f}K'
+    return f'{n/1_000_000:.2f}M'
+
+
+def _context_note(value):
+    if value.compacting:return '正在压缩上下文',''
+    if value.used is None:return '等待 Codex 提供上下文用量',''
+    if not value.window:return '暂未取得上下文窗口大小',''
+    if not value.limit:return '暂无法估算自动压缩位置',''
+    if value.used>=value.limit:return '已达到自动压缩参考线',''
+    return '距自动压缩参考线','约 '+_context_amount(value.limit-value.used)
+
+
+def context_description(value):
+    note,gap=_context_note(value)
+    usage=f'已用 {value.used:,} Token' if value.used else ''
+    window=f'窗口 {value.window:,} Token，已用 {value.percent}' if value.fraction is not None else ''
+    return '，'.join(x for x in (usage,window,note+gap) if x)
+
+
 class HeaderHintBubble(DetailHint):
     comparison_value=None
     comparison_size=(DETAIL_WIDTH,DETAIL_MIN_HEIGHT)
+    context_reading=None
 
     def hint_size(self):
-        return super().hint_size() if self.comparison_value is None else self.comparison_size
+        if self.context_reading is not None or self.comparison_value is not None:return self.comparison_size
+        return super().hint_size()
+
+    def paint_context(self,painter):
+        value=self.context_reading
+        theme=self.paint_detail(painter,'上下文占用',caption=True)
+        if not theme:return
+        left=11;right=self.width()-11
+        middle=Qt.AlignmentFlag.AlignVCenter
+        label_color=theme['warningText' if value.near else 'accentText']
+        amount=_context_amount(value.used)
+        painter.setFont(ui_font(18,True));painter.setPen(QColor(theme['ink']))
+        width=QFontMetrics(painter.font()).horizontalAdvance(amount)
+        painter.drawText(QRectF(left,34,width+2,24),middle,amount)
+        painter.setPen(QColor(label_color if value.fraction is not None else theme['muted']))
+        painter.drawText(QRectF(left,34,right-left,24),middle|Qt.AlignmentFlag.AlignRight,value.percent)
+        painter.setFont(ui_font(12));painter.setPen(QColor(theme['muted']))
+        painter.drawText(QRectF(left+width+4,36,right-left-width-4,24),middle,'/ '+_context_amount(value.window))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(theme['track']))
+        bar=QRectF(left,63,right-left,5)
+        painter.drawRoundedRect(bar,2.5,2.5)
+        if value.fraction is not None:
+            painter.setBrush(QColor(theme['warning' if value.near else 'accentText']))
+            fill=QRectF(bar);fill.setWidth(bar.width()*value.fraction)
+            radius=min(2.5,fill.width()/2)
+            painter.drawRoundedRect(fill,radius,radius)
+            if value.limit:
+                marker=bar.left()+bar.width()*value.limit/value.window
+                painter.setBrush(QColor(theme['ink' if value.near else 'warning']))
+                painter.drawRoundedRect(QRectF(marker-1,60,2,11),1,1)
+        note,gap=_context_note(value)
+        rect=QRectF(left,74,right-left,19)
+        painter.setPen(QColor(theme['muted']));painter.drawText(rect,middle,note)
+        painter.setFont(ui_font(12,True));painter.setPen(QColor(label_color))
+        painter.drawText(rect,middle|Qt.AlignmentFlag.AlignRight,gap)
 
     def paintEvent(self,event):
+        if self.context_reading is not None:
+            painter=QPainter(self)
+            try:self.paint_context(painter)
+            finally:painter.end()
+            return
         if self.comparison_value is None:return super().paintEvent(event)
         painter=QPainter(self);theme=self.paint_detail(painter,self.comparison_value)
         if theme is None:return
@@ -296,6 +360,8 @@ class HeaderHints(QObject):
         self.delay.stop();self.leave.stop();self.watch.stop();self.target=None;self.rebuilding=False;self.role=None;self._hold_hover_layout=False;self.popup.dismiss(immediate)
 
     def _hint(self,widget):
+        context=getattr(widget,'context_hint',None)
+        if context:return context[0],context_description(context[1])
         detail=widget.property('quotaComparisonHint')
         if detail:return str(widget.property('quotaComparisonTitle') or '额度对照'),str(detail)
         title=str(widget.property('headerActionHint') or '')[:4]
@@ -354,7 +420,15 @@ class HeaderHints(QObject):
         point=button.mapToGlobal(QPoint());anchor=QRect(point,button.size())
         report=getattr(b,'report',None)
         owner=report if report is not None and report.isVisible() else b
+        context=getattr(button,'context_hint',None)
+        self.popup.context_reading=context[1] if context else None
         self.popup.comparison_value=button.property('quotaComparisonValue')
+        if context:
+            self.popup.comparison_size=detail_size(button,103)
+            target=detail_position(button,anchor,self.popup.comparison_size)
+            self.popup.present(text,detail,anchor,button.screen(),owner=owner,geometry=target)
+            self.watch.start()
+            return
         if self.popup.comparison_value is not None:
             width,_=detail_size(button,DETAIL_MIN_HEIGHT)
             flags=Qt.AlignmentFlag.AlignLeft|Qt.TextFlag.TextWordWrap
@@ -374,9 +448,17 @@ class HeaderHints(QObject):
         # Style/palette/paint storms are irrelevant to hover lifetime. Do not
         # traverse widget ancestry while Qt is polishing or tearing down forms.
         kind=event.type()
+        if kind==QEvent.Type.MouseMove:
+            # At fractional/high DPI a transparent popup can cause Qt to
+            # deliver Leave + MouseMove without Enter on the next button.
+            # Only repair the active handoff. Never inspect ordinary moves.
+            if not self.target or not self.leave.isActive() or self.rebuilding:return False
+            if not isinstance(event,QMouseEvent) or event.buttons():return False
+            kind=QEvent.Type.Enter
         if kind not in (QEvent.Type.Hide,QEvent.Type.Close,QEvent.Type.Move,QEvent.Type.Resize,QEvent.Type.ToolTip,QEvent.Type.Enter,QEvent.Type.Leave,QEvent.Type.MouseButtonPress,QEvent.Type.ParentChange):return False
         from shiboken6 import isValid
         if not isinstance(obj,QWidget) or not isValid(obj):return False
+        if event.type()==QEvent.Type.MouseMove and not obj.rect().contains(event.position().toPoint()):return False
         b=self.parent()
         if b is None or not isValid(b):return False
         if obj is not b and not b.isVisible():return False

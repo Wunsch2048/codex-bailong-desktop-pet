@@ -184,7 +184,7 @@ class DesktopPet(EnhancedPet):
         return checked(self.asset_root,name)
 
     def play(self,item,mode):
-        if self._materials_missing:return False
+        if self._materials_missing or getattr(self,'_codex_closing',False):return False
         if self._visibility_ready and (self._desktop_hidden or not self.settings.get('character_visible',True)):return False
         if self._interactive_action and mode=='variant':mode='click'
         if not self.gate.request(mode,item,force=self._interactive_action or self._manual_action):return False
@@ -198,7 +198,7 @@ class DesktopPet(EnhancedPet):
             path=self.asset_path(item)
             seed=None
             if mode=='landing' and self._landing_seed:
-                key=(str(path),self.frame_size,path.stat().st_mtime_ns)
+                key=StreamPlayer.cache_key(path,self.frame_size)
                 if self._landing_seed[0]==key:seed=self._landing_seed[1]
             if mode=='walk' and movement_profile(item):frame=self.locomotion.begin(self.player,path,self.frame_size,item,self.asset_root)
             else:frame=self.player.start(path,self.frame_size,item.get('durationMs',4000)/1000,cache_loop=mode=='idle',seed=seed)
@@ -463,10 +463,10 @@ class DesktopPet(EnhancedPet):
 
     def prepare_landing(self):
         landing=self.manifest.get('landingAnimation')
-        if not landing:return
+        if not landing or self._codex_closing:return
         try:
             path=self.asset_path(landing)
-            key=(str(path),self.frame_size,path.stat().st_mtime_ns)
+            key=StreamPlayer.cache_key(path,self.frame_size)
         except (OSError,ValueError,KeyError):return
         if self._landing_preparing==key or (self._landing_seed and self._landing_seed[0]==key):return
         self._landing_preparing=key
@@ -664,6 +664,7 @@ class DesktopPet(EnhancedPet):
 
     @measured('ui_activity')
     def on_activity(self,event):
+        if getattr(self,'closing',False):return
         if event.get('kind')=='hidden_sessions':
             from session_read_state import session_id
             excluded={session_id(s) for s in event.get('sessions',[])}
@@ -671,6 +672,7 @@ class DesktopPet(EnhancedPet):
             roster=self.bubble.roster
             for sid in excluded:
                 roster.items.pop(sid,None);roster.names.pop(sid,None)
+                self.bubble.session_contexts.pop(sid,None)
             for entries in (self.reactions.sessions,self.reactions.leases,self.reactions.openings):
                 for key in list(entries):
                     if session_id(key[0] if isinstance(key,tuple) else key) in excluded:entries.pop(key,None)
@@ -685,8 +687,14 @@ class DesktopPet(EnhancedPet):
             self.reactions.confirm(event.get('session',''),event.get('turn',''),event.get('active',False),time.monotonic());return
         if event.get('kind')=='connection_health':
             self.update_connection_health(event.get('capabilities',{}));return
+        if event.get('kind')=='quota_login_changed':
+            self.update_connection_health({'quota':dict(state='unknown',code='account_changed')})
         if event.get('kind')=='conversation_names':
             if self.bubble.roster.update_names(event.get('names',{})):self.bubble.refresh_status()
+            return
+        if event.get('kind')=='session_contexts':
+            hidden=getattr(self,'_hidden_activity_sessions',set())
+            self.bubble.set_session_contexts({sid:v for sid,v in event['readings'].items() if sid not in hidden})
             return
         if event.get('kind')=='read_receipts':
             if self.bubble.status_indicator.acknowledge_seen(event.get('seen',[])):self.bubble.refresh_status()
@@ -720,11 +728,13 @@ class DesktopPet(EnhancedPet):
     def update_connection_health(self,values):
         self.connection_health.update(values);self.connectionHealthChanged.emit(self.connection_health.snapshot())
     def quota_ready(self,windows):
-        super().quota_ready(windows)
+        if self.closing:return
+        if super().quota_ready(windows) is False:return
         known=any(isinstance(w.get('remaining'),(int,float)) for w in windows)
         self.update_connection_health({'quota':dict(state='available' if known else 'degraded',code='ok' if known else 'quota_unknown' if windows else 'no_windows',success_at=time.time())})
     def quota_failed(self,error):
-        super().quota_failed(error)
+        if self.closing:return
+        if super().quota_failed(error) is False:return
         from quota import classify_error
         code=getattr(error,'code',None) or classify_error(str(error)).code
         if str(error) in ('服务器暂未提供额度窗口。','当前账户没有可读取的 Codex 额度。'):code='no_windows'
@@ -956,6 +966,7 @@ class DesktopPet(EnhancedPet):
                                  (target.width(),target.height()),self.devicePixelRatioF())
 
     def sync_decode_size(self):
+        if getattr(self,'_codex_closing',False):return
         self.frame_size=self.desired_decode_size()
         if self.player is not None:
             frame=self.player.resize(self.frame_size)
@@ -1547,7 +1558,7 @@ class DesktopPet(EnhancedPet):
         from typography import LATIN_FAMILY,CHINESE_FAMILY,register_font
         report=self.bubble.report
         report_data=snapshot.get('report') or {}
-        value.update(ui_revision=88,wander_horizontal_only=self.settings['wander_horizontal_only'],wander_corridor='screen_strategy',chinese_font=CHINESE_FAMILY,typography_style="noto_chakra_medium",chat_config_safe_commit=True,chat_response_formats="sse_json",chat_actionable_errors=True,panel_detached=self.settings.get("panel_detached",False),codex_exit_enabled=self.settings.get("codex_exit",False),glide_interval_ms=16,update_download_channel_fallback=True,reset_countdown_format='hours_minutes',read_terminal_turn_acknowledgement=True,reset_countdown_priority=True,customizable_capsule_shortcut=True,capsule_shortcut=self.settings['capsule_action'],codex_startup_supported=True,hourly_token_entry='today_tokens',unified_refresh=True,icon_only_header_actions=True,refresh_icon_style='single_arc',icon_motion_speed=1.0,busy_icon_style='status_ribbon',idle_icon_style='static_diamond',liquid_status_family=False,status_glyph=self.bubble.status_indicator.motion.state,completion_badge=True,status_icon_morph=True,status_waiting_live_flags=True,island_quota_segmented=False,island_quota_style='open_arc',island_quota_numeric_only=True,native_shrink_landing=True,shrink_preserves_chart_progress=True,native_landing_hold_ms=0,cached_chart_layers=True,stable_report_scrollbar=True,animated_deck_tabs=True,incremental_deck_switch=True,prewarmed_transition_landing=True,monotone_container_motion=True,status_updates_preserve_surface=True,capsule_pixel_handoff=True,atomic_transition_handoff=True,clean_report_dismiss=True,stable_disclosure_gutter=True,unified_card_motion=True,report_continuous_shape=True,animated_disclosures=True,week_quota_palette=True,continuous_surface_morph=True,shared_status_glyph=True,apple_island_reference=True,panel_shrink_spring=True,panel_dismiss_spring=True,panel_shrink_ms=440,panel_dismiss_ms=360,lossless_asset_pack=self.material_store.current=='hd',lossless_asset_encoding=True,lightweight_resampling=self.material_store.current=='light',lightweight_maintenance=True,optional_webm_converter=True,shared_version_assets=True,fair_activity_targets=True,persistent_completion_ledger=True,cached_log_discovery=True,chat_incremental_stream=True,installation_ready_receipt=True,semantic_controls=True,labeled_header_actions=False,editor_keyboard_save=True,capability_health=True,connection_path_picker=True,report_scope_groups=True,report_model_filter_explicit=True,settings_draft_merge=True,settings_dirty_fields_only=True,context_menu_root_items=8,tray_recovery_menu=True,editor_returns_to_origin=True,chat_destructive_confirmation=True,quota_query_silent=True,subagent_completion_filter=True,ring_persistent_legend=False,quota_display_layout='labeled_bars',quota_reset_per_window=True,today_tokens_direct_value=True,book_reference_count=27,island_click_opens_normal=True,conversation_name_pointer_feedback=True,context_compaction_tracking=True,conversation_name_navigation=True,codex_live_status_connected=bool(self.activity and self.activity.live_reader and self.activity.live_reader.connected),daily_report_incremental_updates=True,daily_report_chart_start_after_show=True,quota_source_header_visible=False,incremental_status_refresh=True,skip_unchanged_log_reads=True,single_runtime_write=True,read_acknowledgement_history=True,read_acknowledgement_settle_seconds=4,conversation_names_visible=True,completed_conversation_background=False,independent_conversation_scroll=True,operation_status_summary=True,session_read_tracking=True,conversation_status_limit=2,codex_connection_diagnostics=True,portable_codex_discovery=True,island_bubble=True,island_quota_priority=True,bubble_mode=self.bubble.bubble_mode,bubble_auto_compact=self.bubble.auto_compact,island_visible=self.bubble.is_island(),panel_transition_stable_canvas=True,panel_transition_content_blend=True,chart_entry_animation=True,daily_report=True,daily_report_stable_surface=True,token_scan_background=True,token_models=len({r['model'] for r in report_data.get('daily_models',[])}),token_report_hours=len(report_data.get('hours',[])),daily_report_visible=bool(report and report.isVisible()),daily_report_aligned=not report or not report.isVisible() or (report.content_geometry().width()==self.bubble.width() and report.content_geometry().x()==self.bubble.x() and report.content_geometry().bottom()+1==self.bubble.y()-6),ring_center_y=None,daily_report_open=bool(self.bubble.report and self.bubble.report.requested),inline_explanations_only=True,version=VERSION,status_icon_animated=True,status_icon_unread=len(self.bubble.status_indicator.unread),status_icon_acknowledgement=False,status_icon_state=self.bubble.status_indicator.visual(),status_icon_timer=self.bubble.status_indicator.timer.isActive(),panel_transition_no_fade=True,panel_transition_staged_layout=True,panel_transition_ms=480,idle_cache_mb=round(idle_cache['bytes']/1048576,2),idle_cache_limit_mb=idle_cache['limit']/1048576,idle_cache_hits=idle_cache['hits'],integrated_panels=True,panel_page=self.bubble.panel_page,separate_panel_windows=sum(bool(p and p.isWindow()) for p in (self.settings_dialog,self.chat_window)),expanded_details_grouped=True,latin_font=LATIN_FAMILY,latin_font_loaded=register_font(),status_height_transition_ms=300,status_transition_synchronized=True,token_chart_range=self.bubble.token_range,
+        value.update(ui_revision=88,wander_horizontal_only=self.settings['wander_horizontal_only'],wander_corridor='screen_strategy',chinese_font=CHINESE_FAMILY,typography_style="noto_chakra_medium",chat_config_safe_commit=True,chat_response_formats="sse_json",chat_actionable_errors=True,panel_detached=self.settings.get("panel_detached",False),codex_exit_enabled=self.settings.get("codex_exit",False),glide_interval_ms=16,update_download_channel_fallback=True,reset_countdown_format='hours_minutes',read_terminal_turn_acknowledgement=True,reset_countdown_priority=True,customizable_capsule_shortcut=True,capsule_shortcut=self.settings['capsule_action'],codex_startup_supported=True,hourly_token_entry='today_tokens',unified_refresh=True,icon_only_header_actions=True,refresh_icon_style='single_arc',icon_motion_speed=1.0,busy_icon_style='glass_ribbon',idle_icon_style='breathing_orb',liquid_status_family=True,status_glyph=self.bubble.status_indicator.motion.state,status_secondary=self.bubble.status_indicator.motion.secondary,status_signal=self.bubble.status_indicator.motion.alert,completion_badge=True,status_icon_morph=True,status_waiting_live_flags=True,island_quota_segmented=False,island_quota_style='open_arc',island_quota_numeric_only=True,native_shrink_landing=True,shrink_preserves_chart_progress=True,native_landing_hold_ms=0,cached_chart_layers=True,stable_report_scrollbar=True,animated_deck_tabs=True,incremental_deck_switch=True,prewarmed_transition_landing=True,monotone_container_motion=True,status_updates_preserve_surface=True,capsule_pixel_handoff=True,atomic_transition_handoff=True,clean_report_dismiss=True,stable_disclosure_gutter=True,unified_card_motion=True,report_continuous_shape=True,animated_disclosures=True,week_quota_palette=True,continuous_surface_morph=True,shared_status_glyph=True,apple_island_reference=True,panel_shrink_spring=True,panel_dismiss_spring=True,panel_shrink_ms=440,panel_dismiss_ms=360,lossless_asset_pack=self.material_store.current=='hd',lossless_asset_encoding=True,lightweight_resampling=self.material_store.current=='light',lightweight_maintenance=True,optional_webm_converter=True,shared_version_assets=True,fair_activity_targets=True,persistent_completion_ledger=True,cached_log_discovery=True,chat_incremental_stream=True,installation_ready_receipt=True,semantic_controls=True,labeled_header_actions=False,editor_keyboard_save=True,capability_health=True,connection_path_picker=True,report_scope_groups=True,report_model_filter_explicit=True,settings_draft_merge=True,settings_dirty_fields_only=True,context_menu_root_items=8,tray_recovery_menu=True,editor_returns_to_origin=True,chat_destructive_confirmation=True,quota_query_silent=True,subagent_completion_filter=True,ring_persistent_legend=False,quota_display_layout='labeled_bars',quota_reset_per_window=True,today_tokens_direct_value=True,book_reference_count=27,island_click_opens_normal=True,conversation_name_pointer_feedback=True,context_compaction_tracking=True,conversation_name_navigation=True,codex_live_status_connected=bool(self.activity and self.activity.live_reader and self.activity.live_reader.connected),daily_report_incremental_updates=True,daily_report_chart_start_after_show=True,quota_source_header_visible=False,incremental_status_refresh=True,skip_unchanged_log_reads=True,single_runtime_write=True,read_acknowledgement_history=True,read_acknowledgement_settle_seconds=4,conversation_names_visible=True,completed_conversation_background=False,independent_conversation_scroll=True,operation_status_summary=True,session_read_tracking=True,conversation_status_limit=2,codex_connection_diagnostics=True,portable_codex_discovery=True,island_bubble=True,island_quota_priority=True,bubble_mode=self.bubble.bubble_mode,bubble_auto_compact=self.bubble.auto_compact,island_visible=self.bubble.is_island(),panel_transition_stable_canvas=True,panel_transition_content_blend=True,chart_entry_animation=True,daily_report=True,daily_report_stable_surface=True,token_scan_background=True,token_models=len({r['model'] for r in report_data.get('daily_models',[])}),token_report_hours=len(report_data.get('hours',[])),daily_report_visible=bool(report and report.isVisible()),daily_report_aligned=not report or not report.isVisible() or (report.content_geometry().width()==self.bubble.width() and report.content_geometry().x()==self.bubble.x() and report.content_geometry().bottom()+1==self.bubble.y()-6),ring_center_y=None,daily_report_open=bool(self.bubble.report and self.bubble.report.requested),inline_explanations_only=True,version=VERSION,status_icon_animated=True,status_icon_unread=len(self.bubble.status_indicator.unread),status_icon_acknowledgement=False,status_icon_state=self.bubble.status_indicator.visual(),status_icon_timer=self.bubble.status_indicator.timer.isActive(),panel_transition_no_fade=True,panel_transition_staged_layout=True,panel_transition_ms=480,idle_cache_mb=round(idle_cache['bytes']/1048576,2),idle_cache_limit_mb=idle_cache['limit']/1048576,idle_cache_hits=idle_cache['hits'],integrated_panels=True,panel_page=self.bubble.panel_page,separate_panel_windows=sum(bool(p and p.isWindow()) for p in (self.settings_dialog,self.chat_window)),expanded_details_grouped=True,latin_font=LATIN_FAMILY,latin_font_loaded=register_font(),status_height_transition_ms=300,status_transition_synchronized=True,token_chart_range=self.bubble.token_range,
             token_history_days=len(snapshot.get('history_days',{})),token_hour_slots=len(snapshot.get('hours',[])),
             mode=self.mode,action_state=self.gate.state,mouse_through=self.settings['mouse_through'],scale=self.settings['scale'],
             facing=self.walk_direction,decoder_queue=self.player.frames.qsize() if self.player else 0,first_frame_cache=len(self.player.first) if self.player else 0,
@@ -1589,7 +1600,17 @@ class DesktopPet(EnhancedPet):
             self.activity.set_context(self.bubble.roster.pinned,self.recently_visited)
         if self.settings_dialog and self.settings_dialog.isVisible():self.connectionHealthChanged.emit(value['connection_health'])
         atomic_json(path,value)
+    def shutdown_pending(self):
+        if super().shutdown_pending():return True
+        from decode_runtime import STATS
+        video=self.video_yield and self.video_yield.worker
+        if not (STATS.snapshot()['active_workers'] or video and video.is_alive()):return False
+        # Cancelled daemon readers only retain private frame queues. Bound the
+        # grace period in case an external player stalls an OS/COM read.
+        return time.monotonic()<self._reader_deadline
+
     def closeEvent(self,event):
+        if self._codex_closing:return super().closeEvent(event)
         if getattr(self,'_cleanup_job',None):
             self._cleanup_exit_pending=True;event.ignore();return
         if hasattr(self,'materials') and not self.materials.shutdown():
@@ -1610,6 +1631,7 @@ class DesktopPet(EnhancedPet):
             if not self._update_exit_pending:self._update_exit_pending=True;self.updates.idle.connect(self.close)
             event.ignore();return
         self._codex_closing=True;self.codex_timer.stop();self.click_timer.stop();self.last_click=None
+        self._landing_preparing=None
         self.surface_policy.shutdown()
         self.edge_dock.shutdown();self.cancel_pointer();self.sustained.cancel();self.locomotion.cancel();self.codex_navigation.close()
         if self.bubble.report:self.bubble.report.animation.stop();self.bubble.report.hide()
@@ -1617,6 +1639,7 @@ class DesktopPet(EnhancedPet):
         if self.settings_dialog:
             self.settings_dialog.stop_size_preview()
             self.settings_dialog.hide()
-        if self.player:self.player.close()
+        if self.player:self.player.shutdown()
         if self.video_yield:self.video_yield.shutdown()
+        self._reader_deadline=time.monotonic()+3
         super().closeEvent(event)

@@ -43,6 +43,7 @@ class TokenUsageIndex:
         self.catalog=LogCatalog(self.home)
         self._maintenance=None;self._maintenance_result=None
         self._closed_days=None
+        self._quota_prefix={}
         self._scan_queue=deque()
         self._scan_counts=(0,0,0)
 
@@ -117,7 +118,8 @@ class TokenUsageIndex:
         from token_analytics import scan_file
         return scan_file(self,db,path,stop)
 
-    def poll(self,now=None,stop=lambda:False,cycle=None,scan_seconds=.35,calendar_range=None):
+    def poll(self,now=None,stop=lambda:False,cycle=None,scan_seconds=.35,calendar_range=None,
+             account=None,quota_readings=()):
         from performance_metrics import METRICS
         from token_analytics import daily_model_rows
         now=time.time() if now is None else now
@@ -128,10 +130,15 @@ class TokenUsageIndex:
         errors,readable,schema_errors=self._scan_counts if self._scan_queue else (self.catalog.errors,0,0)
         closed_days=self._closed_days
         if closed_days and closed_days[2]!=self._index_signature():closed_days=None
+        quota_prefix=self._quota_prefix if closed_days and closed_days[0]==midnight else {}
         # Publish the cache only after the index transaction commits.
         self._closed_days=None
+        self._quota_prefix={}
         with closing(self.connect()) as db, db:
             self._watch_closed_days(db,midnight)
+            if quota_prefix:
+                from quota_ledger import watch_prefix
+                watch_prefix(db,midnight)
             deadline=time.monotonic()+scan_seconds
             def pause():return stop() or time.monotonic()>=deadline
             while queue and not pause():
@@ -147,10 +154,13 @@ class TokenUsageIndex:
                 except OSError:errors+=1
             pending=bool(queue)
             dirty=db.execute('SELECT changed FROM token_closed_days_changed').fetchone()[0]
+            if dirty:quota_prefix.clear()
             if not closed_days or closed_days[0]!=midnight or dirty:
                 closed_days=(midnight,daily_model_rows(db,None,midnight))
             rows=closed_days[1]+daily_model_rows(db,midnight,now,include_end=True)
-            result=self.snapshot(db,now,errors,rows);result.update(log_files=len(files),readable_files=min(readable,len(files)),format_unknown=bool(schema_errors),scan_pending=pending)
+            result=self.snapshot(db,now,errors,rows)
+            result.update(log_files=len(files),readable_files=min(readable,len(files)),
+                          format_unknown=bool(schema_errors),scan_errors=errors,scan_pending=pending)
             if pending:result['partial']=True
             if self.legacy_import_pending:
                 result['partial']=True
@@ -159,7 +169,10 @@ class TokenUsageIndex:
             if not readable:
                 result['partial']=True
                 if not result.get('history_days'):result['unavailable']=True;result['report']={}
-            if cycle:
+            # Older standalone readers may omit account context. A scoped
+            # index must never fall back to mixed history on the next launch.
+            scoped=account is not None or bool(db.execute('SELECT 1 FROM quota_accounts LIMIT 1').fetchone())
+            if cycle and not scoped:
                 from week_cycle import summarize,usage
                 used,records=usage(db,cycle)
                 result['week_cycle']=summarize(cycle,used,records,
@@ -170,8 +183,21 @@ class TokenUsageIndex:
                 from quota_speed_evidence import backfill
                 self._next_quota_speed_scan=now+120
                 backfill(db,self.home,now,stop,verified=self.__dict__.setdefault('_quota_speed_ranges',{}))
-            result['quota_history']=quota_history_snapshot(db,cycle,now,
-                readable>0 and not result['partial'] and not result.get('unavailable'),progress)
+            complete=readable>0 and not result['partial'] and not result.get('unavailable')
+            if scoped:
+                from quota_ledger import account_snapshot
+                history,week=account_snapshot(db,account or '',cycle,now,complete,progress,
+                                              result['history_days'],quota_readings,
+                                              cache=quota_prefix,midnight=midnight)
+                # Only consult memory here. The optional scan runs after
+                # commit and publication of the current balance and usage.
+                from quota_archive import cached_periods
+                archived=cached_periods(history,now,quota_prefix)
+                if archived:history['recovered']=archived
+                result['quota_history']=history
+                if week is not None:result['week_cycle']=week
+            else:
+                result['quota_history']=quota_history_snapshot(db,cycle,now,complete,progress)
             from project_cost import update as update_projects,snapshot as project_snapshot
             project_progress=update_projects(db,files,stop)
             result['projects']=project_snapshot(db,now,project_progress,files,self.home,calendar_range)
@@ -180,8 +206,14 @@ class TokenUsageIndex:
             result['rates']=rate_snapshot(db,time.time() if now is None else now,rate_progress,include_output=True)
             if result['report']:result['report']['rates']=result['rates']
         self._closed_days=(*closed_days[:2],self._index_signature())
+        self._quota_prefix=quota_prefix if scoped else {}
         self._scan_queue=queue;self._scan_counts=(errors,readable,schema_errors)
         return result
+
+    def archive_step(self,history,stop=lambda:False,now=None):
+        from quota_archive import read_archive
+        return read_archive(self.path,self.home,history,time.time() if now is None else now,
+                            self._quota_prefix,stop)
 
     def _index_signature(self):
         from log_catalog import LogCatalog

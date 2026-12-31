@@ -72,7 +72,7 @@ def subagent_sessions(home,ids):
     except (OSError,sqlite3.Error,ValueError):return set()
 
 
-def attached_conversations(home,ids):
+def attached_conversations(home,ids,*,archived=None):
     """Resolve only explicit desktop attachments, never names or ordinary forks.
 
     A missing parent, unknown schema or cycle is not evidence to hide a chat.
@@ -83,7 +83,10 @@ def attached_conversations(home,ids):
     try:
         with closing(sqlite3.connect((Path(home)/'state_5.sqlite').as_uri()+'?mode=ro',uri=True,timeout=.1)) as db:
             columns={r[1] for r in db.execute('PRAGMA table_info(threads)')}
-            if not {'id','attached_thread_parent_id'}<=columns:return {}
+            if 'id' not in columns:return {}
+            if 'attached_thread_parent_id' not in columns and archived is None:return {}
+            parent_field='attached_thread_parent_id' if 'attached_thread_parent_id' in columns else 'NULL'
+            archive_field='archived' if 'archived' in columns else 'NULL'
             graph={};wanted=set(ids)
             for _ in range(16):
                 missing=sorted(wanted-set(graph))
@@ -91,8 +94,13 @@ def attached_conversations(home,ids):
                 previous_size=len(graph)
                 for start in range(0,len(missing),128):
                     chunk=missing[start:start+128]
-                    rows=db.execute('SELECT id,attached_thread_parent_id FROM threads WHERE id IN ('+','.join('?' for _ in chunk)+')',chunk)
-                    graph.update((session_id(s),session_id(p) if isinstance(p,str) and p.strip() else '') for s,p in rows)
+                    rows=db.execute(f'SELECT id,{parent_field},{archive_field} FROM threads WHERE id IN ('+','.join('?' for _ in chunk)+')',chunk)
+                    for s,p,flag in rows:
+                        key=session_id(s)
+                        graph[key]=session_id(p) if isinstance(p,str) and p.strip() else ''
+                        if archived is not None:
+                            if flag==1:archived.add(key)
+                            elif flag==0:archived.discard(key)
                 if len(graph)==previous_size:break
                 wanted={p for p in graph.values() if p and p not in graph}
                 if not wanted:break
@@ -242,21 +250,45 @@ def terminal_conversations(home,pairs,continuations=None):
     except (OSError,sqlite3.Error,ValueError):return []
 
 
-def active_conversations(home,continuations=None):
+def local_boot_time(home):
+    """Only local rollouts share the host's boot boundary. Unknown is not stale."""
+    if str(home).startswith(('\\\\','//')):return 0
+    try:
+        import psutil
+        boot=int(psutil.boot_time())
+        return boot if 0<boot<=time.time() else 0
+    except (ImportError,OSError,ValueError,OverflowError,RuntimeError):
+        return 0
+
+def before_boot(value,boot):
+    if not boot or type(value) not in (int,float):return False
+    if value>=1_000_000_000_000:value/=1000
+    return 0<value<boot
+
+def active_conversations(home,continuations=None,*,boot=None,deferred=None):
     home=Path(home)
     aliases=continuations or {}
     try:
         with closing(sqlite3.connect((home/'thread_history_1.sqlite').as_uri()+'?mode=ro',uri=True,timeout=.1)) as db:
-            rows=db.execute("SELECT thread_id,turn_id,status,rollout_ordinal FROM thread_turns a WHERE rollout_ordinal=(SELECT MAX(rollout_ordinal) FROM thread_turns b WHERE b.thread_id=a.thread_id)"+("" if aliases else " AND status='inProgress'")).fetchall()
+            fields={r[1] for r in db.execute('PRAGMA table_info(thread_turns)')}
+            started='started_at' if 'started_at' in fields else 'NULL'
+            rows=db.execute(f"SELECT thread_id,turn_id,status,rollout_ordinal,{started} FROM thread_turns a WHERE rollout_ordinal=(SELECT MAX(rollout_ordinal) FROM thread_turns b WHERE b.thread_id=a.thread_id)"+("" if aliases else " AND status='inProgress'")).fetchall()
         with closing(sqlite3.connect((home/'state_5.sqlite').as_uri()+'?mode=ro',uri=True,timeout=.1)) as db:
             eligible={sid:(name or title) for sid,name,title in db.execute("SELECT id,name,title FROM threads WHERE archived=0 AND (agent_path IS NULL OR agent_path='' OR agent_path='/root') AND (COALESCE(name,'')<>'' OR title<>'' OR has_user_event=1)")}
-        candidates=[(source,aliases.get(source,source),turn,status,ordinal) for source,turn,status,ordinal in rows if aliases.get(source,source) in eligible]
+        candidates=[(source,aliases.get(source,source),turn,status,ordinal,stamp) for source,turn,status,ordinal,stamp in rows if aliases.get(source,source) in eligible]
         excluded=non_user_sessions(home,{sid for source,root,*_ in candidates for sid in (source,root)})
         latest={}
-        for source,sid,turn,status,ordinal in candidates:
+        for source,sid,turn,status,ordinal,stamp in candidates:
             if source in excluded or sid in excluded:continue
             rank=(ordinal,source!=sid,source)
-            if sid not in latest or rank>latest[sid][0]:latest[sid]=(rank,turn,status)
-        active=[(sid,turn) for sid,(_,turn,status) in latest.items() if status=='inProgress']
+            if sid not in latest or rank>latest[sid][0]:latest[sid]=(rank,turn,status,stamp)
+        if boot is None:boot=local_boot_time(home)
+        active=[]
+        for sid,(_,turn,status,stamp) in latest.items():
+            if status!='inProgress' or not turn:continue
+            if before_boot(stamp,boot):
+                if deferred is not None:deferred[sid]=(turn,eligible[sid])
+                continue
+            active.append((sid,turn))
         return [dict(kind='status',session=sid,turn=turn,state='working',title=eligible[sid],text='任务正在进行',active=len(active),historical_snapshot=True) for sid,turn in active]
     except (OSError,sqlite3.Error,ValueError):return []

@@ -117,6 +117,38 @@ class ChatAudit(unittest.TestCase):
             chat.connect_account();self.wait_for_job()
         self.assertIn('模型列表暂不可用',chat.status.text())
 
+    def test_changed_chat_authorization_drops_models_and_keeps_unsent_text(self):
+        chat=self.chat;self.config['service']='chatgpt'
+        chat.refresh_service_summary()
+        chat.chatgpt_models={'old':'Previous account only'}
+        chat.input.setPlainText('draft')
+        with patch.object(ChatGPTAccount,'record',return_value={'subject':'other'}):
+            chat.send()
+            self.assertFalse(chat.chatgpt_models)
+            self.assertIn('账号已变更',chat.status.text())
+        self.gpt.assert_not_called()
+        self.assertEqual(chat.input.toPlainText(),'draft')
+
+    def test_account_replaced_while_preparing_never_sends_or_reuses_models(self):
+        chat=self.chat;self.config['service']='chatgpt';chat.refresh_service_summary()
+        with patch.object(chat,'launch_account_job') as launch:
+            chat.input.setPlainText('draft');chat.send()
+            with patch.object(ChatGPTAccount,'record',return_value={'subject':'other'}):
+                launch.call_args.args[1](('mock',{'old':'Previous account only'}),'')
+        self.gpt.assert_not_called()
+        self.assertFalse(chat.busy)
+        self.assertFalse(chat.chatgpt_models)
+        self.assertEqual(chat.input.toPlainText(),'draft')
+
+    def test_account_round_trip_with_different_grant_does_not_send(self):
+        chat=self.chat;self.config['service']='chatgpt';chat.refresh_service_summary()
+        with patch.object(chat,'launch_account_job') as launch:
+            chat.input.setPlainText('draft');chat.send()
+            with patch.object(ChatGPTAccount,'record',return_value={'subject':'mock','access_token':'replacement'}):
+                launch.call_args.args[1](('mock',{'old':'Previous account only'}),'')
+        self.gpt.assert_not_called()
+        self.assertEqual(chat.input.toPlainText(),'draft')
+
     def test_disconnect_does_not_wait_on_ui_or_allow_duplicate_jobs(self):
         chat=self.chat;self.config['service']='chatgpt';chat.open_chat_settings()
         entered=threading.Event();release=threading.Event()

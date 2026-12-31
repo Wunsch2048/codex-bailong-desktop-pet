@@ -34,10 +34,11 @@ def context(windows,evidence,observed,source):
         reset_kind=event.get('kind','') if detected else 'natural',plan=plan)
 
 
-def usage(db,cycle):
+def usage(db,cycle,*,scoped=False):
     """Bounded indexed read; exclude usage after the quota observation."""
+    source='quota_filtered_usage' if scoped else 'usage'
     return db.execute(
-        'SELECT COALESCE(SUM(tokens),0),COUNT(*) FROM usage WHERE stamp>=? AND stamp<=?',
+        f'SELECT COALESCE(SUM(tokens),0),COUNT(*) FROM {source} WHERE stamp>=? AND stamp<=?',
         (cycle['start'],cycle['through'])).fetchone()
 
 

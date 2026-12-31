@@ -89,7 +89,10 @@ def reset_has_priority(snapshot):
 class LocalResetEvidence:
     """Persist live account observations separately from the public-feed worker."""
     def __init__(self,path):
-        self.path=Path(path)
+        self.path=Path(path) if path is not None else None
+        if self.path is None:
+            self.state={}
+            return
         try:
             self.state=json.loads(self.path.read_text(encoding='utf-8'))
             if not isinstance(self.state,dict):raise ValueError()
@@ -135,6 +138,7 @@ class LocalResetEvidence:
                 self.state['reset']=dict(observed=observed,window=window['name'],remaining=value,plan=current['plan'],
                     kind='natural' if rolled else 'extra')
         self.state['window']=current
+        if self.path is None:return
         from desktop_core import atomic_json
         try:atomic_json(self.path,self.state)
         except OSError:pass  # Keep valid in-memory evidence if persistence is unavailable.

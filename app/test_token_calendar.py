@@ -18,6 +18,59 @@ class TokenTests(unittest.TestCase):
         with self.path.open(mode,encoding='utf-8') as f:
             for event in events:f.write(json.dumps(event)+'\n')
     def poll(self):return self.index.poll(self.now)
+    def test_project_slices_match_single_pass_without_disturbing_usage_or_rates(self):
+        from unittest.mock import patch
+        import project_cost
+        for i in range(11):
+            sid=f'cost-{i:02d}'
+            self.path=self.home/'sessions'/f'rollout-{sid}.jsonl'
+            rows=[dict(type='session_meta',payload=dict(id=sid,cwd=f'D:/p{i%3}',model='gpt-6.1-sol')),
+                  dict(type='event_msg',payload=dict(type='task_started',turn_id=sid)),
+                  token(18,100,input_tokens=100,cached_input_tokens=20,output_tokens=0),
+                  token(18,200+i,input_tokens=100,cached_input_tokens=20,output_tokens=100+i),
+                  dict(type='event_msg',payload=dict(type='task_complete',turn_id=sid,duration_ms=20000))]
+            for j,row in enumerate(rows):
+                row['timestamp']=datetime.fromtimestamp(self.now-60*(i+1)+j*10).astimezone().isoformat()
+            self.write(rows)
+        stamp=[0.];seen=[];scan=project_cost.scan
+        def timed(*args):
+            pending=scan(*args)
+            seen.append(args[1]);stamp[0]+=.061
+            return pending
+        with patch('project_cost.scan',timed),patch('project_cost.time.monotonic',lambda:stamp[0]),patch('token_calendar.time.time',return_value=self.now):
+            first=self.index.poll(self.now,scan_seconds=5)
+            progress=first['projects']
+            self.assertTrue(progress['pending'])
+            for _ in range(5):
+                progress=self.index.project_step()
+                if not progress['pending']:break
+            self.assertFalse(progress['pending'])
+            self.assertEqual(len(seen),11)
+            sliced=self.index.project_snapshot(progress)
+        with patch('project_cost.time.monotonic',return_value=stamp[0]):
+            full=self.index.poll(self.now,scan_seconds=5)
+        self.assertEqual(first['all_total'],2255)
+        self.assertTrue(any(first['rates']['today_output']))
+        for key in ('all_total','total','days','rates'):self.assertEqual(first[key],full[key],key)
+        self.assertEqual(len(sliced['ranges']['all']),3)
+        self.assertEqual(sum(r['tokens'] for r in sliced['ranges']['all']),2255)
+        self.assertTrue(all(r['cost']>0 for r in sliced['ranges']['all']))
+        for key in ('ranges','chart_cost'):self.assertEqual(sliced[key],full['projects'][key],key)
+
+    def test_scan_progress_is_distinct_from_unreadable_logs(self):
+        from connection_health import token_health,CapabilityHealth
+        self.write([token(1,100)])
+        waiting=self.index.poll(self.now,scan_seconds=0)
+        self.assertTrue(waiting['partial'])
+        health=CapabilityHealth('test')
+        health.record('tokens',token_health(waiting))
+        value=health.snapshot()['capabilities']['tokens']
+        self.assertEqual((value['code'],value['scanned'],value['total']),('token_scanning',0,1))
+        self.assertIsNone(value['last_success'])
+        self.assertEqual(token_health(self.poll())['code'],'ok')
+        self.assertEqual(token_health(dict(waiting,scan_errors=1,readable_files=1))['code'],'token_partial')
+        self.assertEqual(token_health(dict(waiting,format_unknown=True))['code'],'token_schema')
+        self.assertEqual(token_health(dict(waiting,legacy_migration_pending=True))['code'],'token_migrating')
     def test_cumulative_deltas_not_sum_of_snapshots_or_cached_tokens(self):
         self.write([token(1,120,input_tokens=100,cached_input_tokens=80,output_tokens=20),token(1,120),token(2,250)])
         result=self.poll();self.assertEqual(result['total'],250);self.assertEqual(result['days']['2026-10-01'],120);self.assertEqual(result['days']['2026-10-02'],130)

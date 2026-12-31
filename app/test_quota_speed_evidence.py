@@ -65,4 +65,86 @@ class SpeedEvidenceTests(unittest.TestCase):
         self.assertEqual(profile(self.db,0,30,35)['settings'],{'["sol","fast","medium"]':100})
 
 
+    def _live(self,large=False):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from quota_speed_evidence import backfill
+        from token_analytics import usage_fingerprint
+        tmp=TemporaryDirectory();self.addCleanup(tmp.cleanup)
+        home=Path(tmp.name)
+        path=home/'test.jsonl'
+        stamp=1800000000
+        header=row(stamp,'session_meta',dict(id=THREAD))
+        begin=row(stamp+1,'event_msg',dict(type='task_started',turn_id=TURN))
+        context=row(stamp+1,'turn_context',dict(model='sol',effort='persistent',turn_id=TURN))
+        middle=(b'{"timestamp":"example","ordinal":123,"type":"compacted","payload":{"data":"'+b'a'*16000+b'"}}\n') if large else b''
+        tokens=[];keys=[]
+        for i in [3,5]:
+            usage=dict(total_tokens=i*100)
+            token=row(stamp+i,'event_msg',dict(type='token_count',info=dict(total_token_usage=usage)))
+            key=usage_fingerprint(json.loads(token),usage['total_tokens'],usage)
+            self.db.execute('INSERT INTO usage VALUES (?,?,?,?,?,?,?,?)',(key,stamp+i,THREAD,'sol',100,80,20,1))
+            store(self.db,key,'sol',100,40,{})
+            tokens.append(token);keys.append(key)
+        raw=header+begin+context+tokens[0]+middle+tokens[1]
+        path.write_bytes(raw)
+        self.db.execute("CREATE TABLE files(session TEXT,path TEXT,offset INTEGER,turn TEXT)")
+        self.db.execute("INSERT INTO files VALUES (?,?,?,?)",(THREAD,str(path),len(raw),TURN))
+        logs=sqlite3.connect(home/'logs_2.sqlite');self.addCleanup(logs.close)
+        hist=sqlite3.connect(home/'thread_history_1.sqlite');self.addCleanup(hist.close)
+        logs.execute('CREATE TABLE logs (id INTEGER PRIMARY KEY,target,module_path,thread_id,ts,ts_nanos,feedback_log_body)')
+        hist.execute('CREATE TABLE thread_turns (thread_id,turn_id,started_at,completed_at,status,rollout_byte_offset,rollout_end_byte_offset)')
+        hist.execute("INSERT INTO thread_turns VALUES (?,?,?,NULL,'inProgress',?,NULL)",(THREAD,TURN,stamp+1,len(header)));hist.commit()
+        prefix=f'run{{thread_id={THREAD}}}:inference{{turn_id={TURN}}}: model="sol" auth_mode=Some(Chatgpt) tags_json='
+        def submit(t,tier='standard'):
+            logs.execute("INSERT INTO logs VALUES(NULL,'feedback_tags','codex_core::session::turn',?,?,0,?)",
+                         (THREAD,stamp+t,prefix+json.dumps(dict(service_tier=tier))))
+            logs.commit()
+        submit(2);submit(4)
+        cache={}
+        run=lambda:backfill(self.db,home,stamp+12,verified=cache)
+        return run,keys,stamp,path,hist,submit
+
+    def test_long_turn_uses_only_closed_intervals_and_resumes_past_compaction(self):
+        from unittest.mock import patch
+        run,keys,stamp,path,hist,submit=self._live(large=True)
+        with patch('quota_speed_evidence._RANGE_LIMIT',2048),patch('quota_speed_evidence._PASS_LIMIT',8192):
+            self.assertEqual(run()['newEvidence'],0)
+            for _ in range(3):run()
+        self.assertEqual(self.db.execute("SELECT fingerprint,tier,known_at FROM quota_speed_evidence").fetchall(),
+                         [(keys[0],'standard',stamp+4)])
+        self.assertFalse(profile(self.db,stamp,stamp+3,stamp+3)['complete'])
+        self.assertTrue(profile(self.db,stamp,stamp+3,stamp+4)['complete'])
+        self.assertFalse(profile(self.db,stamp,stamp+6,stamp+6)['complete'])
+        self.assertEqual(run()['rolloutBytes'],0)
+        submit(6)
+        self.assertEqual(run()['newEvidence'],1)
+        self.assertTrue(profile(self.db,stamp,stamp+6,stamp+6)['complete'])
+        self.assertEqual(run()['newEvidence'],0)
+        self.assertEqual(self.db.execute("SELECT SUM(tokens) FROM usage").fetchone()[0],200)
+
+    def test_wrong_live_turn_and_late_conflict_never_supply_speed(self):
+        run,keys,stamp,path,hist,submit=self._live()
+        self.db.execute('UPDATE files SET turn=?',(OTHER,))
+        self.assertEqual(run()['newEvidence'],0)
+        self.db.execute('UPDATE files SET turn=?',(TURN,))
+        self.assertEqual(run()['newEvidence'],1)
+        submit(6,'priority')
+        run()
+        self.assertFalse(profile(self.db,stamp,stamp+3,stamp+7)['complete'])
+        self.assertFalse(self.db.execute("SELECT 1 FROM quota_speed_evidence WHERE tier<>''").fetchone())
+
+    def test_last_sample_waits_for_verified_turn_end(self):
+        run,keys,stamp,path,hist,submit=self._live()
+        self.assertEqual(run()['newEvidence'],1)
+        hist.execute("UPDATE thread_turns SET status='completed',completed_at=?,rollout_end_byte_offset=?",
+                     (stamp+6,path.stat().st_size));hist.commit()
+        self.assertEqual(run()['newEvidence'],0)
+        with path.open('ab') as stream:stream.write(row(stamp+6,'event_msg',dict(type='task_complete',turn_id=TURN)))
+        hist.execute("UPDATE thread_turns SET rollout_end_byte_offset=?",(path.stat().st_size,));hist.commit()
+        self.db.execute("UPDATE files SET offset=?",(path.stat().st_size,))
+        self.assertEqual(run()['newEvidence'],1)
+        self.assertEqual(self.db.execute("SELECT known_at FROM quota_speed_evidence WHERE fingerprint=?",(keys[1],)).fetchone()[0],stamp+7)
+
+
 if __name__=='__main__':unittest.main()

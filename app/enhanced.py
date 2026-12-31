@@ -35,6 +35,7 @@ from PySide6.QtCore import Qt, QThread, Signal, QTimer, QPoint, QRectF, QUrl
 from PySide6.QtGui import QIcon, QPainter, QPixmap, QCursor, QFontDatabase, QDesktopServices, QColor, QPen
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QProgressBar, QLabel
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from local_ipc import LocalServer
 
 from pet import Pet, Bubble, ROOT, QuotaWorker
 from enhanced_core import RolloutTail, motion_step, clean_text, windows_from_limits
@@ -59,15 +60,23 @@ class ActivityThread(QThread):
         super().__init__(parent)
         self.stop=threading.Event()
         self.tail=RolloutTail(home)
+        from session_context import ContextLimits
+        self.context_limits=ContextLimits(self.tail.home)
+        self.last_contexts={}
         from live_rate import LiveOutputRate
         self.output_rate=LiveOutputRate();self.tail.rate_observer=self.output_rate.ingest;self.last_output_rate=None
         from codex_connection import is_wsl_source
         from wsl_codex import state_dir
         self.wsl=is_wsl_source(self.tail.home);self.session_dir=state_dir(STATE_DIR,self.tail.home)
+        from quota_identity import login_stamp
+        self._login_stamp=login_stamp(self.tail.home)
         self.token_index=TokenUsageIndex(STATE_DIR/'token-usage.sqlite3',home);self.last_token_scan=0;self.token_wake=threading.Event();self.token_reader=None
         from live_today import LiveTodayTotal
         self.today_total=LiveTodayTotal(self.token_index.path);self.tail.usage_observer=self.today_total.ingest;self.last_live_today=None
         self.week_cycle=None
+        self.quota_account=''
+        self.quota_epoch=0
+        self.quota_readings=[]
         self.project_range=None
         self.project_wake=threading.Event()
         self.project_progress=None
@@ -77,6 +86,7 @@ class ActivityThread(QThread):
         from session_read_state import ReadAcknowledgements
         self.read_acknowledgements=ReadAcknowledgements()
         self.live_reader=None;self.live_events=queue.SimpleQueue()
+        self.hook_times={}
         self.last_health_scan=-10
         from activity_targets import ActivityTargets
         self.targets=ActivityTargets();self.context_lock=threading.Lock();self.displayed=();self.visited=();self.last_active_scan=-20
@@ -103,6 +113,7 @@ class ActivityThread(QThread):
                     self.stop.wait(1);continue
             if time.monotonic()-self.last_presence_scan>=5:
                 self.last_presence_scan=time.monotonic()
+                self.check_quota_login()
                 if self.presence_reader is None or not self.presence_reader.is_alive():
                     self.presence_reader=threading.Thread(target=self.read_presence,name='BailongCodexPresence',daemon=True);self.presence_reader.start()
             try:
@@ -120,8 +131,17 @@ class ActivityThread(QThread):
                 if history_due:
                     self.last_active_scan=time.monotonic()
                 if history_due and not self.wsl:
-                    seeds=active_conversations(self.tail.home,self.tail.continuations)
+                    deferred={}
+                    seeds=active_conversations(self.tail.home,self.tail.continuations,
+                                               boot=self.tail.reducer.boot,deferred=deferred)
                     aliases={session_id(sid):sid for sid in self.tail.reducer.sessions}
+                    for sid,(turn,title) in deferred.items():
+                        alias=aliases.get(sid,sid)
+                        state=self.tail.reducer.sessions.get(alias)
+                        if state and not state.done and state.turn==turn:
+                            seeds.append(dict(session=sid,turn=turn,title=title))
+                        else:
+                            self.tail.reducer.defer_turn(alias,turn,title)
                     restored=set();statuses=[]
                     for event in seeds:
                         sid=event['session'];key=(sid,event['turn'])
@@ -158,12 +178,20 @@ class ActivityThread(QThread):
                 if live_rate!=self.last_output_rate:
                     self.last_output_rate=live_rate;self.event.emit(dict(kind='live_output_rate',value=live_rate))
                 compaction_health=self.live_reader.health_snapshot()
+                health_due=time.monotonic()-self.last_health_scan>=10
                 if not self.wsl:
                     from compaction_hook import poll as poll_compaction_hooks
+                    ipc_health=compaction_health
                     changes,compaction_health=poll_compaction_hooks(
                         self.tail.home,{sid:self.targets.alias(sid) for sid in live_targets},
-                        self.tail.reducer,compaction_health,ready_sessions=self.live_reader.ready_sessions())
+                        self.tail.reducer,ipc_health,ready_sessions=self.live_reader.ready_sessions(),
+                        observed=self.hook_times,diagnose=health_due)
                     batch.extend(changes)
+                    if health_due:
+                        busy=any((s.hook_compacting or s.compacting) and not s.source_hidden
+                                 for s in self.tail.reducer.sessions.values())
+                        compaction_health=dict(compaction_health,ipc_code=ipc_health.get('code'),
+                                               ipc_at=ipc_health.get('success_at'),compacting=busy,**self.hook_times)
                 if time.monotonic()-self.last_name_scan>=3:
                     self.last_name_scan=time.monotonic()
                     ids=self.targets.choose('names',128);names={} if self.wsl else conversation_names(self.tail.home,ids)
@@ -176,12 +204,13 @@ class ActivityThread(QThread):
                     name=self.conversation_names.get(session_id(event.get('session','')))
                     if name:event['title']=name;event['conversation_name']=name
                     self.event.emit(event)
+                self.publish_contexts()
                 if self.desktop_open is not True:self.read_acknowledgements.first_read.clear()
                 if self.desktop_open is True and time.monotonic()-self.last_read_scan>=2:
                     self.last_read_scan=time.monotonic()
                     seen=self.read_acknowledgements.poll(self.tail.home,pending,continuations=self.tail.continuations)
                     if seen:self.event.emit(dict(kind='read_receipts',seen=seen))
-                if time.monotonic()-self.last_health_scan>=10:
+                if health_due:
                     self.last_health_scan=time.monotonic()
                     from session_read_state import read_tracking_probe
                     read=read_tracking_probe(self.tail.home)
@@ -204,6 +233,11 @@ class ActivityThread(QThread):
         if self.token_reader:self.token_reader.join(4)
         if self.presence_reader:self.presence_reader.join(1)
         if self.live_reader:self.live_reader.join(2)
+    def publish_contexts(self):
+        readings=self.context_limits.snapshot(self.tail.reducer.sessions,self.targets)
+        if readings!=self.last_contexts:
+            self.last_contexts=readings
+            self.event.emit(dict(kind='session_contexts',readings=readings))
     def set_context(self,displayed,visited=()):
         with self.context_lock:self.displayed=tuple(displayed);self.visited=tuple(visited)
     def finish_turn(self,batch,sid,status,turn):
@@ -211,10 +245,25 @@ class ActivityThread(QThread):
         if events:
             self.output_rate.finish(sid,turn,status)
             batch.extend(events)
-    def set_week_cycle(self,cycle):
+    def check_quota_login(self):
+        # Observe file metadata on the existing background cadence. A change
+        # requests a fresh authenticated reading, it never identifies an owner.
+        if self.wsl:return
+        from quota_identity import login_stamp
+        stamp=login_stamp(self.tail.home)
+        if stamp!=self._login_stamp:
+            self._login_stamp=stamp
+            self.event.emit(dict(kind='quota_login_changed'))
+
+    def set_week_cycle(self,cycle,account='',epoch=0):
         with self.context_lock:
-            if self.week_cycle==cycle:return
+            if self.week_cycle==cycle and self.quota_account==account and self.quota_epoch==epoch:return
+            self.quota_account=account
+            self.quota_epoch=epoch
             self.week_cycle=cycle
+            # A quick A -> B -> A switch can finish before the next index
+            # slice. Keep every observed owner until that transaction commits.
+            if cycle:self.quota_readings.append((account,cycle))
         self.token_wake.set()
     def set_project_range(self,bounds,*,refresh=True):
         with self.context_lock:
@@ -269,10 +318,16 @@ class ActivityThread(QThread):
                     return
             with self.context_lock:
                 cycle=self.week_cycle;project_range=self.project_range;self.project_wake.clear()
+                account=getattr(self,'quota_account','')
+                epoch=getattr(self,'quota_epoch',0)
+                readings=tuple(getattr(self,'quota_readings',()))
             options=dict(stop=self.stop.is_set)
+            if hasattr(self,'quota_account'):options.update(account=account,quota_readings=readings)
             if cycle:options['cycle']=cycle
             if project_range:options['calendar_range']=project_range
             snapshot=self.token_index.poll(**options)
+            if readings:
+                with self.context_lock:del self.quota_readings[:len(readings)]
             self._project_progress(snapshot.get('projects'))
             self.today_total.reconcile(snapshot);snapshot['_live_today']=self.today_total.snapshot()
             if snapshot.get('scan_pending') or (snapshot.get('quota_history') or {}).get('pending'):
@@ -280,10 +335,9 @@ class ActivityThread(QThread):
                 # Continue in five seconds without adding a GUI timer or scanner.
                 self.last_token_scan=min(self.last_token_scan,time.monotonic()-25)
             if not self.stop.is_set():
-                terminal={'kind':'token_usage','snapshot':snapshot,'run_id':run}
-                code=('token_schema' if snapshot.get('format_unknown') else 'token_missing') if snapshot.get('unavailable') else 'token_cached' if snapshot.get('readable_files')==0 else 'token_partial' if snapshot.get('partial') else 'ok'
-                state='unavailable' if snapshot.get('unavailable') else 'degraded' if code!='ok' else 'available'
-                health=dict(kind='connection_health',capabilities={'tokens':dict(state=state,code=code,success_at=snapshot.get('checked') if state!='unavailable' else None)})
+                terminal={'kind':'token_usage','snapshot':snapshot,'run_id':run,'quota_epoch':epoch}
+                from connection_health import token_health
+                health=dict(kind='connection_health',capabilities={'tokens':token_health(snapshot)})
         except Exception:
             if not self.stop.is_set():
                 terminal={'kind':'token_usage_error','run_id':run}
@@ -296,6 +350,16 @@ class ActivityThread(QThread):
                 if terminal:self.event.emit(terminal)
                 if health:self.event.emit(health)
                 self.event.emit({'kind':'token_busy','busy':False,'run_id':run})
+        history=(snapshot or {}).get('quota_history') or {}
+        if (terminal and terminal['kind']=='token_usage' and history.get('active')
+                and not history.get('recovered') and hasattr(self.token_index,'archive_step')):
+            def interrupted():
+                return (self.stop.is_set() or self.token_wake.is_set() or self.project_wake.is_set()
+                        or epoch!=self.quota_epoch)
+            try:periods=self.token_index.archive_step(history,interrupted)
+            except Exception:periods=[]  # Optional history must not interrupt rate or cost indexing.
+            if periods and not interrupted():
+                self.event.emit(dict(kind='quota_archive',base=history,recovered=periods,quota_epoch=epoch))
         if snapshot and not snapshot.get('scan_pending') and (snapshot.get('rates') or {}).get('pending'):
             # Share the background index worker. Yield frequently and publish at most once/second.
             deadline=time.monotonic()+3;last_publish=0
@@ -307,7 +371,8 @@ class ActivityThread(QThread):
                     if not rates['pending']:break
                     self.stop.wait(.02)
             except Exception:pass  # The next regular poll retries; never discard usage totals.
-        if snapshot and not snapshot.get('scan_pending') and (snapshot.get('projects') or {}).get('pending'):
+        projects=(snapshot or {}).get('projects') or {}
+        if projects.get('pending') and not projects.get('waiting_tail') and not snapshot.get('scan_pending'):
             from project_cost_drain import drain
             try:
                 drain(lambda:self.token_index.project_step(self.stop.is_set),
@@ -401,7 +466,15 @@ class EnhancedPet(Pet):
         self.sound=self.settings.get('sound',True)
         self._interaction_sound=False
         self.silent_notifier=None
-        self.local_reset_evidence=LocalResetEvidence(self.session_dir/'local-reset-evidence.json')
+        # The old, mixed evidence file is left intact. No prior account is
+        # assumed until the first live response confirms the current identity.
+        self.local_reset_evidence=LocalResetEvidence(None)
+        self.quota_account=''
+        self.quota_epoch=0
+        self._switch_check_at=0.
+        self._quota_signed_out=False
+        self._quota_superseded=False
+        self._confirmed_clocks={}
         self.quota_windows=[]
         self.quota_observed=0
         self.quota_source=''
@@ -478,6 +551,8 @@ class EnhancedPet(Pet):
         if monitor:
             self.activity=ActivityThread(self)
             self.activity.event.connect(self.on_activity)
+            if sys.platform=='win32' and not self.activity.wsl:
+                self.bubble.status_indicator.watch_foreground(self.activity.tail.home,self.activity.stop)
             self.activity.start()
             self.reset_worker=ResetThread(self)
             self.reset_worker.ready.connect(self.on_reset_feed)
@@ -626,26 +701,44 @@ class EnhancedPet(Pet):
         self.say('正在读取 Codex 剩余额度…',3000)
         self.refresh_quota(manual=True)
 
+    def _restart_quota_read(self,run):
+        self._quota_superseded=False
+        self.quota_runs.complete(run)
+        self.refresh_flow.result('quota',run,False)
+        self.refresh_quota()
+
     def quota_ready(self,windows):
+        if self.closing:return
         run=self.quota_runs.active
         self.quota_inflight=False
         self.bubble.set_quota_busy(False)
         self.worker=None
+        if getattr(self,'_quota_superseded',False):
+            self._restart_quota_read(run)
+            return False
         known=any(isinstance(w.get('remaining'),(int,float)) for w in windows)
-        if not known and self.quota_windows:
+        if not known and self.quota_windows and getattr(windows,'account','')==getattr(self,'quota_account',''):
             self.render_quota('接口未提供额度数值 · 下方为上次记录')
         else:self.update_quota(windows,time.time(),'live')
         self.quota_runs.complete(run)
         self.refresh_flow.result('quota',run,known)
 
     def quota_failed(self,error):
+        if self.closing:return
         run=self.quota_runs.active
         self.quota_inflight=False
         self.bubble.set_quota_busy(False)
         self.worker=None
+        if getattr(self,'_quota_superseded',False):
+            self._restart_quota_read(run)
+            return False
         from cli_launch_health import STARTUP_ERRORS
         startup=getattr(error,'code',None) in STARTUP_ERRORS
-        if self.quota_windows:
+        if getattr(error,'code',None) in ('authentication','account_changed','no_windows'):
+            # A confirmed sign-out or a superseded request cannot lend its
+            # previous user's values to the next account, even temporarily.
+            self._clear_quota_login('暂无可用额度，请确认 Codex 登录')
+        elif self.quota_windows:
             self.render_quota('Codex启动失败，点击刷新重试' if startup else '接口暂不可用，下方为上次记录')
         else:
             self.bubble.quota_caption='Codex启动失败，点击刷新重试' if startup else '额度暂不可用，双击可重试'
@@ -655,27 +748,89 @@ class EnhancedPet(Pet):
         self.quota_runs.complete(run)
         self.refresh_flow.result('quota',run,False)
 
+    def _clear_quota_login(self,caption):
+        self._select_quota_account('',invalidate=True)
+        self._quota_signed_out=True
+        self.quota_windows=[]
+        self.quota_source=''
+        self.quota_observed=0
+        self._recent_live_quota=([],0)
+        if self.activity:self.activity.set_week_cycle(None,'',self.quota_epoch)
+        self.render_quota(caption)
+
+    def _select_quota_account(self,key,*,invalidate=False):
+        if key==self.quota_account and not invalidate:return
+        self.quota_account=key
+        self.quota_epoch+=1
+        self.local_reset_evidence=LocalResetEvidence(
+            self.session_dir/f'quota-reset-{key}.json' if key else None)
+        self.bubble.reset_snapshot=self.local_reset_evidence.decorate(self.bubble.reset_snapshot)
+        self.bubble._quota_reset_requested=None
+        # The old card's animation can still write its progress on teardown.
+        # Give the new owner a different cache even if both use the same plan.
+        self.bubble._ring_values={}
+        self.bubble._details_key=None
+        if self.bubble.token_snapshot:
+            snapshot=dict(self.bubble.token_snapshot)
+            snapshot.pop('week_cycle',None)
+            snapshot['quota_history']=dict(cycles=[],pending=True,active=None,accounts=[])
+            self.bubble.token_snapshot=snapshot
+            if self.bubble.report:self.bubble.report.set_snapshot(snapshot)
+
     def update_quota(self,windows,observed,source):
         if source=='session' and observed<self.quota_observed:return
-        if source=='live':self._recent_live_quota=([dict(w) for w in windows],observed)
+        from quota_identity import matches_window,valid_key
+        if source=='live':
+            if observed<getattr(self,'_recent_live_quota',(None,0))[1]:return
+            self._quota_signed_out=False
+            key=getattr(windows,'account','')
+            self._select_quota_account(key if valid_key(key) else '')
+            # The index may not yet have seen both owners. On colliding
+            # clocks only a live read can safely change the displayed balance.
+            if self.quota_account:
+                self._confirmed_clocks={owner:clocks for owner,clocks in self._confirmed_clocks.items()
+                                        if any((w.get('resetsAt') or 0)>observed for w in clocks)}
+                self._confirmed_clocks[self.quota_account]=[dict(w) for w in windows]
+            self._recent_live_quota=([dict(w) for w in windows],observed)
         elif source=='session':
+            if self._quota_signed_out:return
             from quota_history import inherit_live_plan
+            live=getattr(self,'_recent_live_quota',None)
+            if live and live[0]:
+                history=(self.bubble.token_snapshot or {}).get('quota_history') or {}
+                matches=matches_window(windows,live[0])
+                ambiguous=matches and any(owner!=self.quota_account and matches_window(windows,clocks)
+                                          for owner,clocks in self._confirmed_clocks.items())
+                if history.get('conflict') or ambiguous or not matches:
+                    # Session logs carry no verified account ID. Never let a
+                    # delayed session sample switch the tray or send an alert.
+                    if (not history.get('conflict') and not ambiguous and self.activity and not self.quota_inflight
+                            and time.monotonic()>=self._switch_check_at):
+                        self._switch_check_at=time.monotonic()+15
+                        self.refresh_quota()
+                    return
             windows=inherit_live_plan(windows,getattr(self,'_recent_live_quota',None),observed)
-        self.local_reset_evidence.observe(windows,observed,source,self.bubble.reset_snapshot)
+        if self.quota_account:
+            self.local_reset_evidence.observe(windows,observed,source,self.bubble.reset_snapshot)
         if source=='live' and self.activity:
             from week_cycle import context
             cycle=context(windows,self.local_reset_evidence.state,observed,source)
-            self.activity.set_week_cycle(cycle)
+            self.activity.set_week_cycle(cycle,self.quota_account,self.quota_epoch)
         previous_reset=self.bubble.reset_snapshot
         self.bubble.reset_snapshot=self.local_reset_evidence.decorate(previous_reset)
         self.quota_windows=windows
         self.quota_observed=observed
         self.quota_source=source
         self.render_quota(skip_unchanged=source=='session' and previous_reset==self.bubble.reset_snapshot)
+        if not self.quota_account:return
+        self.low_notified={k for k in self.low_notified if not k[2] or k[2]+60>observed}
         for window in windows:
-            key=(window['name'],window.get('resetsAt'))
+            key=(self.quota_account,window['name'],window.get('resetsAt'))
             value=window.get('remaining')
-            if value is not None and value<=15 and key not in self.low_notified:
+            if key[2] and key[2]<=observed:continue
+            warned=any(k[:2]==key[:2] and (k[2]==key[2] or k[2] and key[2] and abs(k[2]-key[2])<=60)
+                       for k in self.low_notified)
+            if value is not None and value<=15 and not warned:
                 self.low_notified.add(key)
                 self.notify('Codex 额度提醒',f"{window['name']}额度仅剩 {value:g}%")
 
@@ -779,6 +934,7 @@ class EnhancedPet(Pet):
         threading.Thread(target=maintain,name='BailongTrayHistory',daemon=True).start()
 
     def on_activity(self,event):
+        if self.closing:return
         kind=event.get('kind')
         if kind=='token_busy':
             active=self.activity.token_runs.active if self.activity else None
@@ -795,6 +951,14 @@ class EnhancedPet(Pet):
                 if isValid(card):card.set_data(event['value'])
         elif kind=='token_usage':
             snapshot=event['snapshot']
+            if event.get('quota_epoch',0)!=getattr(self,'quota_epoch',0):
+                # Retain globally valid usage and cost data, but do not
+                # replace the current account with a poll begun before a switch.
+                snapshot=dict(snapshot)
+                for field in ('week_cycle','quota_history'):
+                    snapshot.pop(field,None)
+                    if field in (self.bubble.token_snapshot or {}):
+                        snapshot[field]=self.bubble.token_snapshot[field]
             prices=getattr(self,'api_prices',None)
             if prices is not None and not snapshot.get('unavailable'):
                 report=snapshot.get('report') or {}
@@ -809,6 +973,14 @@ class EnhancedPet(Pet):
             if not self.bubble.refresh_token_snapshot():self.bubble.redraw();self.position_bubble()
             if self.bubble.report:self.bubble.report.set_snapshot(self.bubble.token_snapshot)
             self.refresh_flow.result('token',event.get('run_id'),not any(event['snapshot'].get(key) for key in ('unavailable','partial')))
+        elif kind=='quota_archive':
+            # Never revive an old result after switching away and back, or
+            # after a newer poll for the same account has replaced the ledger.
+            current=self.bubble.token_snapshot or {}
+            if (event['quota_epoch']==self.quota_epoch and current.get('quota_history') is event['base']):
+                history=dict(event['base'],recovered=event['recovered'])
+                self.bubble.token_snapshot=dict(current,quota_history=history)
+                if self.bubble.report:self.bubble.report.set_snapshot(self.bubble.token_snapshot)
         elif kind=='token_rate':
             if self.bubble.token_snapshot:
                 previous=self.bubble.token_snapshot
@@ -832,6 +1004,12 @@ class EnhancedPet(Pet):
             if not self.bubble.refresh_token_snapshot():self.bubble.redraw()
             if self.bubble.report:self.bubble.report.set_snapshot(self.bubble.token_snapshot)
             self.refresh_flow.result('token',event.get('run_id'),False)
+        elif kind=='quota_login_changed':
+            self._clear_quota_login('登录状态已变更，正在重新读取额度')
+            if self.quota_inflight:
+                self._quota_superseded=True
+                if self.worker:self.worker.cancel.set()
+            else:self.refresh_quota()
         elif kind=='quota':self.update_quota(event['windows'],event['observed'],'session')
         elif kind=='status':
             self.bubble.status_indicator.observe(event)
@@ -882,6 +1060,7 @@ class EnhancedPet(Pet):
             self.render_quota()
 
     def on_reset_feed(self,snapshot,alerts,fresh):
+        if self.closing:return
         snapshot=self.local_reset_evidence.decorate(snapshot)
         if locally_reset(snapshot):alerts=[a for a in alerts if a.get('kind')!='scheduled']
         self.bubble.reset_snapshot=snapshot
@@ -898,6 +1077,7 @@ class EnhancedPet(Pet):
             if any(a['kind']=='confirmed' for a in alerts):self.refresh_quota()
 
     def on_reset_feed_error(self):
+        if self.closing:return
         self.bubble.reset_feed_error=True
         self.bubble.redraw()
         self.position_bubble()
@@ -1063,26 +1243,90 @@ class EnhancedPet(Pet):
     def record_state(self):
         save_json(STATE_DIR/'runtime.json',self.runtime_state())
 
+    def shutdown_pending(self):
+        # A QThread must never be destroyed while running. Keep references
+        # even when the result slot clears self.worker before run() returns.
+        for worker in self._closing_workers:
+            try:
+                if worker.isRunning():return True
+            except RuntimeError:
+                pass  # The finished signal already scheduled deleteLater.
+        return False
+
+    def _finish_when_stopped(self):
+        if self.shutdown_pending():return
+        self._exit_timer.stop()
+        self.close()
+
     def closeEvent(self,event):
-        self.closing=True
-        self.save_settings()
-        for timer in (self.motion_timer,self.status_timer,self.quota_timer,self.diagnostic_timer,self.refresh_timeout,self.tick):timer.stop()
-        if self.activity:
-            self.activity.stop.set()
-            self.activity.wait(5000)
-        if self.reset_worker:
-            self.reset_worker.stop.set()
-            self.reset_worker.wake.set()
-            self.reset_worker.wait(12000)
-        if self.worker and self.worker.isRunning():
-            self.worker.cancel.set()
-            self.worker.wait(4000)
+        if not self.closing:
+            self.closing=True
+            self.save_settings()
+            for timer in (self.motion_timer,self.status_timer,self.quota_timer,self.diagnostic_timer,self.refresh_timeout,self.tick):timer.stop()
+            # A result can clear self.worker just before its thread exits.
+            workers=list(self.findChildren(QThread))
+            for worker in (self.activity,self.reset_worker,self.worker):
+                if worker is not None and worker not in workers:workers.append(worker)
+            self._closing_workers=tuple(workers)
+            if self.activity:self.activity.stop.set()
+            if self.reset_worker:
+                self.reset_worker.stop.set()
+                self.reset_worker.wake.set()
+            if self.worker:self.worker.cancel.set()
+            self._exit_timer=QTimer(self)
+            self._exit_timer.setInterval(30)
+            self._exit_timer.timeout.connect(self._finish_when_stopped)
+        if self.shutdown_pending():
+            event.ignore()
+            if not self._exit_timer.isActive():
+                self._exit_timer.start()
+                self.bubble.hide();self.hide()
+            return
+        self._exit_timer.stop()
+        if getattr(self,'_exit_finished',False):
+            event.accept()
+            return
+        self._exit_finished=True
         self.tray_hover.close();self.tray.hide()
         if self.silent_notifier:self.silent_notifier.close()
         self.bubble.close()
         event.accept()
         QApplication.quit()
 
+
+def bind_local_commands(server,pet):
+    """Keep local sockets only while connected, even for empty disconnects."""
+    from PySide6.QtNetwork import QLocalSocket
+    connections=set()
+    def incoming():
+        peer=server.nextPendingConnection()
+        if peer is None:return
+        # Give the accepted socket a single owner. Under rapid Windows
+        # reconnects, retaining both server parenting and the Python peer
+        # can invalidate the wrapper while the next handler is being wired.
+        peer.setParent(None)
+        connections.add(peer)
+        def release():
+            if peer in connections:
+                connections.discard(peer)
+                peer.deleteLater()
+        def receive():
+            if peer not in connections:return
+            command=bytes(peer.readAll())
+            try:
+                if not command or pet.closing:return
+                if command==b'quit':pet.close()
+                elif command==b'settings':pet.open_settings()
+                elif command!=b'ping':pet.recover()
+            finally:
+                peer.disconnectFromServer()
+        peer.disconnected.connect(release)
+        peer.readyRead.connect(receive)
+        if peer.bytesAvailable():receive()
+        if peer in connections and peer.state()==QLocalSocket.LocalSocketState.UnconnectedState:
+            release()
+    server.newConnection.connect(incoming)
+    return connections
 
 def main():
     from process_launch import configure_frozen_qt
@@ -1194,25 +1438,11 @@ def main():
         socket.flush();socket.waitForBytesWritten(300);return 0
     if '--quit' in sys.argv:return 0
     QLocalServer.removeServer(server_name)
-    server=QLocalServer()
+    server=LocalServer()
     if not server.listen(server_name):return 1
     from desktop import DesktopPet
     pet=DesktopPet(monitor=not any(arg in sys.argv for arg in ('--preview','--smoke-test')))
-    connections=[]
-    def incoming():
-        peer=server.nextPendingConnection();connections.append(peer)
-        def receive():
-            command=bytes(peer.readAll())
-            if command==b'quit':pet.close()
-            elif command==b'settings':pet.open_settings()
-            elif command==b'ping':pass
-            else:pet.recover()
-            peer.disconnectFromServer()
-            if peer in connections:connections.remove(peer)
-        peer.readyRead.connect(receive)
-        if peer.bytesAvailable():receive()
-        peer.disconnected.connect(peer.deleteLater)
-    server.newConnection.connect(incoming)
+    connections=bind_local_commands(server,pet)
     if hasattr(pet,'apply_surface_visibility'):pet.apply_surface_visibility()
     else:pet.show()
     if sys.platform=='win32' and pet.isVisible():ctypes.windll.user32.ShowWindow(int(pet.winId()),4)

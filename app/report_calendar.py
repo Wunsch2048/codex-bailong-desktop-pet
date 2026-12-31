@@ -147,7 +147,7 @@ class ReportCalendar(QWidget):
         column.addLayout(top)
         self.page_title=caption(title,18,True);column.addWidget(self.page_title)
         self.range=caption('',13 if self.natural else 14,True);self.range.setFixedHeight(24);column.addWidget(self.range)
-        self.switch=ChoiceCombo();self.switch.setFixedHeight(24);self.switch.setMinimumHeight(24);self.switch.setAccessibleName('选择重置日的额度周期')
+        self.switch=ChoiceCombo();self.switch.setFixedHeight(24);self.switch.setMinimumHeight(24);self.switch.setAccessibleName('选择当天的额度周期')
         self.switch.currentIndexChanged.connect(self._switch);column.addWidget(self.switch)
         self.note=caption()
         if self.natural:self.note.setWordWrap(True);self.note.setMinimumHeight(16)
@@ -198,7 +198,10 @@ class ReportCalendar(QWidget):
         self.available_periods={date_bounds(self.period,day)[0] for day in self.available}
         self.quota_zone=QTimeZone.systemTimeZone() if self.natural else None
         self.coverage={key:quota_days(c,self.quota_zone) for key,c in self.cycles.items()}
-        self.reset_days={moment.date() for c in cycles for moment in quota_span(c,self.quota_zone)}
+        # A recovered span only records when this account was observed. Its
+        # first and last samples need not be real or scheduled resets.
+        self.reset_days={moment.date() for c in cycles if not c.get('recovered')
+                         for moment in quota_span(c,self.quota_zone)}
         self.cycle_order={key:index for index,key in enumerate(self.cycles)}
         self.shared=()
         self.current=(next((key for key,c in self.cycles.items() if not c.get('closed')),next(iter(self.cycles),None)) if self.natural else
@@ -259,11 +262,15 @@ class ReportCalendar(QWidget):
             self.range.setText(quota_text(cycle,self.quota_zone))
             has_reset=(cycle.get('reset_at') or 0)>cycle['start']
             state='已结束' if cycle.get('closed') else '进行中，预计重置' if has_reset else '进行中，尚无重置时间'
+            if cycle.get('recovered'):state='历史补录，按记录时段显示'
             start,end=quota_bounds(cycle)
             first_zone=quota_zone_name(quota_local_time(start,self.quota_zone))
             last_zone=quota_zone_name(quota_local_time(end,self.quota_zone)) if has_reset or cycle.get('closed') else first_zone
             zones=first_zone if first_zone==last_zone else f'{first_zone} → {last_zone}'
-            self.note.setText(('重置日有两轮，请选择时间' if overlap else state)+f' / {zones}')
+            if overlap:
+                state=('同日有多段，请选择时间' if any(self.cycles[k].get('recovered') for k in self.shared)
+                       else '重置日有两轮，请选择时间')
+            self.note.setText(state+f' / {zones}')
         else:
             bounds=date_bounds(self.period,self.selected)
             self.range.setText(period_text(self.period,bounds,cost=self.kind=='projects',full=True))
@@ -307,7 +314,9 @@ class ReportCalendar(QWidget):
                 marker=day in self.reset_days
                 self.add_cell(day,str(daynum),row,col,marker,selected,enabled=bool(keys),band=bool(active),
                               first=col==0 or day in (first,cursor),last=col==6 or day in (last,month_end),
-                              circle=selected and marker,future=day>self.cutoff,alternate=bool(keys and self.cycle_order[active]%2),shared=len(keys)>1)
+                              circle=selected and (marker or (self.cycles[active].get('recovered',False) and day in (first,last))),
+                              future=day>self.cutoff,
+                              alternate=bool(keys and self.cycle_order[active]%2),shared=len(keys)>1)
             else:
                 start,_=date_bounds(self.period,day);selected=self.selected==start
                 enabled=start in self.available_periods

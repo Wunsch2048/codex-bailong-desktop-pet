@@ -1,4 +1,4 @@
-"""Persistent 16px task indicator. Animate only this widget while visible."""
+"""One fixed header slot. Visual activity and actionable reminders are independent."""
 import time
 import json
 from collections import deque
@@ -11,12 +11,19 @@ from PySide6.QtWidgets import QWidget
 from status_ribbon import RibbonMotion,paint_ribbon
 
 ACTIVE={'thinking','working','responding'}
+WORK_ORDER=('think','work','reply','other')
+
+
+def phase(state,display=''):
+    if state=='working' and display=='正在等待其他聊天':return 'other'
+    return {'thinking':'think','responding':'reply'}.get(state,'work')
 
 class StatusIndicator(QWidget):
     changed=Signal()
+    focusResult=Signal(int,str)
     def __init__(self,parent=None,clock=None):
         super().__init__(parent)
-        self.setObjectName('codex_status_indicator');self.setFixedSize(16,16)
+        self.setObjectName('codex_status_indicator');self.setFixedSize(22,22)
         self.clock=clock or time.monotonic
         self.state='idle';self.active=0;self.waiting=0;self.completed=False
         self.busy_since=self.clock();self.completed_at=None;self.seen=deque(maxlen=64)
@@ -26,6 +33,9 @@ class StatusIndicator(QWidget):
         self._hidden_at=self.clock();self._motion_offset=0.;self._motion_holds={'hidden'}
         self.motion=RibbonMotion(self._motion_now())
         self.roster=None;self.waiting_reason='';self.collaborating=False
+        self._phase_session='';self._just_finished=''
+        self.focus_watch=None;self._focus_version=0;self._targets=();self._focused=''
+        self.focusResult.connect(self._receive_focus,Qt.ConnectionType.QueuedConnection)
         self._tick_at=None;self._paint_at=None
         # Retain ~19 seconds at the fast cadence, spanning the 10-second
         # runtime snapshot interval so a periodic pause cannot fall between samples.
@@ -110,6 +120,8 @@ class StatusIndicator(QWidget):
         if event.get('user_message') and event.get('session'):self.acknowledge(event['session'])
         was_busy=self.is_busy()
         self.state=event.get('state','idle')
+        self._phase_session=session_id(event.get('session') or '')
+        self._just_finished=''
         self.waiting_reason=event.get('waiting_reason','') if self.state=='waiting' else ''
         self.collaborating=self.state=='working' and event.get('display')=='正在等待其他聊天'
         count=event.get('active',0)
@@ -151,12 +163,20 @@ class StatusIndicator(QWidget):
         self.acknowledged_at=None
         # The monitor emits the aggregate status immediately after completion.
         # Retain other running tasks, then reconcile with that status event.
+        if any(v['session']==key[0] for v in self._sessions({'waiting'})):
+            self.waiting=max(0,self.waiting-1)
         self.active=max(0,self.active-1)
-        self.state='working' if self.active else 'complete'
+        self.waiting=min(self.active,self.waiting)
+        self.state='waiting' if self.active and self.active==self.waiting else 'working' if self.active else 'complete'
+        self._phase_session=''
+        self._just_finished=key[0]
         # The receipt precedes the roster write on the desktop path. Avoid
         # inserting a synthetic "work" frame before the next aggregate event.
         self.collaborating=False
-        if self.active==1:
+        if self.state=='waiting':
+            pending=[v for v in self._sessions({'waiting'}) if v['session']!=key[0]]
+            self.waiting_reason=pending[0].get('waiting_reason','') if pending else ''
+        elif self.active==1:
             left=[v for v in self._sessions(ACTIVE) if v['session']!=key[0]]
             if len(left)==1:
                 self.state=left[0]['state']
@@ -164,7 +184,7 @@ class StatusIndicator(QWidget):
                 self.waiting_reason=left[0].get('waiting_reason','')
         self.completed=True;self.completed_at=self.clock()
         self._save()
-        self._sync();self.update();return True
+        self._sync(completion=True);self.update();return True
 
     def _sessions(self,states):
         if self.roster is None:return []
@@ -175,43 +195,90 @@ class StatusIndicator(QWidget):
         if self.state=='waiting':reasons.add(self.waiting_reason)
         return '待你确认' if reasons=={'approval'} else '待你输入' if reasons=={'input'} else '待你操作'
 
+    def watch_foreground(self,home,stop):
+        from status_focus import FocusWatch
+        # Initialise comtypes on the application thread, then give UI Automation
+        # its own MTA on the worker. Absence of UIA leaves priority deterministic.
+        try:
+            import comtypes
+        except (ImportError,OSError):
+            return
+        self.focus_watch=FocusWatch(home,stop,self.focusResult.emit)
+        self._sync()
+
+    def _watch(self,targets):
+        if 'surface' in self._motion_holds:
+            return
+        if self._motion_holds or not self.isVisible():targets=()
+        if targets!=self._targets:
+            self._targets=targets
+            if self._focused not in targets:self._focused=''
+        if self.focus_watch is not None:
+            self._focus_version=self.focus_watch.track(targets)
+
+    def _receive_focus(self,version,sid):
+        if version!=self._focus_version or (sid and sid not in self._targets):return
+        if sid!=self._focused:
+            self._focused=sid
+            self._sync()
+            self.update()
+
+    def _work_phases(self):
+        # Use the roster's live text, never the transient "已等待聊天" label.
+        n=max(0,int(self.active)-max(int(self.waiting),int(self.state=='waiting')))
+        if self.state in ACTIVE:n=max(1,n)
+        if not n:return {}
+        rows=[v for v in self._sessions(ACTIVE) if v['session']!=self._just_finished
+              and v['session'] not in self.excluded_sessions]
+        rows.sort(key=lambda v:v.get('updated',0),reverse=True)
+        phases={v['session']:phase(v['state'],v.get('text')) for v in rows[:n]}
+        if self.state in ACTIVE and (self._phase_session or not phases):
+            key='other' if self.collaborating else phase(self.state)
+            phases={self._phase_session:key,**{s:k for s,k in phases.items() if s!=self._phase_session}}
+            phases=dict(list(phases.items())[:n])
+        if not phases:phases['']='work'
+        return phases
+
+    def _roles(self,watch=False):
+        phases=self._work_phases()
+        if watch:
+            choices=tuple(sorted(s for s in phases if s)) if len(set(phases.values()))>1 else ()
+            self._watch(choices if len(choices)>1 else ())
+        alert=('ask' if self.state=='waiting' or self.waiting else
+               'offline' if self.state=='offline' else 'pause' if self.state=='interrupted' else '')
+        if not phases:return alert or ('done' if self.unread else 'idle'),'',''
+        order=sorted(phases.values(),key=WORK_ORDER.index)
+        main=phases.get(self._focused,order[0]) if self._focused else order[0]
+        order.remove(main)
+        other=next((k for k in order if k!=main),order[0] if order else '')
+        return main,other,alert or ('done' if self.unread else '')
+
     def glyph_key(self):
-        # The most recent event can be a *different* session finishing.
-        # The aggregate counts are authoritative. A held short label such as
-        # "已等待聊天" is never evidence of a present wait or a user prompt.
+        # Existing title, task count, accessibility and capsule still expose
+        # an actionable request even when work is the main animation.
         if self.state=='waiting' or self.waiting>0:return 'ask'
-        if self.is_busy():
-            active=self._sessions(ACTIVE)
-            if self.active>1:
-                if len(active)==self.active and all(v['text']=='正在等待其他聊天' for v in active):return 'other'
-                return 'work'
-            state=self.state
-            if state not in ACTIVE and len(active)==1:
-                state=active[0]['state']
-                if active[0]['text']=='正在等待其他聊天':return 'other'
-            elif state=='working' and self.collaborating:return 'other'
-            return {'thinking':'think','responding':'reply'}.get(state,'work')
-        if self.state=='offline':return 'offline'
-        if self.state=='interrupted':return 'pause'
-        return 'done' if self.unread else 'idle'
+        return self._roles()[0]
 
     def visual(self,now=None):
         return {'ask':'waiting','done':'attention','offline':'warning','pause':'paused',
                 'idle':'idle'}.get(self.glyph_key(),'busy')
 
-    def _sync(self):
-        key=self.glyph_key()
+    def _sync(self,completion=False):
+        main,secondary,alert=self._roles(watch=True)
+        key='ask' if alert=='ask' else main
         from settings_controls import motion_enabled
-        self.motion.set_state(key,self._motion_now(),animate=motion_enabled() and
-                              (self.isVisible() or 'surface' in self._motion_holds))
+        self.motion.set_state(main,self._motion_now(),secondary=secondary,alert=alert,completion=completion,
+                              animate=motion_enabled() and (self.isVisible() or 'surface' in self._motion_holds))
         request=self.request_text() if key=='ask' else ''
-        signature=(key,request,self.state,self.active,self.waiting,len(self.unread))
+        signature=(key,main,secondary,alert,request,self.state,self.active,self.waiting,len(self.unread))
         if signature==self._last_signature:
             self._sync_timer();return
         labels={'done':'任务已完成','work':'正在执行任务','think':'正在思考','reply':'正在回复',
                 'ask':request,'other':'等待其他会话，无需你操作','pause':'任务已中断',
                 'offline':'未连接或监听异常','idle':'待命'}
-        text='Codex '+labels[key]
+        text='Codex '+labels[main]
+        if secondary and secondary!=main:text+='\n其他会话'+labels[secondary]
+        if alert and alert!='done':text+='\n'+labels[alert]
         if self.unread:text+=f'\n{len(self.unread)} 条完成提醒待查看'
         self.setToolTip(text);self.setAccessibleName(text.replace('\n','，'))
         self._sync_timer()
@@ -220,7 +287,10 @@ class StatusIndicator(QWidget):
     def _sync_timer(self):
         from settings_controls import motion_enabled
         running=motion_enabled() and self.isVisible() and not self._motion_holds and self.motion.moving(self._motion_now())
-        if running and not self.timer.isActive():self.timer.start()
+        if running:
+            interval=self.motion.interval(self._motion_now())
+            if self.timer.interval()!=interval:self.timer.setInterval(interval)
+            if not self.timer.isActive():self.timer.start()
         elif not running:
             self.timer.stop();self._tick_at=None;self._paint_at=None
 
@@ -238,6 +308,7 @@ class StatusIndicator(QWidget):
     def freeze_motion(self,reason='surface'):
         if not self._motion_holds:self._hidden_at=self.clock()
         self._motion_holds.add(reason);self.timer.stop()
+        if reason=='hidden' and 'surface' not in self._motion_holds:self._watch(())
         self._tick_at=None;self._paint_at=None
 
     def resume_motion(self,reason='surface'):
@@ -278,6 +349,7 @@ class StatusIndicator(QWidget):
         if self._paint_at is not None and animating:self._paint_gaps.append((started-self._paint_at)*1000)
         self._paint_at=started if animating else None
         p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.scale(self.width()/16,self.height()/16)
         from settings_controls import motion_enabled
         pose=self.motion.sample(self._motion_now(),still=not motion_enabled())
         paint_ribbon(p,pose,island=self.island)

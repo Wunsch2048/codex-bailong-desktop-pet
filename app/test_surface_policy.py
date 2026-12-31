@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QPoint,QRect,Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication,QWidget
 
 import test_interaction_batch as fixture
 from desktop_core import normalized, surface_settings
@@ -39,6 +40,95 @@ class SurfaceSettingsTests(unittest.TestCase):
         pet._video_yielded=True
         SurfacePolicy.stack_roots(policy)
         policy.api.stack_topmost_below.assert_not_called()
+
+
+class TopmostMonitorTests(unittest.TestCase):
+    def setUp(self):
+        from surface_policy import SurfacePolicy
+        self.pet=p=QWidget()
+        self.card=b=QWidget()
+        b.report=None;b.panel_page='status'
+        b.size_transition=SimpleNamespace(preparing=False,running=False,landing=SimpleNamespace(image=None))
+        p.bubble=b;p.settings=dict(window_layer='top',codex_focus_only=False)
+        p._video_yielded=p._fullscreen_yielded=False
+        p.set_focus_hidden=Mock()
+        self.api=Mock()
+        self.api.presented.return_value=True;self.api.topmost.return_value=True
+        self.api.topmost_cover.return_value=None
+        self.guard=SurfacePolicy(p,self.api)
+        p.show();b.show();self.guard.configure()
+        QApplication.processEvents()
+        self.api.reset_mock()
+    def tearDown(self):
+        self.guard.shutdown()
+        for w in (self.card,self.pet):w.close();w.deleteLater()
+        QApplication.processEvents()
+
+    def test_idle_uses_independent_timer_and_makes_no_order_writes(self):
+        g=self.guard
+        self.assertTrue(g.layer_timer.isActive())
+        self.assertFalse(g.timer.isActive())
+        for _ in range(5):g.check_topmost()
+        self.api.set_layer.assert_not_called()
+        self.api.reassert_topmost.assert_not_called()
+        self.api.stack_topmost_below.assert_not_called()
+        self.pet.hide();self.card.hide();QApplication.processEvents()
+        self.assertFalse(g.layer_timer.isActive())
+        self.card.show();QApplication.processEvents()
+        self.assertTrue(g.layer_timer.isActive())
+        g.shutdown();g.sync_layer()
+        self.assertFalse(g.layer_timer.isActive())
+
+    def test_two_matching_hits_repair_order_and_back_off(self):
+        g=self.guard;api=self.api
+        with patch('surface_policy.time.monotonic',return_value=10) as clock:
+            for value in ((10,20),(11,20),None,(10,20)):
+                api.topmost_cover.return_value=value;g.check_topmost()
+            api.reassert_topmost.assert_not_called()
+            g.check_topmost()
+            self.assertEqual([call.args[0] for call in api.reassert_topmost.call_args_list],
+                             [int(self.pet.winId()),int(self.card.winId())])
+            api.stack_topmost_below.assert_called_once()
+            api.reset_mock()
+            clock.return_value=12
+            g.check_topmost();g.check_topmost()
+            api.reassert_topmost.assert_not_called()
+            clock.return_value=16
+            g.check_topmost()
+            self.assertEqual(api.reassert_topmost.call_count,2)
+            self.assertEqual(g.retry_at,26)
+
+    def test_visible_card_alone_lost_flag_and_fullscreen_yield(self):
+        self.pet.hide();QApplication.processEvents()
+        self.api.reset_mock();self.api.topmost.return_value=False
+        for flag in ('_video_yielded','_fullscreen_yielded'):
+            setattr(self.pet,flag,True);self.guard.check_topmost();setattr(self.pet,flag,False)
+        self.card.size_transition.running=True
+        self.guard.check_topmost()
+        self.card.size_transition.running=False
+        with patch.object(QApplication,'activePopupWidget',return_value=self.card):
+            self.guard.check_topmost()
+        self.api.presented.return_value=False;self.guard.check_topmost()
+        self.api.set_layer.assert_not_called()
+        self.api.presented.return_value=True
+        self.guard.check_topmost()
+        self.api.set_layer.assert_called_once_with(int(self.card.winId()),'top',False)
+        self.api.reassert_topmost.assert_not_called()
+
+    def test_disabling_topmost_and_own_popups_block_recovery(self):
+        self.api.topmost_cover.return_value=(10,20)
+        popup=QWidget(self.card,Qt.WindowType.Tool)
+        popup.show();QApplication.processEvents()
+        self.guard.check_topmost();self.guard.check_topmost()
+        self.api.reassert_topmost.assert_not_called()
+        popup.close()
+        for layer in ('normal','bottom'):
+            self.pet.settings['window_layer']=layer;self.guard.configure()
+            self.assertFalse(self.guard.layer_timer.isActive())
+            self.api.reset_mock()
+            self.guard.check_topmost();self.guard.check_topmost()
+            self.api.reassert_topmost.assert_not_called()
+            self.api.topmost_cover.assert_not_called()
 
 
 class SurfaceUiTests(unittest.TestCase):
@@ -164,8 +254,14 @@ class SurfaceUiTests(unittest.TestCase):
         self.assertEqual(timer.interval(),16)
         self.assertTrue(timer.isActive())
         with patch.object(p,'preview_surface_sizes') as preview:
-            self.assertTrue(p.close())
+            p.close()
             self.assertFalse(timer.isActive())
+            # Reader shutdown may finish on the next GUI turn. A pending
+            # preview must be cancelled immediately, including during drain.
+            for _ in range(100):
+                if getattr(p,'_exit_finished',False):break
+                QTest.qWait(40)
+            self.assertTrue(p._exit_finished)
             QTest.qWait(40)
             preview.assert_not_called()
 

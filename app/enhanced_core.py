@@ -9,7 +9,8 @@ from dataclasses import dataclass,field
 from datetime import datetime
 from pathlib import Path
 from status_reactions import tool_activity
-from session_read_state import session_id,is_subagent_metadata,rollout_alias
+from session_context import SessionContext
+from session_read_state import session_id,is_subagent_metadata,rollout_alias,local_boot_time,before_boot
 
 
 def clean_text(text, limit=180):
@@ -30,11 +31,16 @@ def content_text(content):
     return clean_text(' '.join(c.get('text', '') for c in content if isinstance(c, dict)))
 
 
-def safe_time(value):
+def event_time(value):
     try:
         return datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp()
-    except (ValueError, TypeError):
-        return time.time()
+    except (ValueError, TypeError, OSError, OverflowError):
+        return None
+
+
+def safe_time(value):
+    stamp=event_time(value)
+    return time.time() if stamp is None else stamp
 
 
 TOOL_OPERATIONS={
@@ -218,15 +224,26 @@ class Session:
     runtime_turn: str = ''
     historical_only: bool = False
     turn_is_fallback: bool = False
+    unconfirmed_turn: str = ''
+    context: SessionContext = field(default_factory=SessionContext)
 
     @property
     def source_hidden(self):return self.source_subagent or bool(self.attached_parent)
 
 
 class ActivityReducer:
-    def __init__(self):
+    def __init__(self,boot=0):
         self.sessions = {}
         self.last_quota = None
+        self.boot = boot
+
+    def defer_turn(self,sid,turn,title=None):
+        """Retain an exact IPC lookup candidate without a task, pin or reminder."""
+        if not turn:return
+        s=self.sessions.setdefault(sid,Session())
+        if s.source_hidden or not s.done or turn in (s.closed_turn,s.completed_turn,s.turn):return
+        s.unconfirmed_turn=turn
+        if title:s.title=title
 
     def _status(self,sid,s,activity='commentary',user_message=False,turn_started=False):
         waiting=s.waiting_reason if not s.done else ''
@@ -250,13 +267,17 @@ class ActivityReducer:
 
     def runtime_events(self,sid,active,turn):
         s=self.sessions.get(sid)
+        if s and s.done and turn and turn==s.unconfirmed_turn and active is True and not s.source_hidden:
+            # A matching live snapshot can confirm work started on another host.
+            s.unconfirmed_turn=''
+            self.restore_active(sid,dict(turn=turn,title=s.title))
         if not s or s.source_hidden or s.done or not turn or s.turn!=turn or not isinstance(active,bool):return []
         return self.set_runtime(sid,active,turn)+[dict(kind='animation_lifecycle',session=sid,turn=turn,active=active)]
 
     def restore_active(self,sid,event):
         turn=event['turn']
         state=self.sessions.get(sid)
-        if state and (state.source_hidden or turn in (state.closed_turn,state.completed_turn)):
+        if state and (state.source_hidden or turn in (state.closed_turn,state.completed_turn,state.unconfirmed_turn)):
             return None
         if state and state.turn==turn:
             if state.done:return None
@@ -265,6 +286,7 @@ class ActivityReducer:
             if state and not state.done and state.turn and not state.historical_only:return None
             state=state or self.sessions.setdefault(sid,Session())
             state.title=event['title'];state.turn=turn;state.turn_is_fallback=False
+            state.unconfirmed_turn=''
             state.done=False;state.historical_only=True;state.state='working'
             state.message=state.display='任务正在进行'
             state.compacting=False;state.hook_compacting=False;state.waiting_reason='';state.calls.clear();state.image_items.clear()
@@ -273,6 +295,9 @@ class ActivityReducer:
 
     def terminate(self,sid,status,turn):
         s=self.sessions.get(sid)
+        if s and s.done and turn and turn==s.unconfirmed_turn and status in ('completed','failed','interrupted'):
+            s.unconfirmed_turn='';s.closed_turn=turn
+            return []
         if not s or s.source_hidden or s.done or not turn or s.turn!=turn or status not in ('completed','failed','interrupted'):return []
         s.done=True;s.closed_turn=turn;s.compacting=False;s.hook_compacting=False;s.waiting_reason=''
         silent=status=='completed' and s.historical_only
@@ -306,17 +331,19 @@ class ActivityReducer:
         if not value and s.done and turn and s.compaction_turn and turn not in (s.compaction_turn,s.turn):return []
         if turn and not s.turn and not s.done:s.turn=turn
         s.compaction_turn=turn if value else ''
+        if value:s.context.invalidate()
         s.compacting=bool(value)
         return [self._status(sid,s)]
 
-    def apply(self, sid, obj, historical=False):
+    def apply(self, sid, obj, historical=False, *, archived=False):
         s = self.sessions.setdefault(sid, Session())
         s.updated=time.monotonic()
         kind = obj.get('type')
         p = obj.get('payload') or {}
         if not isinstance(p, dict):
             return []
-        stamp = safe_time(obj.get('timestamp'))
+        observed=event_time(obj.get('timestamp'))
+        stamp=time.time() if observed is None else observed
         events = []
         if kind == 'session_meta':
             # A child rollout can contain the parent's inherited session_meta.
@@ -339,7 +366,33 @@ class ActivityReducer:
         typ = p.get('type')
         explicit_turn=str(p.get('turn_id') or '')
         started=kind=='event_msg' and typ in ('task_started','turn_started')
+        # Context readings have no task side effects. Keep them available for
+        # a restored unread row even when this historical turn stays closed.
+        if started or not explicit_turn or not s.turn or s.turn_is_fallback or explicit_turn==s.turn:
+            s.context.observe(kind,p,observed)
         outcome=terminal_status(p) if kind=='event_msg' else None
+        if historical and (archived or before_boot(observed,self.boot)):
+            # Keep provenance and quota above. A settings write, refreshed
+            # mtime or archive move cannot prove that a historic task is live.
+            if not archived and kind=='event_msg' and (started or typ in ('item_started','item_completed')):
+                self.defer_turn(sid,explicit_turn)
+            if outcome and s.unconfirmed_turn and explicit_turn in ('',s.unconfirmed_turn):
+                s.closed_turn=s.unconfirmed_turn;s.unconfirmed_turn=''
+            return events
+        if s.unconfirmed_turn and s.done and outcome and explicit_turn in ('',s.unconfirmed_turn):
+            s.closed_turn=s.unconfirmed_turn;s.unconfirmed_turn=''
+            return events
+        if s.unconfirmed_turn and s.done and not started:
+            # A missing timestamp must not turn a replay into fresh evidence.
+            if historical and observed is None:return events
+            item=p.get('item')
+            valid_item=(kind=='event_msg' and typ in ('item_started','item_completed')
+                        and explicit_turn==s.unconfirmed_turn and isinstance(item,dict) and item_operations(item))
+            valid_response=(kind=='response_item' and typ in ('reasoning','function_call','custom_tool_call')
+                            and explicit_turn in ('',s.unconfirmed_turn))
+            if valid_item or valid_response:
+                s.turn=s.unconfirmed_turn;s.unconfirmed_turn='';s.done=False;s.historical_only=historical
+                s.runtime_turn='';s.runtime_active=None;s.turn_is_fallback=False
         if (kind=='event_msg' and explicit_turn and s.turn and not s.turn_is_fallback and explicit_turn!=s.turn
             and (outcome or typ in ('item_started','item_completed','error','stream_error'))):
             return events
@@ -364,6 +417,7 @@ class ActivityReducer:
             changed=self._end_compaction(s,stamp)
         elif kind == 'event_msg' and typ in ('task_started', 'turn_started'):
             s.compacting=False;s.hook_compacting=False;s.waiting_reason=''
+            s.unconfirmed_turn=''
             s.compaction_turn=''
             s.runtime_active=None;s.runtime_turn=''
             s.turn = explicit_turn or str(stamp)
@@ -505,14 +559,14 @@ class RolloutTail:
     """Discovery is bounded separately from append reads of all known active tasks."""
     def __init__(self, home=None):
         from log_catalog import LogCatalog
-        self.home=__import__('codex_connection').data_home(home);self.reducer=ActivityReducer()
+        self.home=__import__('codex_connection').data_home(home);self.reducer=ActivityReducer(local_boot_time(self.home))
         self.catalog=LogCatalog(self.home);self.files={};self.last_scan=0;self.seeded=False
         self.health=dict(state='unknown',code='starting');self.pins=set();self.generation=None
         self.discovered=set();self.file_ids={};self.queue=[];self.by_id={}
         self.dormant={};self.dormant_queue=deque()
         self.continuations={}
         self.rate_observer=None;self.usage_observer=None
-        self.attached={};self._identity_checked=set();self._identity_scan=-1e9;self._hidden=set();self._rollout_aliases=set()
+        self.attached={};self.archived=set();self._identity_checked=set();self._identity_scan=-1e9;self._hidden=set();self._rollout_aliases=set()
     def set_pins(self,ids):self.pins={session_id(s) for s in ids}
     def _check_dormant(self):
         """Rotate bounded size probes; only reopen an older rollout on growth."""
@@ -568,7 +622,8 @@ class RolloutTail:
         identities.update(session_id(self.file_ids[p]) for p,new in self.queue[:32])
         if now-self._identity_scan>=5 or identities-self._identity_checked:
             from session_read_state import attached_conversations
-            self.attached.update(attached_conversations(self.home,identities))
+            self.archived.intersection_update(identities)
+            self.attached.update(attached_conversations(self.home,identities,archived=self.archived))
             self._identity_checked=identities;self._identity_scan=now
         for alias,s in self.reducer.sessions.items():s.attached_parent=self.attached.get(session_id(alias),'')
         active={session_id(sid) for sid,s in self.reducer.sessions.items() if not s.source_hidden and (not s.done or s.compacting)}
@@ -629,6 +684,7 @@ class RolloutTail:
             canonical=session_id(sid)
             if canonical!=sid and canonical in self.reducer.sessions and sid not in self.reducer.sessions:
                 self.reducer.sessions[sid]=self.reducer.sessions.pop(canonical)
+            archived=canonical in self.archived or self.home/'archived_sessions' in path.parents
             for line in lines:
                 try:obj=json.loads(line)
                 except (ValueError,UnicodeError):continue
@@ -640,7 +696,7 @@ class RolloutTail:
                 if self.rate_observer and obj.get('type')=='event_msg' and isinstance(obj.get('payload'),dict):
                     if not self.reducer.sessions[sid].attached_parent:
                         self.rate_observer(sid,obj['payload'],safe_time(obj.get('timestamp')),historical=historical)
-                events.extend(self.reducer.apply(sid,obj,historical=historical))
+                events.extend(self.reducer.apply(sid,obj,historical=historical,archived=archived))
             if state['offset']>=size:state['history']=False;state['discovery_cutoff']=None
         # Keep 32 recently used files plus every active/unread/displayed one.
         active={session_id(sid) for sid,s in self.reducer.sessions.items() if not s.source_hidden and (not s.done or s.compacting)}

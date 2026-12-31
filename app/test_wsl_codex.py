@@ -215,8 +215,15 @@ class WslPlatformGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as saved,patch('codex_connection.sys.platform','linux'),\
              patch('codex_connection.saved_paths',return_value=dict(source='windows',home=saved)),patch.dict(os.environ,{'CODEX_HOME':'$BAILONG_OLD_WSL_HOME','BAILONG_OLD_WSL_HOME':unc}):
             os.environ.pop('BAILONG_CODEX_HOME',None)
-            # Off macOS the first non-empty source still wins and is resolved exactly as before.
-            self.assertEqual(connection.data_home(),Path(os.path.expandvars('$BAILONG_OLD_WSL_HOME')).expanduser().resolve())
+            # Mocking sys.platform does not turn a WindowsPath into a POSIX path.
+            # Resolving the UNC fixture on Windows would access a real WSL share.
+            if os.name=='nt':
+                resolved=Path(saved)/'resolved'
+                with patch.object(Path,'resolve',autospec=True,return_value=resolved) as resolve:
+                    self.assertEqual(connection.data_home(),resolved)
+                    resolve.assert_called_once_with(Path(unc).expanduser())
+            else:
+                self.assertEqual(connection.data_home(),Path(unc).expanduser().resolve())
     def test_windows_still_uses_a_wsl_codex_home(self):
         unc=wsl.unc('Ubuntu','/home/alice/.codex')
         with tempfile.TemporaryDirectory() as saved,patch('codex_connection.sys.platform','win32'),patch('codex_connection.user_environment',return_value=''),\

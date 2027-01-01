@@ -135,19 +135,28 @@ def rate_paths(points,known):
     return solid,missing
 
 class ChartBubble(HintBubble):
+    BASE_WIDTH=254
+    VALUE_LEFT=72
     def __init__(self):super().__init__();self.record=None
     def hint_size(self):
         cost_height=23 if (self.record or {}).get('costs') else 0
         if self.record and 'rows' in self.record:
             groups=self.groups()
-            return 254,69+cost_height+sum(23*len(rows)+8 for rows in groups)
+            return self.BASE_WIDTH,69+cost_height+sum(23*len(rows)+8 for rows in groups)
         record=self.record or {}
         extra=((record.get('rate_item') or {}).get('first_token_ms') is not None)
-        return 254,127+17*(len(inspection_notes(record))+extra)+cost_height
+        return self.BASE_WIDTH,127+17*(len(inspection_notes(record))+extra)+cost_height
     def groups(self):
         rows=self.record['rows'][1:]
         count=self.record.get('model_count',0)
-        return [group for group in (rows[:count],rows[count:]) if group]
+        details=[]
+        for label,value,swatch in rows[count:]:
+            first,sep,last=value.partition(' – ')
+            if sep and QFontMetrics(ui_font(12,True)).horizontalAdvance(value)>self.BASE_WIDTH-13-self.VALUE_LEFT:
+                # The two endpoints of a dated interval must remain readable.
+                details.extend(((label,first,swatch),('至',last,None)))
+            else:details.append((label,value,swatch))
+        return [group for group in (rows[:count],details) if group]
     def inspect(self,record,anchor,host):
         self.record=record;owner=host.window()
         placement=(anchor,host.screen().availableGeometry(),self.hint_size(),owner,bool(owner.windowFlags()&Qt.WindowType.WindowStaysOnTopHint))
@@ -160,6 +169,8 @@ class ChartBubble(HintBubble):
         self.update()
         if 'rows' in record:
             costs=record.get('costs',{})
+            if record.get('header_note'):
+                self.setAccessibleName(record['label']+'，'+record['header_note'])
             self.setAccessibleDescription('；'.join(f'{name} {value}'+(f'，成本 {costs[name]}' if name in costs else '')
                                                    for name,value,_ in record['rows']))
             return
@@ -185,6 +196,12 @@ class ChartBubble(HintBubble):
         p.setFont(ui_font(12,True));p.setPen(QColor(theme['ink']))
         costs=self.record.get('costs',{})
         p.drawText(QRectF(11,5,self.width()-22,19),Qt.AlignmentFlag.AlignVCenter,self.record['label'])
+        if self.record.get('header_note'):
+            left=19+p.fontMetrics().horizontalAdvance(self.record['label'])
+            space=max(0,self.width()-11-left)
+            p.setFont(ui_font(11));p.setPen(QColor(theme['muted']))
+            text=p.fontMetrics().elidedText(self.record['header_note'],Qt.TextElideMode.ElideRight,space)
+            p.drawText(QRectF(left,5,space,19),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,text)
         def paint_row(label,value,swatch,y,primary=False):
             if primary:
                 p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(theme['panel']))
@@ -198,7 +215,7 @@ class ChartBubble(HintBubble):
             p.setFont(ui_font(17 if primary else 12,True))
             p.setPen(QColor(theme['accentText'] if primary else theme['ink']))
             metrics=p.fontMetrics()
-            value=metrics.elidedText(value,Qt.TextElideMode.ElideMiddle,max(0,right-72))
+            value=metrics.elidedText(value,Qt.TextElideMode.ElideMiddle,max(0,right-self.VALUE_LEFT))
             value_width=metrics.horizontalAdvance(value)
             p.drawText(QPointF(right-value_width,y+(height+metrics.ascent()-metrics.descent())/2),value)
             p.setFont(ui_font(12 if primary else 11,primary));p.setPen(QColor(theme['ink'] if primary else theme['muted']))

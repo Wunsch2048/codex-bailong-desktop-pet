@@ -546,7 +546,7 @@ class CompactBubble(Bubble):
         self.layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self.setFont(font(12));set_theme_style(self,'QLabel{'+FONT_CSS+'font-weight:500;color:#393343;font-size:12px;background:transparent;}')
         self.windows=[];self.status='已启动，正在连接 Codex…';self._speech_text='';self.heading='白龙 · Codex 桌面伙伴'
-        self.quota_caption='额度加载中…';self.reset_snapshot=None;self.reset_feed_error=False;self.reset_error_details=None
+        self.quota_caption='额度加载中…';self.quota_previous=False;self.reset_snapshot=None;self.reset_feed_error=False;self.reset_error_details=None
         self.show_quota=True;self.enabled=True;self.expanded=False
         self.bubble_mode='auto';self.auto_compact=False;self._minimal_normal_open=False;self._last_compact_surface=None
         self.last_task_update=time.monotonic();self.codex_open=None
@@ -831,8 +831,13 @@ class CompactBubble(Bubble):
     def finish_refresh(self,success=True):
         self.refresh_busy=False;self.refresh_button.finish(success)
         if self.shortcut_button and self.capsule_action=='refresh':self.shortcut_button.finish(success)
-        text='额度、Token 已刷新；重置公告暂不可用，已保留上次记录' if success=='partial' else '额度、Token 与重置公告已刷新' if success else '数据刷新失败，保留上次记录；点击重试'
-        if success=='partial' and self.reset_error_details:text='额度、Token 已刷新；'+self.reset_error_details.get('message','重置公告暂不可用')
+        text='额度、Token 与重置公告已刷新' if success else '数据刷新失败，保留上次记录，点击重试'
+        if success=='partial':
+            failures=getattr(self,'refresh_failures',('reset',))
+            labels={'quota':'额度','token':'Token','reset':'重置公告'}
+            text='部分已刷新，'+'、'.join(name for key,name in labels.items() if key in failures)+'未更新'
+            if failures==('reset',) and self.reset_error_details:
+                text='额度、Token 已刷新，'+self.reset_error_details.get('message','重置公告暂不可用')
         self.refresh_button.setToolTip(text);self.refresh_button.setAccessibleDescription(text)
     def set_quota_busy(self,busy):
         changed=self.quota_busy!=bool(busy)
@@ -1086,7 +1091,7 @@ class CompactBubble(Bubble):
                 self.dashboard_page='reset' if reset_has_priority(self.reset_snapshot) else 'tokens';self._active_reset_key=key
             from quota_history import visible_quota_change
             settings=getattr(self.owner_pet(),'settings',{})
-            warning=visible_quota_change(self.token_snapshot,self.windows,decline_threshold=settings.get('quota_decline_threshold',10),
+            warning=None if self.quota_previous else visible_quota_change(self.token_snapshot,self.windows,decline_threshold=settings.get('quota_decline_threshold',10),
                                    increase_threshold=settings.get('quota_increase_threshold',15))
             container=QWidget(self.content)
             gap=self.card_pixels(8)
@@ -1190,7 +1195,7 @@ class CompactBubble(Bubble):
         if inactive_deck is not None:inactive_deck.deleteLater()
         from quota_history import visible_quota_change
         settings=getattr(self.owner_pet(),'settings',{})
-        quota.set_anomaly(visible_quota_change(self.token_snapshot,self.windows,
+        quota.set_anomaly(None if self.quota_previous else visible_quota_change(self.token_snapshot,self.windows,
             decline_threshold=settings.get('quota_decline_threshold',10),increase_threshold=settings.get('quota_increase_threshold',15)))
         deck.snapshot=self.token_snapshot
         chart=deck.pages.get('tokens')

@@ -129,6 +129,25 @@ class ChatAudit(unittest.TestCase):
         self.gpt.assert_not_called()
         self.assertEqual(chat.input.toPlainText(),'draft')
 
+    def test_restart_temporary_catalog_uses_verified_explicit_model_only(self):
+        from chatgpt_oauth import CatalogUnavailable
+        chat=self.chat
+        grant=dict(subject='fixture',client_id='one',access_token='synthetic',verified_models=['allowed'])
+        self.config.update(service='chatgpt',chatgpt_model='allowed')
+        with patch.object(ChatGPTAccount,'record',return_value=grant),patch.object(ChatGPTAccount,'access_token',return_value='synthetic'),\
+             patch.object(ChatGPTAccount,'models',side_effect=CatalogUnavailable('offline')),patch.object(chat,'start_stream') as start:
+            chat.refresh_service_summary()
+            chat.input.setPlainText('draft')
+            chat.send();self.wait_for_job()
+            self.assertEqual(start.call_args.args[1],{'model':'allowed'})
+            self.assertFalse(chat.chatgpt_models)
+            for name in ('','unknown'):
+                self.config['chatgpt_model']=name;chat.refresh_service_summary();chat.send();self.wait_for_job()
+            self.config['chatgpt_model']='allowed';grant['verified_models']=[];chat.refresh_service_summary()
+            chat.send();self.wait_for_job()
+            self.assertEqual(start.call_count,1)
+            self.assertEqual(chat.input.toPlainText(),'draft')
+
     def test_account_replaced_while_preparing_never_sends_or_reuses_models(self):
         chat=self.chat;self.config['service']='chatgpt';chat.refresh_service_summary()
         with patch.object(chat,'launch_account_job') as launch:

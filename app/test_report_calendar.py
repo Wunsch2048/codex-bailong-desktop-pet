@@ -82,6 +82,21 @@ class ReportCalendarTests(unittest.TestCase):
         self.assertTrue(c.buttons[date(2026,10,13)].marker)
         self.assertEqual(c.selected,date(2026,10,12))
 
+    def test_same_deadline_plan_change_is_not_a_calendar_reset(self):
+        stamp=lambda d,h=0:datetime(2026,11,d,h).timestamp()
+        current=row(id='pro',start=stamp(10,12),reset_at=stamp(15),previous_plan='plus',kind='changed')
+        old=row(id='plus',plan='plus',start=stamp(8),end=stamp(10,12),reset_at=stamp(15),closed=True)
+        data=sample();data['report']['day']='2026-11-12';data['quota_history']={'cycles':[current,old]}
+        r=self.open_page('cycle',data);r.cycle_view.choice.showPopup()
+        c=r.calendar;r.page_fade.clear();APP.processEvents()
+        self.assertNotIn(date(2026,11,10),c.reset_days)
+        self.assertIn(date(2026,11,15),c.reset_days)
+        c.buttons[date(2026,11,10)].click()
+        self.assertEqual(c.switch.count(),2)
+        self.assertIn('Plus → Pro',c.note.text())
+        c.switch.setCurrentIndex(c.switch.findData('plus'))
+        self.assertNotIn('重置日',c.note.text())
+
     def test_quota_reset_day_keeps_both_cycles_and_calendar_width_morph(self):
         stamp=lambda y,m,d,h=0:datetime(y,m,d,h).timestamp()
         shared=stamp(2026,11,11,23)

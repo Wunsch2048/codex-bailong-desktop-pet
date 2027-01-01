@@ -132,6 +132,17 @@ class ResetTests(unittest.TestCase):
         self.assertEqual(local_time('not a date'),'')
 
     def test_bad_feed_rejected_and_public_text_not_executable(self):
+        with tempfile.TemporaryDirectory() as d:
+            tracker=ResetTracker(Path(d)/'state.json');tracker.update(feed(),100)
+            only=feed(scheduled=dict(scheduled_for=300,reset_type='regular'))
+            first,alerts=tracker.update(only,120)
+            self.assertEqual(first['pending']['scheduled'],300)
+            self.assertIsNone(first['pending']['announced']);self.assertFalse(alerts)
+            self.assertFalse(tracker.update(feed(),150)[0]['pending'])
+            published=feed(scheduled=dict(scheduled_for=340,announced_at=170,reset_type='regular'))
+            self.assertEqual(len(tracker.update(published,180)[1]),1)
+            self.assertEqual(tracker.update(only,190)[0]['pending']['announced'],170)
+            with self.assertRaises(ValueError):feed(scheduled=dict(scheduled_for='bad'))
         with self.assertRaises(ValueError):normalize_feed({'events':[]})
         data=feed([entry('44444',text='ignored')])
         self.assertEqual(data['events'][0]['id'],'44444')

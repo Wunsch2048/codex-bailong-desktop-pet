@@ -50,8 +50,9 @@ def revision(rates):
 def parse_document(raw):
     if len(raw)>MAX_BYTES:raise ValueError('官方价表页面过大')
     text=raw.decode('utf-8')
-    match=re.search(r'^(##|####)[ \t]+Token rates[ \t]*\r?$',text,re.M)
-    if not match:raise ValueError('官方价表格式已变化')
+    headings=list(re.finditer(r'^(#{1,6})[ \t]+Token rates[ \t]*\r?$',text,re.M))
+    if len(headings)!=1:raise ValueError('官方价表格式已变化')
+    match=headings[0]
     heading_level=len(match[1])
     section=re.split(rf'^#{{1,{heading_level}}}[ \t]+',text[match.end():],maxsplit=1,flags=re.M)[0]
     # The table headers establish the unit. Only use the introduction to confirm

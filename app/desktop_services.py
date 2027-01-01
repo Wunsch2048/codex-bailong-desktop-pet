@@ -181,14 +181,16 @@ def codex_desktop_open():
         except (psutil.NoSuchProcess,OSError):pass
     return None if denied else False
 
+FOREGROUND_RETRY_SECONDS=2.
+
 def codex_desktop_process(pid):
-    """Match the packaged Codex GUI, including its ChatGPT-branded executable."""
+    """False means another app. None means a temporarily unreadable process."""
     import psutil
     from codex_startup import desktop_executable
     try:
-        process=psutil.Process(pid)
-        return desktop_executable(process.exe())
-    except (psutil.Error,OSError):return False
+        path=psutil.Process(pid).exe()
+        return desktop_executable(path) if path else None
+    except (psutil.Error,OSError):return None
 
 def codex_conversation_url(session):
     import re

@@ -146,11 +146,19 @@ class SourceSelectionTests(unittest.TestCase):
             self.assertEqual(windows_from_limits(value),quota_windows(value))
             self.assertEqual(quota_windows(value)[0]['remaining'],75)
         for data in (dict(rateLimitsByLimitId=dict(other=valid),rateLimits=valid),
-                     dict(rateLimits=dict(valid,limitId='other')),dict(valid,limit_id='other'),
-                     *(dict(valid,secondary=dict(usedPercent=x,windowDurationMins=10080))
-                       for x in (104,-30,True,'5',float('nan'),float('inf')))):
+                     dict(rateLimits=dict(valid,limitId='other')),dict(valid,limit_id='other')):
             self.assertEqual(windows_from_limits(data),[])
             with self.assertRaises(RuntimeError):quota_windows(data)
+        for x in (104,-30,True,'5',float('nan'),float('inf')):
+            with self.subTest(value=x):
+                bad=dict(usedPercent=x,windowDurationMins=10080)
+                data=dict(valid,secondary=bad)
+                self.assertEqual(windows_from_limits(data),[])  # ambiguous log clocks
+                with self.assertRaises(RuntimeError):quota_windows(dict(secondary=bad))
+                direct=quota_windows(data)
+                self.assertTrue(direct.partial)
+                self.assertEqual(direct,quota_windows(valid))
+                self.assertEqual([w['remaining'] for w in direct],[75])
 
     def test_missing_store_entry_accepts_only_standalone_gui_with_electron_resources(self):
         base=Path.cwd()

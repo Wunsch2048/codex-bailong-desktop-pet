@@ -1,7 +1,9 @@
 """Incremental analytics metadata; store identifiers and counters, never prose."""
 import hashlib,json,math
+from bisect import bisect_left
 from datetime import date,datetime,timedelta
-from token_calendar import counter,daily_bucket_size
+from report_dates import chart_groups
+from token_calendar import counter
 
 UNKNOWN='未识别模型'
 
@@ -451,7 +453,24 @@ def daily_model_rows(db,start,end,include_end=False):
     upper='<=' if include_end else '<'
     lower='stamp>=? AND ' if start is not None else ''
     args=(start,end) if start is not None else (end,)
-    return db.execute(f"SELECT date(stamp,'unixepoch','localtime'),model,SUM(tokens),SUM(input_tokens),SUM(output_tokens),MIN(known) FROM usage WHERE {lower}stamp{upper}? GROUP BY 1,2 ORDER BY 1,2",args).fetchall()
+    # Historical rows are interleaved by session. Looking up almost every
+    # row through usage_stamp thrashes the page cache. Keep it for date slices.
+    source='usage NOT INDEXED' if start is None else 'usage'
+    return db.execute(f"SELECT date(stamp,'unixepoch','localtime'),model,SUM(tokens),SUM(input_tokens),SUM(output_tokens),MIN(known) FROM {source} WHERE {lower}stamp{upper}? GROUP BY 1,2 ORDER BY 1,2",args).fetchall()
+
+
+def report_metadata(db,start,end,*,include_end=False):
+    """Keep distinct identities, not daily counts. One session may span days."""
+    upper='<=' if include_end else '<'
+    source='usage NOT INDEXED WHERE' if start is None else 'usage WHERE stamp>=? AND'
+    args=(UNKNOWN,end) if start is None else (UNKNOWN,start,end)
+    rows=db.execute(f"SELECT DISTINCT session,session='' OR model=? FROM {source} stamp{upper}?",args)
+    ids=set()
+    incomplete=False
+    for session,missing in rows:
+        if session is not None and session!='':ids.add(session)
+        if missing:incomplete=True
+    return frozenset(ids),incomplete
 
 
 def hourly_usage(db,start,end,include_end=False):
@@ -467,37 +486,43 @@ def hourly_usage(db,start,end,include_end=False):
     return hours,models
 
 
-def report_snapshot(db,now,rows=None):
+def report_snapshot(db,now,rows=None,closed_metadata=None):
     current=datetime.fromtimestamp(now);end=current.replace(hour=0,minute=0,second=0,microsecond=0);start=end-timedelta(days=1)
     if rows is None:rows=daily_model_rows(db,None,now,include_end=True)
     daily=[dict(day=d,model=m or UNKNOWN,total=t,input=i,output=o,known=bool(k)) for d,m,t,i,o,k in rows]
     model_totals={}
     for r in daily:model_totals[r['model']]=model_totals.get(r['model'],0)+r['total']
-    sessions=db.execute("SELECT COUNT(DISTINCT session) FROM usage WHERE stamp<=? AND session!=''",(now,)).fetchone()[0]
+    ids,incomplete=report_metadata(db,end.timestamp() if closed_metadata is not None else None,now,include_end=True)
+    if closed_metadata is not None:
+        ids=ids|closed_metadata[0]
+        incomplete=incomplete or closed_metadata[1]
+    sessions=len(ids)
     messages=db.execute('SELECT COUNT(*) FROM messages WHERE stamp>=? AND stamp<?',(start.timestamp(),end.timestamp())).fetchone()[0]
     hours,hour_models=hourly_usage(db,start.timestamp(),end.timestamp())
     total=sum(r['total'] for r in daily)
-    return dict(day=start.strftime('%Y-%m-%d'),hours=hours,hour_models=hour_models,daily_models=daily,
+    return dict(day=start.date().isoformat(),through=current.date().isoformat(),hours=hours,hour_models=hour_models,daily_models=daily,
                 sessions=sessions,active_days=len({r['day'] for r in daily}),all_total=total,
                 favorite_model=max(model_totals,key=model_totals.get) if model_totals else '暂无记录',
                 messages=messages,yesterday_total=sum(hours),peak_hour=max(range(24),key=lambda h:hours[h]) if any(hours) else None,
-                metadata_incomplete=bool(db.execute("SELECT 1 FROM usage WHERE stamp<=? AND (session='' OR model=?) LIMIT 1",(now,UNKNOWN)).fetchone()))
+                metadata_incomplete=incomplete)
 
 def model_series(report,period='7d',bounds=None):
-    report=report or {};end=report.get('day',datetime.now().strftime('%Y-%m-%d'))
-    last=datetime.strptime(end,'%Y-%m-%d').date();rows=[r for r in report.get('daily_models',[]) if r['day']<=end]
-    if bounds:
-        first=bounds[0].isoformat()
-        last=bounds[1];end=last.isoformat()
-    else:first=min((r['day'] for r in rows),default=end) if period=='all' else (last-timedelta(days=29 if period=='30d' else 6)).isoformat()
-    rows=[r for r in rows if first<=r['day']<=end];totals={}
-    first_day=datetime.strptime(first,'%Y-%m-%d').date()
-    span=(last-first_day).days+1;step=daily_bucket_size(span,period)
-    bins=[];cursor=first_day
-    while cursor<=last:
-        end_day=min(last,cursor+timedelta(days=step-1))
-        bins.append(dict(start=cursor.isoformat(),end=end_day.isoformat(),values={},total=0))
-        cursor=end_day+timedelta(days=1)
+    report=report or {}
+    # "day" identifies the completed daily report. The live chart runs through
+    # the scan date, even when today's first recorded usage has not arrived.
+    cutoff=report.get('through') or report.get('day') or date.today().isoformat()
+    rows=[r for r in report.get('daily_models',[]) if r['day']<=cutoff]
+    if bounds:first_day,last=bounds
+    else:
+        last=date.fromisoformat(cutoff)
+        if period=='all':first_day=date.fromisoformat(min((r['day'] for r in rows),default=cutoff))
+        else:first_day=last-timedelta(days=29 if period=='30d' else 6)
+    first,end=first_day.isoformat(),last.isoformat()
+    through=min(cutoff,end)
+    rows=[r for r in rows if first<=r['day']<=through];totals={}
+    groups,grouping=chart_groups(first_day,last,period)
+    bins=[dict(start=a.isoformat(),end=b.isoformat(),values={},total=0) for a,b in groups]
+    ends=[b['end'] for b in bins]
     # Assign each row once. The previous nested scan reformatted two dates for
     # every row in every bin, blocking the GUI on large local histories.
     day_bins={};daily_usage={}
@@ -505,7 +530,7 @@ def model_series(report,period='7d',bounds=None):
         m=totals.setdefault(r['model'],dict(model=r['model'],total=0,input=0,output=0,known=True))
         m['total']+=r['total'];m['input']+=r['input'] or 0;m['output']+=r['output'] or 0;m['known']&=r['known']
         day=r['day']
-        if day not in day_bins:day_bins[day]=(date.fromisoformat(day)-first_day).days//step
+        if day not in day_bins:day_bins[day]=bisect_left(ends,day)
         daily=daily_usage.setdefault(day,{})
         daily[r['model']]=daily.get(r['model'],0)+r['total']
         bucket=bins[day_bins[day]];values=bucket['values']
@@ -516,9 +541,9 @@ def model_series(report,period='7d',bounds=None):
         amount=sum(daily.values())
         peak=amount if peak is None else max(peak,amount)
         for model,value in daily.items():model_peaks[model]=max(value,model_peaks.get(model,0))
-    through=min(end,report.get('day',end))
     days=max(1,(date.fromisoformat(through)-first_day).days+1)
-    return dict(models=models,bins=bins,total=total,start=first,end=end,through=through,days=days,peak=peak,model_peaks=model_peaks)
+    return dict(models=models,bins=bins,total=total,start=first,end=end,through=through,days=days,
+                grouping=grouping,peak=peak,model_peaks=model_peaks)
 
 def token_analogy(total,index=0):
     from book_reference import analogy

@@ -56,10 +56,11 @@ def record_line(db,line):
         from enhanced_core import windows_from_limits
         from token_analytics import stamp_of
         stamp=stamp_of(obj)
-        for w in windows_from_limits(limits):
+        windows=windows_from_limits(limits)
+        for w in windows:
             if w['name']=='一周' and store(db,stamp,w.get('resetsAt'),w['remaining'],plan=w.get('plan')):
                 from quota_ledger import link_event
-                link_event(db,obj,stamp,w,info)
+                link_event(db,obj,stamp,w,info,windows)
     except (ValueError,TypeError,AttributeError):return
 
 
@@ -314,8 +315,17 @@ def matched_comparison(current,history):
     if not history:
         return dict(result,reason='当前账号还没有可对照的已结束周期')
     usable=sum(bool(usable_workload(s)) for s in segments)
-    for old in history:
-        if old.get('plan') and old['plan']!=current['plan']:break
+    for index,old in enumerate(history):
+        if old.get('plan') and old['plan']!=current['plan']:
+            if not index:result['reason']='套餐已变更，等待新套餐的可比周期'
+            break
+        if not index and old.get('plan')==current['plan']:
+            if 'changed' in (old['kind'],current['kind']):
+                result['reason']='有一轮重置类型尚未确认'
+            elif (old['kind']=='extra')!=(current['kind']=='extra'):
+                result['reason']='两轮重置类型不同，暂无同类周期可对照'
+            elif not old.get('complete') or old.get('corrected') or old.get('rise_pending'):
+                result['reason']='上一周期读数或用量记录不完整'
         if (not old.get('closed') or not old.get('complete') or old.get('corrected') or old.get('rise_pending')
                 or old.get('plan')!=current['plan'] or 'changed' in (old['kind'],current['kind'])
                 or (old['kind']=='extra')!=(current['kind']=='extra')):continue
@@ -413,7 +423,9 @@ def summarize_cycles(db,now=None,complete=True,pending=False,*,segmented=False,s
             model and model!='未识别模型' and share>=.7 and known)
         recent=recent_reference_totals(db,samples,drop,estimate,scoped=scoped) if not segmented and c is periods[-1] and not closed and valid and drop>=REFERENCE_BADGE_DROP else []
         cycle_id=c['id'] if owner is None else f"{owner}/{c['id']}"
+        previous_plan=result[-1]['plan'] if owner is not None and result and result[-1]['plan']!=c['plan'] else ''
         result.append(dict(id=cycle_id,start=c['start'],end=end,through=last[0],reset_at=reset_at,interval_version=2,
+            first_observed=first[0],previous_plan=previous_plan,
             kind=c['kind'],closed=closed,remaining=last[2],used=used,records=records,
             estimated_total=estimate,per_percent=estimate/100 if estimate else None,
             reference_total=round(observed*100/drop) if reference_valid else None,
@@ -426,6 +438,9 @@ def summarize_cycles(db,now=None,complete=True,pending=False,*,segmented=False,s
             model=model,model_share=share,output_share=output,plan=c['plan'],eligible=eligible,
             workload={} if segmented else profile(db,first[0],last[0],scoped=scoped),
             change=None,baseline=None,comparison_scope='previous',comparison_reason='尚无上一周期记录'))
+        if (owner is not None and c['kind']=='extra' and len(result)>1 and not previous_plan
+                and result[-2]['through']<first[0]):
+            result[-1]['rise_span']=(result[-2]['through'],first[0])
         if gap:result[-1]['unassigned']=True
         if segmented:
             segments=quota_segments(db,c,now if speed_evidence else None,scoped=scoped) if reliable and fresh and not rise_pending and not c.get('corrected') else []
@@ -452,7 +467,7 @@ def capacity_reference(current,previous,pending=False):
     for cycle,min_drop in ((current,1),(previous,5)):
         value=cycle.get('estimated_total')
         if min_drop==1 and value is None:value=cycle.get('reference_total')
-        if (not cycle.get('complete') or not cycle.get('fresh') or cycle.get('corrected') or
+        if (cycle.get('estimate_as_of') or not cycle.get('complete') or not cycle.get('fresh') or cycle.get('corrected') or
                 cycle.get('rise_pending') or cycle.get('drop',0)<min_drop or
                 not isinstance(value,(int,float)) or isinstance(value,bool) or
                 not math.isfinite(value) or value<=0):
@@ -594,7 +609,7 @@ def anomaly(cycles,now=None,decline_threshold=10,increase_threshold=15):
     now=time.time() if now is None else now
     if len(cycles)<2:return None
     current=cycles[0]
-    if current['closed'] or not 0<=now-current['through']<=900:return None
+    if current.get('estimate_as_of') or current['closed'] or not 0<=now-current['through']<=900:return None
     if current['remaining']>STRICT_BADGE_REMAINING:return None
     if 'segments' in current:
         match=current.get('segment_comparison') or matched_comparison(current,cycles[1:])
@@ -638,6 +653,7 @@ def visible_anomaly(snapshot,windows,now=None,decline_threshold=10,increase_thre
     deadline=epoch(week.get('resetsAt'))
     if not deadline or deadline<=now or abs(deadline-warning['reset_at'])>1800:return None
     remaining=week.get('remaining')
+    if 'remaining' in week and remaining is None:return None
     if remaining is not None and remaining>warning.get('remaining',100)+5:return None
     if remaining is not None and remaining>STRICT_BADGE_REMAINING:return None
     if not 0<=now-warning['through']<=900:return None
@@ -659,8 +675,9 @@ def segment_hover(current,match=None,reason=''):
         lines.append(f"{pairs} 对相近片段 · 差异 {match['low']:+.0f}% 至 {match['high']:+.0f}%")
     elif match.get('blocked')!='baseline':lines.append(f'相近片段 {pairs}/{SEGMENT_MIN_PAIRS} 对')
     if reason:lines.append(reason.rstrip('。')+'。')
-    if match.get('blocked')=='baseline' and n and not any(usable_workload(s) for s in current['segments']):
-        lines.append('本轮还'+_missing_workload(current['segments'])+'。')
+    if match.get('blocked')=='baseline' and n:
+        missing=sum(not usable_workload(s) for s in current['segments'])
+        if missing:lines.append(f'本轮有 {missing} 段'+_missing_workload(current['segments'])+'。')
     return '\n'.join(lines)
 
 
@@ -692,6 +709,7 @@ def visible_quota_change(snapshot,windows,now=None,decline_threshold=10,increase
     deadline=epoch(week.get('resetsAt'));reset=current.get('reset_at')
     if not deadline or deadline<=now or not reset or abs(deadline-reset)>1800:return None
     remaining=week.get('remaining')
+    if 'remaining' in week and remaining is None:return None
     if remaining is not None and remaining>current.get('remaining',100)+5:return None
     if segmented:
         if not current.get('complete') or not current.get('fresh'):return None
@@ -719,8 +737,9 @@ def visible_quota_change(snapshot,windows,now=None,decline_threshold=10,increase
             elif match.get('blocked')=='records':
                 status='缺记录'
         note=segment_hover(current,match,reason)
-        if change is not None:note+='\n参考值按两轮各自用法估算。'
-        return dict(kind='reference',change=change,status=status,preliminary=reference['preliminary'],hover_note=note,
+        if reference['change'] is not None:note+='\n参考值按两轮各自用法估算。'
+        return dict(kind='reference',change=change,reference_value=reference['change'],
+                    status=status,preliminary=reference['preliminary'],hover_note=note,
                     description=note+'\n点击查看额度详情。')
     if observing:
         return dict(kind='reference',change=None,hover_note=observing,

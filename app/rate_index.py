@@ -1,5 +1,5 @@
 """Budgeted, resumable metadata-only history, using the existing worker/SQLite source."""
-import json,time,sqlite3,hashlib
+import json,time,sqlite3,hashlib,math
 from datetime import datetime,timedelta
 from token_rate import RateStore,MetadataCollector
 from token_analytics import continuation,stamp_of
@@ -103,8 +103,18 @@ def update(db,files,stop=lambda:False,budget=.15):
 def snapshot(db,now,progress=None,*,include_output=False):
     store=migrate(db);today=datetime.fromtimestamp(now).replace(hour=0,minute=0,second=0,microsecond=0);yesterday=today-timedelta(days=1)
     first=db.execute('SELECT MIN(stamp) FROM rate_samples WHERE stamp<=?',(now,)).fetchone()[0]
-    start=max(first or yesterday.timestamp(),now-86400*3659)
-    daily=store.query(start,now+.001)['bins'];hours=store.query(yesterday.timestamp(),now+.001,bucket='hour')['bins']
+    # Query uses a half-open end. Include the scan instant, never a later
+    # sample (in particular the next day's first reading around midnight).
+    end=math.nextafter(now,math.inf)
+    start=first if first is not None else yesterday.timestamp()
+    daily=[]
+    while end-start>86400*3660:
+        # Split long histories at local midnight so no day's median is split.
+        boundary=datetime.fromtimestamp(start+86400*3659).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
+        daily.extend(store.query(start,boundary)['bins'])
+        start=boundary
+    daily.extend(store.query(start,end)['bins'])
+    hours=store.query(yesterday.timestamp(),end,bucket='hour')['bins']
     def item(g):return dict(rate=g['task_tokens_per_second'],median_rate=g['task_median_tokens_per_second'],first_token_ms=g['first_token_ms'],
                             samples=g['samples'],valid_samples=g['task_samples'],output=g['task_output'],duration_ms=g['task_ms'])
     days={g['key']:item(g) for g in daily};groups={g['key']:item(g) for g in hours}

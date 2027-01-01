@@ -134,10 +134,12 @@ class PipelineTests(unittest.TestCase):
         pet.bubble.set_quota_busy.assert_called_with(False)
     def test_unknown_quota_keeps_previous_known_values(self):
         pet=self.pet();pet.quota_runs=RefreshRuns();run,_=pet.quota_runs.reserve()
-        pet.quota_windows=[dict(name='一周',remaining=70)]
+        from quota_identity import QuotaWindows
+        pet.quota_account='a'*64
+        pet.quota_windows=QuotaWindows([dict(name='一周',remaining=70)],pet.quota_account)
         pet.bubble.set_quota_busy=Mock();pet.render_quota=Mock();pet.update_quota=Mock()
         pet.refresh_flow.begin('bubble',dict(quota=run))
-        EnhancedPet.quota_ready(pet,[dict(name='一周',remaining=None)])
+        EnhancedPet.quota_ready(pet,QuotaWindows([dict(name='一周',remaining=None)],pet.quota_account))
         pet.update_quota.assert_not_called()
         self.assertEqual(pet.quota_windows[0]['remaining'],70)
         pet.bubble.finish_refresh.assert_called_once_with(False)

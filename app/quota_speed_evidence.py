@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sqlite3
 
+from enhanced_core import TERMINAL_ABORTS, TERMINAL_COMPLETIONS, TERMINAL_FAILURES, terminal_status
 from quota_workload import SPEEDS, label
 
 _ID = r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
@@ -18,6 +19,9 @@ _TAGS = re.compile(r'\btags_json\s*=\s*(?=\{)')
 _DECODER = json.JSONDecoder()
 _RANGE_LIMIT = 8 * 1024 * 1024
 _PASS_LIMIT = 32 * 1024 * 1024
+_EVENT_MARKERS = tuple(name.encode('ascii') for name in (
+    'task_started', 'turn_started', 'turn_context', 'token_count',
+    *TERMINAL_COMPLETIONS, *TERMINAL_FAILURES, *TERMINAL_ABORTS))
 _NON_EVENT = re.compile(rb'^\{\s*(?:"timestamp"\s*:\s*"[^"]{1,48}"\s*,\s*)?(?:"ordinal"\s*:\s*\d+\s*,\s*)?"type"\s*:\s*"(?:compacted|response_item)"\s*[,}]')
 
 
@@ -81,8 +85,7 @@ def _read_prefix(path, thread, turn, start, end, previous=None):
     context=previous['context'] if previous else ''
     for line in data.splitlines():
         if _NON_EVENT.match(line):continue
-        if not any(k in line for k in (b'task_started',b'turn_started',b'task_complete',b'turn_completed',
-                                       b'turn_aborted',b'turn_context',b'token_count')):
+        if not any(k in line for k in _EVENT_MARKERS):
             continue
         try:
             obj=json.loads(line);payload=obj.get('payload') or {}
@@ -96,10 +99,11 @@ def _read_prefix(path, thread, turn, start, end, previous=None):
             if kind in ('task_started','turn_started'):
                 if began or payload.get('turn_id')!=turn:return None
                 began=True
-            elif kind in ('task_complete','turn_completed'):
-                if not began or finished or payload.get('turn_id')!=turn:return None
+            elif (outcome:=terminal_status(payload)) is not None:
+                # Require agreement with the history row, including the status
+                # carried by a completion-shaped failure or cancellation.
+                if outcome!='completed' or not began or finished or payload.get('turn_id')!=turn:return None
                 finished=True
-            elif kind=='turn_aborted':return None
             elif kind=='token_count' and began and not finished:
                 if payload.get('turn_id') not in (None,turn):return None
                 stamp=stamp_of(obj)

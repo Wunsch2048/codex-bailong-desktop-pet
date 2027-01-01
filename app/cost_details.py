@@ -17,7 +17,8 @@ def detail_snapshot(db_path,project,period='all',now=None,cancel=lambda:False,ho
     if bounds:
         first,last=bounds
         start=datetime.combine(first,datetime.min.time()).timestamp()
-        cutoff=min(today.timestamp(),datetime.combine(last+timedelta(days=1),datetime.min.time()).timestamp())
+        # The inclusive scan-time check below also caps an open week or month.
+        cutoff=datetime.combine(last+timedelta(days=1),datetime.min.time()).timestamp()
     else:
         start=0 if period=='all' else (today-timedelta(days=29 if period=='30d' else 6 if period=='7d' else 1)).timestamp()
         cutoff=today.timestamp() if period=='yesterday' else float('inf')
@@ -78,7 +79,7 @@ def detail_snapshot(db_path,project,period='all',now=None,cancel=lambda:False,ho
             t=s['turns'].setdefault(key,dict(id=turn or '',stamp=stamp,models=set(),tokens=0,input=0,cached=0,output=0,cost=0.,pending_tokens=0,unknown=not bool(turn),known=True))
             t['known']=t['known'] and bool(known)
             t['stamp']=min(t['stamp'],stamp);t['models'].add(model or '未识别模型');t['tokens']+=tokens;s['tokens']+=tokens
-            model_prices=price_book.rate(model,stamp) if price_book else rate(model,price)
+            model_prices=price_book.rate(model,stamp,c if known else None) if price_book else rate(model,price,cached=c if known else None)
             for field,value in zip(('input','cached','output'),(a,c,b)):t[field]+=value or 0
             if known and model_prices is not None and (project['id'] or (sid,path) in priced_history_sources):
                 cost=((a-c)*model_prices[0]+c*model_prices[1]+b*model_prices[2])/1e6;t['cost']+=cost;s['cost']+=cost
@@ -97,7 +98,9 @@ def export_rows(data,period,query,archive):
     if period=='yesterday':end=start
     from report_dates import parse_range_key
     bounds=parse_range_key(period)
-    if bounds:start,end=(day.isoformat() for day in bounds)
+    if bounds:
+        start=bounds[0].isoformat()
+        end=min(end,bounds[1].isoformat())
     for project in search_rows(data,period,query,archive):
         for m in project['model_usage']:
             yield dict(project=project['name'],period=period,range_start=start,range_end=end,model=m['model'],tokens=m['tokens'],usd_cost=round(m['cost'],6),unpriced_tokens=m['pending_tokens'])

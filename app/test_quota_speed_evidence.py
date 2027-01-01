@@ -134,6 +134,22 @@ class SpeedEvidenceTests(unittest.TestCase):
         self.assertFalse(profile(self.db,stamp,stamp+3,stamp+7)['complete'])
         self.assertFalse(self.db.execute("SELECT 1 FROM quota_speed_evidence WHERE tier<>''").fetchone())
 
+    def test_closed_turn_speed_accepts_completion_alias_and_rejects_status_conflicts(self):
+        run,keys,stamp,path,hist,submit=self._live()
+        original=path.read_bytes()
+        for kind,status in [('task_complete','failed'),('turn_completed','aborted'),
+                            ('task_cancelled','completed'),('task_completed','completed')]:
+            with self.subTest(kind=kind,status=status):
+                tail=row(stamp+6,'event_msg',dict(type=kind,turn_id=TURN,status=status))
+                path.write_bytes(original+tail)
+                end=path.stat().st_size
+                hist.execute("UPDATE thread_turns SET status='completed',completed_at=?,rollout_end_byte_offset=?",
+                             (stamp+6,end));hist.commit()
+                self.db.execute('UPDATE files SET offset=?',(end,))
+                self.assertEqual(run()['newEvidence'],2 if kind=='task_completed' else 0)
+                self.assertEqual(self.db.execute("SELECT SUM(tokens) FROM usage").fetchone()[0],200)
+        self.assertEqual(run()['newEvidence'],0)
+
     def test_last_sample_waits_for_verified_turn_end(self):
         run,keys,stamp,path,hist,submit=self._live()
         self.assertEqual(run()['newEvidence'],1)

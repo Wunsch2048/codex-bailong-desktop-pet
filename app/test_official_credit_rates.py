@@ -48,6 +48,8 @@ class OfficialRatesTests(unittest.TestCase):
         self.addCleanup(self.controller.close);self.addCleanup(self.controller.deleteLater)
     def accept(self):self.controller.request();self.net.next.finished.emit()
     def test_parser_uses_only_typed_standard_credit_table(self):
+        for level in (1,2,3,4,5,6):
+            self.assertEqual(parse_document(DOC.replace(b'#### Token rates',b'#'*level+b' Token rates')),parse_document(DOC))
         rates=parse_document(DOC)
         self.assertEqual(len(rates),3);self.assertEqual(rates['gpt-6-astra']['rates'],[250,25,1250])
         self.assertEqual(rates['gpt-6.1-sol']['rates'],[50,2.5,250])

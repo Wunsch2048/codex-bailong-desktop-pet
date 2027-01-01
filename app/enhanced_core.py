@@ -172,27 +172,35 @@ def codex_limits(data):
     return limits
 
 
+def _quota_window(item,allow_unknown):
+    if not isinstance(item,dict):return None
+    used=item.get('usedPercent',item.get('used_percent'))
+    minutes=item.get('windowDurationMins',item.get('window_minutes'))
+    reset=item.get('resetsAt',item.get('resets_at'))
+    if used is None and allow_unknown:remaining=None
+    elif type(used) in (int,float) and 0<=used<=100:remaining=round(100-used,1)
+    else:return None
+    if minutes is None and allow_unknown:name='额度窗口'
+    elif type(minutes) in (int,float) and 0<minutes<2**53:
+        name={300:'5小时',10080:'一周'}.get(minutes,f'{minutes:g}分钟')
+    else:return None
+    if reset is not None and (type(reset) not in (int,float) or not 0<reset<253402271999):return None
+    return {'name':name,'remaining':remaining,'resetsAt':reset}
+
+
 def windows_from_limits(limits,*,allow_unknown=False):
     limits=codex_limits(limits)
     if not limits:return []
-    windows = []
-    for key in ('primary', 'secondary'):
-        item = limits.get(key)
+    windows=[]
+    for key in ('primary','secondary'):
+        item=limits.get(key)
         if item is None:continue
-        if not isinstance(item, dict):return []
-        used = item.get('usedPercent', item.get('used_percent'))
-        minutes = item.get('windowDurationMins', item.get('window_minutes'))
-        reset=item.get('resetsAt',item.get('resets_at'))
-        # A partially malformed snapshot must not replace a good weekly value.
-        if used is None and allow_unknown:remaining=None
-        elif type(used) in (int,float) and 0<=used<=100:remaining=round(100-used,1)
-        else:return []
-        if minutes is None and allow_unknown:name='额度窗口'
-        elif type(minutes) in (int,float) and 0<minutes<2**53:
-            name={300:'5小时',10080:'一周'}.get(minutes,f'{minutes:g}分钟')
-        else:return []
-        if reset is not None and (type(reset) not in (int,float) or not 0<reset<253402271999):return []
-        window={'name':name,'remaining':remaining,'resetsAt':reset}
+        window=_quota_window(item,allow_unknown)
+        if window is None:
+            # Partial live responses are usable. Anonymous log snapshots
+            # still need the complete set of clocks for matching.
+            if allow_unknown:continue
+            return []
         plan=limits.get('planType',limits.get('plan_type'))
         if plan:window['plan']=str(plan).lower()[:40]
         windows.append(window)

@@ -740,7 +740,7 @@ class ChatWindow(QWidget):
 
     def connect_account(self):
         if self.account_job or self.busy:return
-        from chatgpt_oauth import ChatGPTAccount
+        from chatgpt_oauth import ChatGPTAccount,available_models
         account=ChatGPTAccount(self.root)
         authorized=threading.Event()
         owner=None
@@ -751,7 +751,7 @@ class ChatWindow(QWidget):
             owner=chat_authorization(account.record())
             job.progress.emit('connected')
             if job.cancelled.is_set():return None
-            return account.models(account.access_token())
+            return available_models(account,account.access_token())
         def finished(models,error):
             if authorized.is_set():
                 self._chat_authorization=owner
@@ -845,7 +845,7 @@ class ChatWindow(QWidget):
 
     def prepare_chatgpt(self,text,retry,config):
         if self.account_job:return
-        from chatgpt_oauth import ChatGPTAccount
+        from chatgpt_oauth import ChatGPTAccount,available_models,VerifiedChoice
         account=ChatGPTAccount(self.root)
         try:owner=chat_authorization(account.record())
         except OSError as error:self.status.setText(str(error));return
@@ -861,7 +861,7 @@ class ChatWindow(QWidget):
         revision=self.input.document().revision()
         def work(job):
             key=account.access_token()
-            return key,cached or account.models(key)
+            return key,cached or available_models(account,key,config['chatgpt_model'])
         def ready(value,error):
             self.account_preparing=False;self.busy=False
             if error:self.status.setText(error);self.render();return
@@ -872,7 +872,7 @@ class ChatWindow(QWidget):
                 self.refresh_service_summary()
                 self.status.setText('ChatGPT 账号已变更，请确认后重新发送。输入已保留。')
                 self.render();return
-            self.chatgpt_models=models
+            if not isinstance(models,VerifiedChoice):self.chatgpt_models=models
             try:target=chat_target(load_chat_config(self.root))
             except OSError as failure:self.status.setText(str(failure));self.render();return
             if target!=chat_target(config):

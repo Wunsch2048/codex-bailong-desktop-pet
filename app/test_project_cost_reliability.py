@@ -6,6 +6,74 @@ from contextlib import closing
 from project_cost import migrate,update,snapshot,scan
 
 class ReliabilityTests(unittest.TestCase):
+    def sliced_audits(self,limit=16384):
+        import project_cost_store as store
+        from unittest.mock import patch
+        self.enterContext(patch.dict(store._AUDITS,clear=True))
+        self.enterContext(patch.object(store,'AUDIT_SLICE_BYTES',limit))
+        self.enterContext(patch.object(store,'AUDIT_BATCH_BYTES',3*limit))
+        return store
+
+    def test_idle_audit_obeys_one_shared_budget_without_triggering_a_drain(self):
+        store=self.sliced_audits()
+        paths=[self.write(self.lines(2000,pad=82000),str(i)+'.jsonl') for i in range(7)]
+        self.load(paths)
+        self.db.execute('UPDATE cost_source_active SET checked=0')
+        result=update(self.db,paths,budget=2)
+        self.assertFalse(result['pending'] or result['errors'])
+        self.assertLessEqual(sum(v[1][0] for v in store._AUDITS.values()),store.AUDIT_BATCH_BYTES)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM cost_source_active WHERE checked=0').fetchone()[0],len(paths))
+        for i in range(24):
+            self.assertFalse(update(self.db,paths,budget=2)['pending'])
+        self.assertFalse(store._AUDITS)
+        self.assertGreater(self.db.execute('SELECT MIN(checked) FROM cost_source_active').fetchone()[0],0)
+
+    def test_due_again_prefix_cannot_starve_later_files(self):
+        from unittest.mock import patch
+        store=self.sliced_audits()
+        # 40 one-slice files exceed the 30 slots in a full five-minute cycle.
+        # A queue of only interrupted hashes would forget all ten waiting files.
+        paths=[self.write(self.lines(2000,pad=15500),f'{i:02}.jsonl') for i in range(40)]
+        self.load(paths)
+        self.db.execute('UPDATE cost_source_active SET checked=0')
+        for i in range(25):
+            with patch.object(store.time,'time',return_value=self.now+i*30):
+                result=update(self.db,paths,budget=2)
+            self.assertFalse(result['pending'] or result['errors'])
+            if not self.db.execute('SELECT 1 FROM cost_source_active WHERE checked=0').fetchone():break
+        self.assertGreater(self.db.execute('SELECT min(checked) FROM cost_source_active').fetchone()[0],0)
+
+    def test_audit_does_not_postpone_warm_appends_or_restart_from_zero(self):
+        store=self.sliced_audits()
+        p=self.write(self.lines(2000,pad=82000))
+        self.load([p])
+        self.db.execute('UPDATE cost_source_active SET checked=0')
+        for i in range(1,8):
+            with p.open('a',encoding='utf8') as f:f.write(self.event(2000+1000*i))
+            result=self.load([p])
+            self.assertFalse(result['pending'] or result['errors'])
+            self.assertEqual(self.total(result),2000+1000*i)
+            if i<6:self.assertEqual(store._AUDITS[str(p)][1][0],i*16384)
+        self.assertFalse(store._AUDITS)
+        self.assertGreater(self.db.execute('SELECT checked FROM cost_source_active').fetchone()[0],0)
+
+    def test_hidden_middle_rewrite_eventually_rebuilds_and_visible_rewrite_preempts(self):
+        store=self.sliced_audits()
+        def middle(n):
+            head,event=self.lines(n).split('\n',1)
+            return head+'\n'+' '*34000+'\n'+event+' '*34000+'\n'
+        p=self.write(middle(2000));self.load([p]);s=p.stat()
+        self.db.execute('UPDATE cost_source_active SET checked=0')
+        self.write(middle(3000));os.utime(p,ns=(s.st_atime_ns,s.st_mtime_ns))
+        self.assertEqual(self.total(self.load([p])),2000)
+        for i in range(5):result=self.load([p])
+        self.assertEqual(self.total(result),3000)
+        self.db.execute('UPDATE cost_source_active SET checked=0')
+        self.load([p]);self.assertTrue(store._AUDITS)
+        self.write(middle(4000));os.utime(p,ns=(s.st_atime_ns,s.st_mtime_ns+2_000_000_000))
+        self.assertEqual(self.total(self.load([p])),4000)
+        self.assertFalse(store._AUDITS)
+
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.home=Path(self.tmp.name);self.now=time.time();self.stamp=datetime.fromtimestamp(self.now-1).astimezone().isoformat()
         self.db=sqlite3.connect(self.home/'cost.sqlite');migrate(self.db)

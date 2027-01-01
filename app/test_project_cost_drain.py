@@ -23,7 +23,7 @@ class DrainTests(unittest.TestCase):
         import project_cost
         files=[Path(f'{i:02}.jsonl') for i in range(11)]
         now=[0.];seen=[]
-        def scan(db,path,stop,deadline):
+        def scan(db,path,stop,deadline,audit):
             now[0]+=.061;seen.append(path)
             return False
         with closing(sqlite3.connect(':memory:')) as db,patch.object(project_cost,'scan',scan),patch('project_cost.time.monotonic',lambda:now[0]):
@@ -39,7 +39,7 @@ class DrainTests(unittest.TestCase):
     def test_rollback_retries_same_frontier_counts_errors_and_keeps_large_file(self):
         import project_cost
         files=list(map(Path,'abcde'));seen=[];now=[0.]
-        def scan(db,path,stop,deadline):
+        def scan(db,path,stop,deadline,audit):
             seen.append(str(path));now[0]+=.08
             if str(path)=='a':raise OSError()
             return str(path)=='b' and seen.count('b')==1
@@ -58,7 +58,7 @@ class DrainTests(unittest.TestCase):
     def test_fragment_waits_for_next_poll_and_does_not_block_others(self):
         import project_cost
         files=list(map(Path,'abc'));seen=[];published=[]
-        def scan(db,path,stop,deadline):
+        def scan(db,path,stop,deadline,audit):
             seen.append(path)
             return path==files[0]
         with closing(sqlite3.connect(':memory:')) as db,patch.object(project_cost,'scan',scan):

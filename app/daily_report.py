@@ -19,7 +19,7 @@ from chart_reveal import ChartReveal,RasterChart
 from rate_chart import chart_cost_buckets,ComboChart,colors as rate_colors,rate_text,model_swatch,daily_rates,combined_rate
 from report_metrics import ReportMetricPair
 from report_calendar import DateButton,ReportCalendar
-from report_dates import CALENDAR_PERIODS,DAY,date_bounds,period_text,range_key
+from report_dates import CALENDAR_PERIODS,DAY,axis_dates,date_bounds,period_text,range_key
 from spring_motion import island_response,dismiss_progress,stage,EXPAND_MS,DISMISS_MS
 from card_motion import card_geometry,paint_card
 
@@ -127,7 +127,9 @@ class OverviewStats(QWidget):
         p.setPen(QColor(theme_color(INK)));p.setFont(font(12,True));p.drawText(QRectF(1,0,self.width()-2,16),Qt.AlignmentFlag.AlignVCenter,'累计统计')
         p.drawText(QRectF(1,105,self.width()-2,18),Qt.AlignmentFlag.AlignVCenter,'昨日')
         p.setPen(QColor(theme_color(MUTED)));p.setFont(font(11))
-        p.drawText(QRectF(32,105,self.width()/2-32,18),Qt.AlignmentFlag.AlignVCenter,r.get('day','')[5:].replace('-','/'))
+        day=r.get('day','')
+        shown=axis_dates(day,day,reference=r.get('through'))[0] if day else ''
+        p.drawText(QRectF(32,105,self.width()/2-32,18),Qt.AlignmentFlag.AlignVCenter,shown)
         p.drawText(QRectF(1,105,self.width()-2,18),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,f"{r.get('messages',0):,} 条消息")
         for i,(label,value) in enumerate(cells[:4]):
             rect=self.cell_rect(i)
@@ -213,11 +215,12 @@ class ReportPlot(QWidget,RasterChart,ComboChart):
         self.hits=[(record['rect'],record['label']+'  '+record['amount']) for record in self._combo_records]
         self.points=[QPointF(record['rect'].center().x(),chart.bottom()) for record in self._combo_records]
         p.setFont(self._axis_font);p.setPen(theme_color(MUTED))
-        for edge,day in enumerate((series['start'],series['end'])):
-            x=chart.right()-30 if edge else chart.left()
+        labels=axis_dates(series['start'],series['end'],reference=self.report.get('through'))
+        for edge,label in enumerate(labels):
+            x=chart.center().x() if edge else chart.left()
             align=Qt.AlignmentFlag.AlignRight if edge else Qt.AlignmentFlag.AlignLeft
-            p.drawText(QRectF(x,chart.bottom()+4,32,self._axis_metrics.height()+2),
-                       align|Qt.AlignmentFlag.AlignVCenter,day[5:].replace('-','/'))
+            p.drawText(QRectF(x,chart.bottom()+4,chart.width()/2,self._axis_metrics.height()+2),
+                       align|Qt.AlignmentFlag.AlignVCenter,label)
         if not any(bucket['value'] for bucket in bins):
             p.drawText(chart,Qt.AlignmentFlag.AlignCenter,'暂无 Token 用量')
     def _render_combo(self,p,dynamic):
@@ -350,8 +353,12 @@ class DailyReport(QWidget):
     def secondary(self,label):
         set_theme_style(label,theme_style_source(label)+'color:#62576e;background:transparent;');return label
     def set_snapshot(self,snapshot):
-        snapshot=snapshot or {};previous=self.snapshot;self.snapshot=snapshot
+        snapshot=snapshot or {};previous=self.snapshot
         r=snapshot.get('report') or {};old=previous.get('report') or {}
+        if r and not r.get('through') and snapshot.get('today'):
+            r=dict(r,through=snapshot['today'])
+            snapshot=dict(snapshot,report=r)
+        self.snapshot=snapshot
         if r==old and all(snapshot.get(k)==previous.get(k) for k in ('partial','unavailable','refresh_failed','readable_files','week_cycle','quota_history','projects')):
             # Private identities intentionally do not participate in dict or JSON
             # comparisons. A rebuilt ledger may reuse an account row number.
@@ -360,7 +367,8 @@ class DailyReport(QWidget):
                 return tuple(getattr(row,'identity','') for row in history.get('accounts',()))
             if handles(snapshot)==handles(previous):return
         self._data_revision+=1
-        if r.get('day')!=old.get('day') or r.get('daily_models')!=old.get('daily_models'):self._series_cache.clear()
+        changed_day=any(r.get(key)!=old.get(key) for key in ('day','through'))
+        if changed_day or r.get('daily_models')!=old.get('daily_models'):self._series_cache.clear()
         if self._animating or self.follow.active:
             self._pending_rebuild=True;return
         if self.requested:
@@ -374,7 +382,7 @@ class DailyReport(QWidget):
                     self.readout.setText(self._daily_readout(r))
                     self._update_analogy(r)
                 elif self.page=='models':
-                    if r.get('day')!=old.get('day'):self.ensure_chrome(r)
+                    if changed_day:self.ensure_chrome(r)
                     self._update_models()
                 elif self.page=='projects':self._update_projects()
                 else:self._update_cycle()
@@ -432,13 +440,20 @@ class DailyReport(QWidget):
             self._calendar_usage=available;self._calendar_usage_rows=rows
         return self._calendar_usage
     def _cutoff(self,kind):
-        value=(self.snapshot.get('projects') or {}).get('yesterday') if kind=='projects' else None
-        value=value or (self.snapshot.get('report') or {}).get('day')
-        return date.fromisoformat(value) if value else date.today()-timedelta(days=1)
+        report=self.snapshot.get('report') or {}
+        projects=(self.snapshot.get('projects') or {}) if kind=='projects' else {}
+        value=projects.get('today') or report.get('through') or self.snapshot.get('today')
+        if value:return date.fromisoformat(value)
+        # Legacy summaries identify only their last completed day.
+        value=projects.get('yesterday') or report.get('day')
+        return date.fromisoformat(value) if value else date.today()
     def _calendar_bounds(self,kind):
         if self.period not in CALENDAR_PERIODS:return None
-        cutoff=self._cutoff(kind)
-        return date_bounds(self.period,self.calendar_picks[kind].get(self.period,cutoff))
+        default=self._cutoff(kind)
+        if self.period==DAY:
+            yesterday=(self.snapshot.get('projects') or {}).get('yesterday') or (self.snapshot.get('report') or {}).get('day')
+            if yesterday:default=date.fromisoformat(yesterday)
+        return date_bounds(self.period,self.calendar_picks[kind].get(self.period,default))
     def _watch_project_range(self,bounds,*,refresh=True):
         activity=getattr(self.bubble.owner_pet(),'activity',None)
         watch=getattr(activity,'set_project_range',None)
@@ -449,10 +464,10 @@ class DailyReport(QWidget):
     def _update_projects(self):
         projects=self.snapshot.get('projects') or {}
         bounds=self._calendar_bounds('projects')
-        title=period_text(self.period,bounds,cost=True)
+        title=period_text(self.period,bounds,cost=True,reference=self._cutoff('projects'))
         period=self.period
-        if bounds and (projects.get('yesterday') or self.period in self.calendar_picks['projects']):
-            period=DAY if self.period==DAY and bounds[0]==self._cutoff('projects') else range_key(bounds)
+        if bounds and (projects.get('today') or projects.get('yesterday') or self.period in self.calendar_picks['projects']):
+            period=DAY if self.period==DAY and bounds[0].isoformat()==projects.get('yesterday') else range_key(bounds)
         custom=period.startswith('calendar:')
         ranges=projects.get('ranges',{})
         cached=False
@@ -470,7 +485,7 @@ class DailyReport(QWidget):
                 if monotonic()-stamp<120:
                     projects=dict(projects,ranges=ranges|{period:rows})
                     cached=True
-        default=custom and bounds==date_bounds(self.period,self._cutoff('projects'))
+        default=custom and self.period!=DAY and bounds==date_bounds(self.period,self._cutoff('projects'))
         requested=bounds if custom and self.requested and (not default or period not in ranges) else None
         watching=self._watch_project_range(requested,refresh=False) if cached else self._watch_project_range(requested)
         if custom and period not in projects.get('ranges',{}):
@@ -486,7 +501,7 @@ class DailyReport(QWidget):
         if kind=='quota':
             cycles=self.cycle_view.cycles;selected=self.cycle_view.selected_id
             if not cycles or selected is None:return
-            args=(selected,cutoff+timedelta(days=1),(),cycles)
+            args=(selected,cutoff,(),cycles)
         else:
             bounds=self._calendar_bounds(kind)
             if bounds is None:return
@@ -497,7 +512,9 @@ class DailyReport(QWidget):
             else:
                 days={date.fromisoformat(day) for day in (self.snapshot.get('projects') or {}).get('calendar_days',())}
                 all_days=days
-            args=(bounds[0],cutoff,{day for day in days if day<=cutoff},(),min(all_days,default=cutoff))
+            checked=((self.snapshot.get('projects') or {}) if kind=='projects' else self.snapshot).get('checked')
+            earliest=min(min(all_days,default=cutoff),bounds[0])
+            args=(bounds[0],cutoff,{day for day in days if day<=cutoff},(),earliest,checked)
         return args
     def _refresh_calendar(self):
         if not self.calendar:return
@@ -810,15 +827,23 @@ class DailyReport(QWidget):
         model_bounds=self._calendar_bounds('models') if self.page=='models' else None
         self.model_date_entry.setVisible(model_bounds is not None)
         if model_bounds:
-            text=period_text(self.period,model_bounds)
-            self.model_date_entry.setText(text);self.model_date_entry.setAccessibleName(period_text(self.period,model_bounds,full=True)+'，打开模型日历')
-            self.model_date_entry.updateGeometry();self.model_date_entry.update()
+            self._sync_model_date(model_bounds)
         for period,b in self.range_buttons.items():b.setVisible(show_period and (period!='yesterday' or is_cost))
         index=self.period_control.findData(self.period)
         if self.period_control.currentIndex()!=index:
             blocked=self.period_control.blockSignals(True)
             self.period_control.setCurrentIndex(index,animate_period)
             self.period_control.blockSignals(blocked)
+    def _sync_model_date(self,bounds):
+        cutoff=self._cutoff('models')
+        button=self.model_date_entry
+        full=period_text(self.period,bounds,full=True,reference=cutoff)
+        # Keep the rate, including its unit, visible next to a cross-year week.
+        room=self.surface.width()-24-17-QFontMetrics(font(11)).horizontalAdvance('全模型速率  999.9 tok/s')
+        text=full if button.fontMetrics().horizontalAdvance(full)<=room else period_text(self.period,bounds,reference=cutoff)
+        if button.text()!=text:
+            button.setText(text);button.setFixedWidth(button.sizeHint().width());button.update()
+        button.setAccessibleName(full+'，打开模型日历')
     def _empty_message(self):
         if self.snapshot.get('unavailable') or self.snapshot.get('refresh_failed'):return '统计暂不可用，请稍后刷新'
         if self.snapshot.get('readable_files')==0 and not self.snapshot.get('scan_pending'):return '暂无可读记录'
@@ -1250,8 +1275,10 @@ class DailyReport(QWidget):
     def eventFilter(self,obj,event):
         if getattr(self,'_open_present_waiting',False) and obj is self.windowHandle() and event.type()==QEvent.Type.Expose:
             QTimer.singleShot(0,self,self._open_present_ready)
-        if obj is self.surface and event.type()==QEvent.Type.Resize and self.calendar:
-            self.calendar.setGeometry(self.surface.rect())
+        if obj is self.surface and event.type()==QEvent.Type.Resize:
+            if self.calendar:self.calendar.setGeometry(self.surface.rect())
+            if self.page=='models' and self.period in CALENDAR_PERIODS and hasattr(self,'model_date_entry'):
+                self._sync_model_date(self._calendar_bounds('models'))
         if obj is self.bubble:
             if event.type() in (QEvent.Type.Move,QEvent.Type.Resize):
                 if not self.follow.active and (self.requested or self.isVisible()):self.sync_geometry()

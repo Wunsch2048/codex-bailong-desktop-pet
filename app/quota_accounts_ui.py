@@ -1,16 +1,14 @@
 """Current quota account and its local display name."""
-from datetime import datetime
-
 from PySide6.QtCore import Qt, QEvent, QPointF
 from PySide6.QtGui import QPainter, QPen
 from PySide6.QtWidgets import (QHBoxLayout, QPushButton, QScrollArea, QToolButton,
                                QVBoxLayout, QWidget, QLineEdit, QSizePolicy)
 from data_page_motion import ReportSubpage
-from quota_compare_ui import text_label
+from quota_compare_ui import date_text, text_label
 from theme_runtime import set_theme_style
 from typography import FONT_CSS
 from ui_theme import PANEL, PRIMARY, SELECTED, hide_scrollbars
-from quota_names import names, display_names, MAX_NAME
+from quota_names import names, display_names, MAX_NAME, plan_label
 
 
 class RenameButton(QToolButton):
@@ -33,11 +31,6 @@ class RenameButton(QToolButton):
         p.drawPolygon([QPointF(x,y) for x,y in ((7,20),(8,16),(16,8),(19,11),(11,19))])
         p.drawLine(QPointF(14,10),QPointF(17,13))
         p.end()
-
-
-def plan_label(plan):
-    return {'plus':'Plus','pro':'Pro','prolite':'Pro Lite','team':'Team','free':'Free',
-            'business':'Business','enterprise':'Enterprise','edu':'Edu'}.get(plan, '')
 
 
 class QuotaAccountsPage(ReportSubpage):
@@ -132,7 +125,7 @@ class QuotaAccountsPage(ReportSubpage):
             line.addWidget(title,1)
             line.addWidget(mark)
             labels.addLayout(line)
-            end=datetime.fromtimestamp(row['reset_at']).strftime('%m/%d %H:%M')
+            end=date_text(row['reset_at'],clock=True)
             detail=f"余 {row['remaining']:g}%   {end} 重置"
             secondary=text_label(detail)
             labels.addWidget(secondary)

@@ -16,7 +16,8 @@ def check():
         source=compile((ROOT/'app'/f'{name}.py').read_text(encoding='utf-8'),name+'.py','exec')
         result[name]=signature(source)==signature(archive.extract(name))
     for name in ('cli_launch_health','process_launch','startup_probe','drag_panel','project_cost_drain','index_maintenance','rate_index','material_incremental','session_context',
-                 'quota_identity','quota_ledger','quota_accounts_ui','quota_names','status_focus','status_ink','local_ipc'):
+                 'quota_identity','quota_ledger','quota_accounts_ui','quota_names','status_focus','status_ink','local_ipc',
+                 'quota_capture','quota_reviewed'):
         source=compile((ROOT/'app'/f'{name}.py').read_text(encoding='utf-8'),name+'.py','exec')
         result[name]=signature(source)==signature(archive.extract(name))
     for name in ('project_cost','project_cost_store','project_membership','project_cost_ui','stable_tray','hover_hints','native_landing','tray_history','silent_notify','storage_locations','program_location','wsl_codex','animation_updates','chat_protocol','chat_config','chat_transport','chatgpt_oauth','chat_probe','data_page_motion','material_removal','settings_controls','choice_controls','number_controls','quota_history','quota_workload','quota_speed_evidence','quota_compare_ui','week_cycle'):

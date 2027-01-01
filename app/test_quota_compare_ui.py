@@ -8,6 +8,27 @@ def row(**changes):
  c=dict(id='now',start=1792300000,end=1792890000,kind='natural',closed=False,remaining=85,used=15000000,estimated_total=100000000,per_percent=1000000,complete=True,fresh=True,drop=15,plan='pro',model='gpt-6.1-sol',model_share=.9,output_share=.2,distinct_readings=3,change=None)
  c.update(changes);return c
 class QuotaComparePresentationTests(unittest.TestCase):
+ def test_recent_estimate_is_dated_and_does_not_compare_or_override_live_usage(self):
+  from theme_registry import palette
+  from quota_history import matched_comparison
+  v=QuotaCompareView();self.addCleanup(v.close)
+  c=row(kind='extra',drop=30,recent_reference_totals=[100000000]*3,segments=[],segment_drop=30)
+  old=row(id='previous',start=1791695200,closed=True,drop=45,estimated_total=103000000)
+  c['segment_comparison']=matched_comparison(c,[old])
+  v.set_snapshot(dict(quota_history=dict(cycles=[c,old])))
+  self.assertIn('重置类型不同',v.comparison_reason.text())
+  self.assertIn('-2.9%',v.reference.text())
+  self.assertIn(palette()['referenceBg'],v.reference.styleSheet())
+  held=dict(c,complete=False,estimate_as_of=1792310000,used=22000000)
+  v.set_snapshot(dict(quota_history=dict(cycles=[held,old],partial=True)))
+  self.assertEqual((v.used.text(),v.estimate.text()),('22.00M','100.00M'))
+  self.assertFalse(v.estimate_hint.isHidden())
+  self.assertIn('上次估算',v.estimate_hint.text())
+  self.assertTrue(v.reference.isHidden() and v.capacity_pair.isHidden())
+  self.assertIn('暂停',v.comparison.text())
+  v.resize(246,444);v.show();APP.processEvents();v.plot.grab()
+  self.assertIn('上次估算',[x[0] for x in v.plot._combo_records[-1]['rows']])
+
  def test_history_chart_is_above_capacity_comparison_and_visible_at_open(self):
   from PySide6.QtWidgets import QScrollArea,QWidget
   from PySide6.QtCore import QPoint

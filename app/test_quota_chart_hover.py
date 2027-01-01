@@ -31,6 +31,32 @@ class QuotaHoverTests(unittest.TestCase):
             for offset in (-1.,-.1,.1,1.):
                 p.inspect_at(QPointF(chart.left()+slot+offset,chart.center().y()));self.assertGreaterEqual(p._inspection,0);self.assertTrue(p._popup.isVisible())
             hide.assert_not_called()
+    def test_quota_plan_label_is_painted_in_the_existing_header(self):
+        self.inspect()
+        popup=self.plot._popup
+        popup.animation.setCurrentTime(popup.animation.duration())
+        before=popup.grab().toImage()
+        self.data[1]=dict(self.data[1],plan='prolite',kind='changed',previous_plan='plus')
+        self.plot.set_data(self.data,'2')
+        self.inspect()
+        popup.animation.setCurrentTime(popup.animation.duration())
+        after=popup.grab().toImage()
+        self.assertIn('Plus → Pro Lite',popup.accessibleName())
+        self.assertEqual(before.size(),after.size())
+        dpr=after.devicePixelRatio()
+        region=(round(115*dpr),round(4*dpr),round(125*dpr),round(20*dpr))
+        self.assertNotEqual(before.copy(*region),after.copy(*region))
+    def test_hover_keeps_the_reset_date_until_the_period_closes(self):
+        from quota_compare_ui import date_text
+        start=self.data[1]['start']
+        self.data[1].update(end=start+86400,reset_at=start+604800,closed=False)
+        self.plot.set_data(list(self.data),'2')
+        self.plot.invalidate_layers();self.plot.grab()
+        self.inspect()
+        self.assertTrue(self.plot._popup.record['label'].endswith(date_text(start+604800)))
+        self.data[1]=dict(self.data[1],closed=True)
+        self.plot.set_data(self.data,'2')
+        self.assertTrue(self.plot._popup.record['label'].endswith(date_text(start+86400)))
     def test_capacity_range_is_available_when_usage_exceeds_estimate(self):
         self.data[1]=dict(self.data[1],used=340,estimate_low=250,estimate_high=400,segments=[{}])
         self.plot.set_data(self.data,'2');self.plot.grab();self.inspect()

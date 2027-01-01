@@ -26,6 +26,11 @@ class ReferenceBadgeTests(unittest.TestCase):
         alert=dict(change=18,description='同条件推测容量增加')
         with patch('quota_history.visible_anomaly',return_value=alert):
             self.assertIs(visible_quota_change(self.snapshot,self.windows,self.now),alert)
+    def test_valid_short_window_cannot_give_an_unknown_week_a_badge(self):
+        windows=[dict(name='5小时',remaining=86),dict(self.windows[0],remaining=None)]
+        self.assertIsNone(visible_quota_change(self.snapshot,windows,self.now))
+        alert=dict(change=18,through=self.now,reset_at=self.deadline,plan='pro',comparison_version=2)
+        self.assertIsNone(visible_anomaly(dict(quota_history=dict(anomaly=alert)),windows,self.now))
     def test_partial_stale_new_cycle_plan_change_and_missing_data_hide_reference(self):
         mutations=[lambda s:s.update(partial=True),lambda s:s.update(refresh_failed=True),
           lambda s:s['quota_history'].update(pending=True),lambda s:s['quota_history'].update(partial=True),
@@ -112,6 +117,7 @@ class ReferenceBadgeTests(unittest.TestCase):
             self.assertIn('待对照',card.alert_badge.accessibleName())
             card.set_anomaly(small)
             self.assertEqual(card.alert_badge.text(),'差异小')
+            self.assertEqual(card.alert_badge.property('quotaComparisonValue'),'-1.0%')
             card.deleteLater()
 
     def test_early_spike_and_direction_flip_hide_the_number(self):

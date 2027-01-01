@@ -19,12 +19,13 @@ RATES={'gpt-6.2-astra':(8,.4,40),'gpt-6.2-sol':(2,.1,10),
 RATE_SOURCES={name:'https://developers.openai.com/api/docs/models/'+name
               for name in ('gpt-6-sol','gpt-5.6-luna')}
 
-def rate(model,prices=None,stamp=None,history=None):
+def rate(model,prices=None,stamp=None,history=None,cached=None):
     name=re.sub(r'-\d{4}-\d{2}-\d{2}$','',model.lower())
     if history is not None and stamp is not None:
         from official_api_prices import historical_rate
-        return historical_rate(name,stamp,history)
-    return (RATES if prices is None else prices).get(name)
+        return historical_rate(name,stamp,history,cached)
+    from official_api_prices import applicable_rate
+    return applicable_rate((RATES if prices is None else prices).get(name),cached)
 
 def pricing_revision(prices=None,history=None):
     """Bind each projection to the entire price table, not just its label."""
@@ -116,9 +117,9 @@ def parse_line(line,state,path):
     return None
 
 
-def scan(db,path,stop,deadline):
+def scan(db,path,stop,deadline,audit=None):
     from project_cost_store import scan as scan_revision
-    return scan_revision(db,path,stop,deadline,parse_line)
+    return scan_revision(db,path,stop,deadline,parse_line,audit)
 
 def source_key(path,indexed):
     # Catalog entries are normally absolute. Resolve only possible aliases
@@ -130,9 +131,10 @@ def source_key(path,indexed):
 
 def update(db,files,stop=lambda:False,budget=.35):
     """Advance one sorted pass. Its frontier commits with the indexed rows."""
-    from project_cost_store import migrate as migrate_sources
+    from project_cost_store import migrate as migrate_sources,AuditBatch
     migrate(db);migrate_sources(db)
     paths=sorted(files,key=str)
+    audit=AuditBatch(paths)
     saved=db.execute("SELECT value FROM cost_cursor WHERE key='pass_v1'").fetchone()
     # The legacy wrapping cursor has no end-of-pass information. Start fresh
     # once on upgrade. Never use a persisted path to open a file.
@@ -153,7 +155,7 @@ def update(db,files,stop=lambda:False,budget=.35):
             paused=True
             break
         try:
-            if scan(db,path,stop,deadline):
+            if scan(db,path,stop,deadline,audit):
                 # Resume a budgeted source first so its digest isn't evicted.
                 if stop() or time.monotonic()>=deadline:
                     paused=True
@@ -188,7 +190,78 @@ def add_chart_cost(totals,model,tokens,usd):
     pair=totals.setdefault(model or '未识别模型',[0.,0])
     pair[0]+=usd;pair[1]+=tokens
 
-def snapshot(db,now,progress,files=None,home=None,calendar_range=None):
+class _CostTotals:
+    """Only numeric groups and ordering cursors survive a successful index poll."""
+    def __init__(self,scope,selection,now,link,previous=None):
+        self.scope=scope
+        self.selection=selection
+        self.through=now
+        self.link=link
+        self.event=previous.event if previous else 0
+        self.future=previous.future if previous else float('inf')
+        # A failed transaction or a consumer changing a chart must not mutate
+        # the previous committed sums. No individual events are cached.
+        self.buckets={k:v.copy() for k,v in previous.buckets.items()} if previous else {}
+        self.billable=previous.billable.copy() if previous else {}
+        self.hours=previous.copy_hours() if previous else {}
+
+    def copy_hours(self):
+        return {hour:{k:v.copy() for k,v in models.items()} for hour,models in self.hours.items()}
+
+    def add(self,event,today,price_book,billable):
+        _,stamp,sid,project,model,tokens,a,c,b,known=event
+        if stamp>self.through:
+            self.future=min(self.future,stamp)
+            return
+        applied=price_book.rate(model,stamp,c if known else None)
+        recorded=datetime.fromtimestamp(stamp);day=recorded.date().isoformat()
+        # Keep partially priced rows separate, even within a session/day.
+        key=(project,model,sid,day,bool(known),applied)
+        if day==today and known and applied is not None:
+            source=(sid,project)
+            if source not in self.billable:self.billable[source]=billable(sid,project)
+            if self.billable[source]:
+                add_chart_cost(self.hours.setdefault(str(recorded.hour),{}),model,tokens,sum(cost_parts(a,c,b,applied)))
+        sums=self.buckets.setdefault(key,[0,0,0,0]);sums[0]+=tokens
+        for i,value in enumerate((a,c,b),1):
+            if value is not None:sums[i]+=value
+
+
+def _event_totals(db,now,midnight,selection,price_revision,price_book,assignments,parents,cache):
+    from project_cost_store import extends_selection,last_selected_link,links_old_event,revision_events,legacy_events
+    from project_membership import root_session
+    def billable(sid,project):
+        root=root_session(sid,parents)
+        return bool(assignments.get(root,assignments.get(sid,(project_path(project),False)))[0])
+
+    today=midnight.date().isoformat()
+    # Local midnight can precede the Windows timestamp epoch for early data.
+    scope=(price_revision,today,time.tzname,time.timezone,time.altzone,time.localtime(now).tm_isdst)
+    link=last_selected_link(db) if selection and cache is not None else 0
+    prior=cache.get('totals') if cache is not None else None
+    if prior and (scope!=prior.scope or not prior.through<=now<prior.future
+                  or not extends_selection(db,prior.selection,selection,prior.link)
+                  or link<prior.link or any(billable(*k)!=v for k,v in prior.billable.items())
+                  or (link>prior.link and links_old_event(db,prior.link,prior.event))):
+        prior=None
+    totals=_CostTotals(scope,selection,now,link,prior)
+    if prior is None or link!=prior.link:
+        with closing(revision_events(db,prior.event if prior else None)) as rows:
+            for row in rows:
+                totals.event=row[0]
+                totals.add(row[1:],today,price_book,billable)
+    if cache is not None:cache['totals']=totals
+    # Apply the legacy fallback last, preserving the original summation order
+    # even when a session transitions from legacy to a verified revision.
+    with closing(legacy_events(db)) as rows:
+        for row in rows:
+            if cache is not None and totals is cache['totals']:
+                totals=_CostTotals(scope,selection,now,link,totals)
+            totals.add(row,today,price_book,billable)
+    return totals.buckets,totals.copy_hours()
+
+
+def snapshot(db,now,progress,files=None,home=None,calendar_range=None,*,cache=None):
     from cost_preferences import load as pricing_settings,prices as saved_prices,price_history as saved_history
     settings=pricing_settings()
     prices=saved_prices(settings);history=saved_history(settings);price_revision=pricing_revision(prices,history)
@@ -234,33 +307,18 @@ def snapshot(db,now,progress,files=None,home=None,calendar_range=None):
     limited=limited or bool(parent_conflicts)
     result={}
     current=datetime.fromtimestamp(now);midnight=current.replace(hour=0,minute=0,second=0,microsecond=0)
-    from project_cost_store import active_event_stream
-    events,conflicts=active_event_stream(db);limited=limited or bool(conflicts)
+    from project_cost_store import select_sources
+    selection,conflicts=select_sources(db,prepare=False,cache=cache)
+    limited=limited or bool(conflicts)
     revisions={}
     from project_membership import root_session
     from session_read_state import conversation_display_name
     for sid,revision,offset,fp in db.execute('SELECT a.session,a.revision,a.offset,a.fingerprint FROM cost_source_active a JOIN temp.cost_selected_source s ON a.path=s.path AND a.revision=s.revision'):
         revisions.setdefault(root_session(sid,parents),[]).append((sid,offset,json.loads(fp).get('digest','')))
     revisions={sid:hashlib.sha256(json.dumps(sorted(values),separators=(',',':')).encode()).hexdigest()[:20] for sid,values in revisions.items()}
-    buckets={};chart_days={};chart_hours={};billable_paths={}
+    buckets,chart_hours=_event_totals(db,now,midnight,selection,price_revision,price_book,assignments,parents,cache)
+    chart_days={}
     today=current.date().isoformat()
-    for _,stamp,sid,project,model,tokens,a,c,b,known in events:
-        if stamp>now:continue
-        # Keep incomplete events separate: one bad record must not turn a
-        # whole otherwise-priced session/model/day into pending usage.
-        applied=price_book.rate(model,stamp)
-        recorded=datetime.fromtimestamp(stamp);day=recorded.date().isoformat()
-        key=(project,model,sid,day,bool(known),applied)
-        if day==today and known and applied is not None:
-            source=(sid,project)
-            if source not in billable_paths:
-                root=root_session(sid,parents)
-                billable_paths[source]=bool(assignments.get(root,assignments.get(sid,(project_path(project),False)))[0])
-            if billable_paths[source]:
-                add_chart_cost(chart_hours.setdefault(str(recorded.hour),{}),model,tokens,sum(cost_parts(a,c,b,applied)))
-        sums=buckets.setdefault(key,[0,0,0,0]);sums[0]+=tokens
-        for i,value in enumerate((a,c,b),1):
-            if value is not None:sums[i]+=value
     # A missing thread and missing rollout leave historical usage, but no
     # current evidence that its old working directory is still its project.
     # Only apply this when both sources were available for comparison.
@@ -295,11 +353,11 @@ def snapshot(db,now,progress,files=None,home=None,calendar_range=None):
     yesterday=(midnight-timedelta(days=1)).strftime('%Y-%m-%d')
     ranges=[('all','',''),('30d',(midnight-timedelta(days=29)).date().isoformat(),''),
             ('7d',(midnight-timedelta(days=6)).date().isoformat(),''),('yesterday',yesterday,yesterday)]
-    cutoff=date.fromisoformat(yesterday)
+    cutoff=current.date()
     calendar_ranges=[date_bounds(period,cutoff) for period in (MONTH,WEEK)]
     if calendar_range:calendar_ranges.append(calendar_range)
     for first,last in dict.fromkeys(calendar_ranges):
-        ranges.append((range_key((first,last)),first.isoformat(),min(last.isoformat(),yesterday)))
+        ranges.append((range_key((first,last)),first.isoformat(),min(last.isoformat(),today)))
     for period,start,end in ranges:
         projects={}
         for path,model,sid,day,tokens,a,c,b,known,original_path,source,applied in grouped:
@@ -337,7 +395,7 @@ def snapshot(db,now,progress,files=None,home=None,calendar_range=None):
             p['model_usage']=sorted(p['model_usage'].values(),key=lambda v:-v['cost'])
             p['session_usage']=sorted(p['session_usage'].values(),key=lambda v:-v['cost'])
         result[period]=sorted(projects.values(),key=lambda p:-p['cost'])
-    return dict(ranges=result,chart_cost=dict(days=chart_days,hours=chart_hours,day=today,currency=settings['currency'],fx=settings['fx']),yesterday=yesterday,calendar_days=sorted({day for _,_,_,day,*_ in grouped}),**progress,limited=limited,unresolved_events=unresolved,source_conflicts=conflicts,parent_conflicts=parent_conflicts,membership_health=membership_health,price_version=PRICE_VERSION,price_revision=price_revision,price_table=prices,price_history=history,price_source=PRICE_SOURCE,checked=now)
+    return dict(ranges=result,chart_cost=dict(days=chart_days,hours=chart_hours,day=today,currency=settings['currency'],fx=settings['fx']),today=today,yesterday=yesterday,calendar_days=sorted({day for _,_,_,day,*_ in grouped}),**progress,limited=limited,unresolved_events=unresolved,source_conflicts=conflicts,parent_conflicts=parent_conflicts,membership_health=membership_health,price_version=PRICE_VERSION,price_revision=price_revision,price_table=prices,price_history=history,price_source=PRICE_SOURCE,checked=now)
 
 def search_rows(data,period='all',query='',archive='active'):
     def norm(s):return unicodedata.normalize('NFKC',s).casefold().replace('\\','/')

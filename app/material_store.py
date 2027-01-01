@@ -185,6 +185,7 @@ def download_material_archive(url,archive,maximum,expected_size,opener,cancel,pr
 class MaterialStore:
     def __init__(self,app_root,state_dir,catalog_override=None):
         self._known_availability={}
+        self._changed_stamps=set()
         self.app_root=Path(app_root);self.state=Path(state_dir);self.base=self.app_root/'outputs/白龙桌宠素材'
         from storage_locations import material_root
         self.location_error=''
@@ -251,18 +252,51 @@ class MaterialStore:
         """Last checked display hint only; never authorizes activation or reuse."""
         return self._known_availability.get(tier,False)
 
+    def _receipt_changes(self,root,tier):
+        receipt=json.loads(checked(root,'.verified.json').read_text(encoding='utf-8'))
+        spec=self.catalog['tiers'][tier]
+        if receipt['id']!=spec['id']:raise MaterialError('素材版本不一致')
+        current={};changed=[]
+        for f in spec['files']:
+            name=f['path'];s=checked(root,name).stat()
+            old=receipt['files'][name]
+            if (not stat.S_ISREG(s.st_mode) or s.st_size!=f['bytes'] or not isinstance(old,list)
+                    or len(old)!=2 or old[0]!=s.st_size or type(old[1]) is not int):
+                raise MaterialError('素材文件或本地校验记录不完整')
+            current[name]=[s.st_size,s.st_mtime_ns]
+            if old!=current[name]:changed.append(f)
+        return current,changed
+
     def _check_available(self,tier):
+        self._changed_stamps.discard(tier)
         if not self.catalog:return tier=='hd'
         root=self.tier_root(tier)
         if tier=='light' and root in (self.base,self.app_root/'build/materials/light'):return (root/'素材清单.json').is_file()
         try:
-            receipt=json.loads((root/'.verified.json').read_text(encoding='utf-8'))
-            if receipt['id']!=self.catalog['tiers'][tier]['id']:return False
-            for f in self.catalog['tiers'][tier]['files']:
-                p=checked(root,f['path']);s=p.stat()
-                if receipt['files'][f['path']]!=[s.st_size,s.st_mtime_ns] or s.st_size!=f['bytes']:return False
-            return True
-        except (OSError,ValueError,KeyError):return False
+            _,changed=self._receipt_changes(root,tier)
+            if changed:self._changed_stamps.add(tier)
+            return not changed
+        except (OSError,ValueError,KeyError,TypeError):return False
+
+    def needs_stamp_check(self):
+        return (not self.card_only and not self.location_error and self.preferred!=self.current
+                and self.preferred in self._changed_stamps)
+
+    def repair_stamps(self,tier,cancel):
+        """Worker only. A matching size is a reason to check bytes, never to trust them."""
+        if not self.needs_stamp_check() or tier!=self.preferred:return None
+        root=self.tier_root(tier)
+        try:
+            current,changed=self._receipt_changes(root,tier)
+            for f in changed:
+                cancelled(cancel)
+                path=checked(root,f['path'])
+                if retry_material_io(lambda:hash_file(path,cancel),cancel)!=f['sha256']:return None
+            if self._receipt_changes(root,tier)[0]!=current:return None
+            cancelled(cancel)
+            if changed:atomic_json(root/'.verified.json',dict(id=self.catalog['tiers'][tier]['id'],files=current))
+            return root if self.available(tier) else None
+        except (OSError,ValueError,KeyError,TypeError):return None
 
     def verify(self,root,tier,cancel=lambda:False,progress=lambda n,t,p:None):
         files=self.catalog['tiers'][tier]['files'];total=sum(f['bytes'] for f in files);done=0

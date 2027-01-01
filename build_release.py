@@ -222,5 +222,5 @@ if __name__=='__main__':
     if args.legacy_formats and not args.package:parser.error('--legacy-formats also requires --package')
     if args.package:
         from build_local import require_release_regression
-        require_release_regression()
+        require_release_regression(allow_patch=False)
     build(args.legacy_formats,application_only=not args.package)

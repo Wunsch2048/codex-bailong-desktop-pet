@@ -7,6 +7,7 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 import threading
+import time
 
 
 def unique_target(home, title, targets):
@@ -38,15 +39,16 @@ class ForegroundTitle:
     def foreground(self):
         import ctypes
         from ctypes import wintypes
-        from desktop_services import codex_desktop_process
+        from desktop_services import codex_desktop_process, FOREGROUND_RETRY_SECONDS
         hwnd = self.api.GetForegroundWindow()
         pid = wintypes.DWORD()
         if not hwnd or not self.api.GetWindowThreadProcessId(hwnd,ctypes.byref(pid)):
             return None
         key = (hwnd,pid.value)
-        if key != self.last:
+        if key != self.last or (self.allowed is None and time.monotonic()>=self.retry_at):
             self.control = None
             self.allowed = codex_desktop_process(pid.value)
+            if self.allowed is None:self.retry_at=time.monotonic()+FOREGROUND_RETRY_SECONDS
             self.last = key
         return key if self.allowed else None
 

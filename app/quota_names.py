@@ -13,6 +13,24 @@ from storage_locations import data_dir
 MAX_NAME = 24
 
 
+def plan_label(plan):
+    return {'plus':'Plus','pro':'Pro','prolite':'Pro Lite','proheavy':'Pro Heavy',
+            'team':'Team','free':'Free','go':'Go','business':'Business',
+            'enterprise':'Enterprise','edu':'Edu'}.get(plan, '')
+
+
+def period_label(cycle):
+    plan=plan_label(cycle.get('plan'))
+    previous=plan_label(cycle.get('previous_plan'))
+    if previous and plan and previous!=plan:
+        return f'{previous} → {plan}  '+('首次观测' if cycle.get('observed_change') else '套餐变更')
+    kind={'natural':'自然重置','extra':'额外补充','inferred':'起点推定','changed':'套餐或窗口变化',
+          'recovered':'历史补录'}.get(cycle.get('kind'),'起点推定')
+    if cycle.get('precedes'):kind='升级前记录（推定）'
+    elif cycle.get('early_rise'):kind='历史补录  提前回升'
+    return '  '.join(filter(None,(plan,kind)))
+
+
 class AccountRow(dict):
     """The private lookup handle must not be copied into serialized snapshots."""
     def __init__(self, identity, **values):

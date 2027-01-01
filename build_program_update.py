@@ -40,5 +40,5 @@ def package(source,destination):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--source',default=str(ROOT/'release/BailongEnhanced'));parser.add_argument('--destination',default=str(ROOT/'release'));args=parser.parse_args()
     from build_local import require_release_regression
-    require_release_regression()
+    require_release_regression(allow_patch=Path(args.source).resolve()==(ROOT/'release/BailongEnhanced').resolve())
     print(json.dumps(package(args.source,args.destination),ensure_ascii=False,indent=2))

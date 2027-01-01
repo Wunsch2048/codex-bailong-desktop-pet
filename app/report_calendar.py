@@ -1,6 +1,6 @@
 """Compact date picker inside the report's existing surface."""
 from calendar import monthrange
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimeZone, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
@@ -118,14 +118,14 @@ class ReportCalendar(QWidget):
     accepted=Signal(object)
     cancelled=Signal()
 
-    def __init__(self, parent, kind, period, selected, cutoff, available=(), cycles=(), chronological_start=None):
+    def __init__(self, parent, kind, period, selected, cutoff, available=(), cycles=(), chronological_start=None, checked=None):
         super().__init__(parent)
         self.setObjectName('reportCalendarPage')
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.kind=kind;self.period=period
         self.natural=kind=='quota'
         self.year_grid=period==MONTH and not self.natural
-        self._set_choices(selected,cutoff,available,cycles,chronological_start)
+        self._set_choices(selected,cutoff,available,cycles,chronological_start,checked)
         self.pixels=round;self.scale_value=10000
         self._grid_key=None;self.buttons={}
         set_theme_style(self,'QWidget#reportCalendarPage{background:#fcfafc;border-radius:17px;}')
@@ -181,7 +181,7 @@ class ReportCalendar(QWidget):
         column.addStretch(1)
         footer=QWidget(self)
         actions=QHBoxLayout(footer);actions.setContentsMargins(13,5,13,9);actions.setSpacing(6)
-        self.jump=control('本轮' if self.natural else {MONTH:'本月',WEEK:'本周',DAY:'昨日'}[period],self.jump_current)
+        self.jump=control('本轮' if self.natural else {MONTH:'本月',WEEK:'本周',DAY:'今天'}[period],self.jump_current)
         self.apply=control('查看周期' if self.natural else '应用筛选',lambda:self.accepted.emit(self.selected),True)
         self.jump.setObjectName('calendarFooterAction');self.apply.setObjectName('calendarFooterAction')
         actions.addWidget(self.jump,1);actions.addWidget(self.apply,2)
@@ -192,16 +192,22 @@ class ReportCalendar(QWidget):
         body.setAutoFillBackground(False)
         self.build()
 
-    def _set_choices(self,selected,cutoff,available,cycles,chronological_start):
+    def _set_choices(self,selected,cutoff,available,cycles,chronological_start,checked):
         self.cutoff=cutoff;self.available=frozenset(available)
+        self.checked=datetime.fromtimestamp(checked) if checked is not None else None
         self.cycles={c['id']:c for c in cycles}
         self.available_periods={date_bounds(self.period,day)[0] for day in self.available}
         self.quota_zone=QTimeZone.systemTimeZone() if self.natural else None
         self.coverage={key:quota_days(c,self.quota_zone) for key,c in self.cycles.items()}
         # A recovered span only records when this account was observed. Its
         # first and last samples need not be real or scheduled resets.
+        # A change in plan can split one running window at the same instant.
+        # Exclude both edges of that split, without losing a real reset later
+        # on the very same local day.
+        changes={c['start'] for c in cycles if c.get('previous_plan') or c.get('observed_change')}
         self.reset_days={moment.date() for c in cycles if not c.get('recovered')
-                         for moment in quota_span(c,self.quota_zone)}
+                         for stamp,moment in zip(quota_bounds(c),quota_span(c,self.quota_zone))
+                         if stamp not in changes}
         self.cycle_order={key:index for index,key in enumerate(self.cycles)}
         self.shared=()
         self.current=(next((key for key,c in self.cycles.items() if not c.get('closed')),next(iter(self.cycles),None)) if self.natural else
@@ -212,9 +218,9 @@ class ReportCalendar(QWidget):
         self.selected=selected
         self.cursor=self.anchor(selected).replace(day=1)
 
-    def refresh_choices(self,selected,cutoff,available=(),cycles=(),chronological_start=None):
+    def refresh_choices(self,selected,cutoff,available=(),cycles=(),chronological_start=None,checked=None):
         previous,cursor,shared=self.selected,self.cursor,self.shared
-        self._set_choices(selected,cutoff,available,cycles,chronological_start)
+        self._set_choices(selected,cutoff,available,cycles,chronological_start,checked)
         if self.natural:
             if previous in self.cycles:
                 self.selected=previous
@@ -224,7 +230,11 @@ class ReportCalendar(QWidget):
         self.build()
 
     def anchor(self,value):
-        return self.coverage[value][0] if self.natural else value
+        if self.natural:return self.coverage[value][0]
+        if self.period==WEEK and value==date_bounds(WEEK,self.cutoff)[0]:
+            # On Jan 1, the selected week can start in the previous December.
+            return self.cutoff
+        return value
 
     def browse(self,step):
         month=self.cursor.year*12+self.cursor.month-1+step*(12 if self.year_grid else 1)
@@ -254,7 +264,7 @@ class ReportCalendar(QWidget):
         self.heading.setText(f'{cursor.year} 年'+('' if self.year_grid else f' {cursor.month} 月'))
         overlap=len(self.shared)>1
         self.switch.blockSignals(True);self.switch.clear()
-        for key_ in self.shared:self.switch.addItem(quota_text(self.cycles[key_],self.quota_zone),key_)
+        for key_ in self.shared:self.switch.addItem(quota_text(self.cycles[key_],self.quota_zone,compact=True),key_)
         self.switch.setCurrentIndex(self.switch.findData(self.selected));self.switch.blockSignals(False)
         self.switch.setVisible(overlap)
         if self.natural:
@@ -262,23 +272,31 @@ class ReportCalendar(QWidget):
             self.range.setText(quota_text(cycle,self.quota_zone))
             has_reset=(cycle.get('reset_at') or 0)>cycle['start']
             state='已结束' if cycle.get('closed') else '进行中，预计重置' if has_reset else '进行中，尚无重置时间'
-            if cycle.get('recovered'):state='历史补录，按记录时段显示'
+            if cycle.get('recovered') or cycle.get('previous_plan') or cycle.get('kind')=='extra':
+                from quota_names import period_label
+                state=period_label(cycle)
             start,end=quota_bounds(cycle)
             first_zone=quota_zone_name(quota_local_time(start,self.quota_zone))
             last_zone=quota_zone_name(quota_local_time(end,self.quota_zone)) if has_reset or cycle.get('closed') else first_zone
             zones=first_zone if first_zone==last_zone else f'{first_zone} → {last_zone}'
-            if overlap:
-                state=('同日有多段，请选择时间' if any(self.cycles[k].get('recovered') for k in self.shared)
+            if overlap and not (cycle.get('previous_plan') or cycle.get('precedes')
+                                or cycle.get('early_rise') or cycle.get('kind')=='extra'):
+                state=('同日有多段，请选择时间' if any(self.cycles[k].get('recovered') or
+                                                   self.cycles[k].get('previous_plan') for k in self.shared)
                        else '重置日有两轮，请选择时间')
             self.note.setText(state+f' / {zones}')
         else:
             bounds=date_bounds(self.period,self.selected)
-            self.range.setText(period_text(self.period,bounds,cost=self.kind=='projects',full=True))
-            self.note.setText(f'统计至 {self.cutoff.month}/{self.cutoff.day}' if bounds[-1]>self.cutoff else '')
-            self.jump.setText('最近有用量' if self.kind=='models' and self.current!=date_bounds(self.period,self.cutoff)[0] else {MONTH:'本月',WEEK:'本周',DAY:'昨日'}[self.period])
+            self.range.setText(period_text(self.period,bounds,cost=self.kind=='projects',full=True,reference=self.cutoff))
+            through=self.cutoff.strftime('%Y/%m/%d') if bounds[0].year!=bounds[1].year else f'{self.cutoff.month}/{self.cutoff.day}'
+            if self.checked and self.checked.date()==self.cutoff:through+=self.checked.strftime(' %H:%M')
+            self.note.setText(f'统计至 {through}' if bounds[0]<=self.cutoff<=bounds[-1] else '')
+            self.jump.setText('最近有用量' if self.kind=='models' and self.current!=date_bounds(self.period,self.cutoff)[0] else {MONTH:'本月',WEEK:'本周',DAY:'今天'}[self.period])
         self.note.setVisible(bool(self.note.text()))
         self.range.setVisible(not overlap and not self._compact_height)
-        self.compact_title.setText(self.page_title.text() if overlap else self.range.text())
+        compact=quota_text(cycle,self.quota_zone,compact=True) if self.natural else self.range.text()
+        self.compact_title.setText(self.page_title.text() if overlap else compact)
+        self.compact_title.setAccessibleDescription(self.range.text())
         grid_key=key(cursor);rebuild=grid_key!=self._grid_key
         if rebuild:
             self._grid_key=grid_key

@@ -155,9 +155,10 @@ class SurfacePolicy(QObject):
             # Clicking the pet from Codex is still part of that interaction.
             if self.foreground_codex and not pet._focus_hidden:return
         key=(hwnd,pid)
-        if key!=self.foreground_key:
-            from desktop_services import codex_desktop_process
+        if key!=self.foreground_key or (self.foreground_codex is None and time.monotonic()>=self.focus_retry_at):
+            from desktop_services import codex_desktop_process,FOREGROUND_RETRY_SECONDS
             self.foreground_key=key;self.foreground_codex=codex_desktop_process(pid)
+            if self.foreground_codex is None:self.focus_retry_at=time.monotonic()+FOREGROUND_RETRY_SECONDS
         pet._focus_editor_override=False
         pet.set_focus_hidden(not self.foreground_codex)
 

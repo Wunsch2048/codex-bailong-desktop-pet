@@ -39,13 +39,15 @@ def account_reset_text(value,now=None):
 def normalized_item(item,scheduled=False):
     if not isinstance(item,dict):return None
     stamp=epoch(item.get('announced_at'))
-    if stamp is None:return None
+    deadline=epoch(item.get('scheduled_for')) if scheduled else None
+    if stamp is None and (deadline is None or item.get('announced_at') not in (None,'')):return None
     text=item.get('display_text') or item.get('text') or ''
     text=clean_text(re.sub(r'https?://\S+','',text),110)
     raw_id=str(item.get('tweet_id') or '')
-    ident=raw_id if re.fullmatch(r'\d{5,30}',raw_id) else hashlib.sha256(f"{stamp}|{item.get('reset_type')}".encode()).hexdigest()[:24]
+    basis=stamp if stamp is not None else f'planned-{deadline}'
+    ident=raw_id if re.fullmatch(r'\d{5,30}',raw_id) else hashlib.sha256(f"{basis}|{item.get('reset_type')}".encode()).hexdigest()[:24]
     result={'id':ident,'announced':stamp,'reset_type':str(item.get('reset_type') or 'unknown')[:24], 'text':text}
-    if scheduled:result['scheduled']=epoch(item.get('scheduled_for'))
+    if scheduled:result['scheduled']=deadline
     return result
 
 def normalize_feed(data):
@@ -257,15 +259,19 @@ class ResetTracker:
                                'text':f"站点收录 {local_time(e['announced'])}：{e['text'] or '有新的重置公告，请查看来源。'}"})
         # Preserve the most recent IDs rather than arbitrary set ordering.
         ordered=list(dict.fromkeys([e['id'] for e in feed['events']]+self.state.get('seen',[])))[:256]
-        schedule_ids=list(dict.fromkeys(([schedule_key(feed['scheduled'])] if feed.get('scheduled') else [])+self.state.get('schedules',[])))[:128]
+        candidate=feed.get('scheduled')
+        dated=candidate and epoch(candidate.get('announced')) is not None
+        schedule_ids=list(dict.fromkeys(([schedule_key(candidate)] if dated else [])+self.state.get('schedules',[])))[:128]
         # Missing schedule data is not proof of fulfilment. Retain an announcement
         # across polls/restarts until a matching confirmed event supersedes it.
         pending=pending_reset(self.snapshot)
         resolved=self.state.get('resolved',[])
         confirmed_schedules=self.state.get('confirmed_schedules',[])
-        candidate=feed.get('scheduled')
+        # A deadline without a publication time is display-only. It neither
+        # displaces a confirmed notice nor persists after the feed drops it.
+        if pending and epoch(pending.get('announced')) is None:pending=None
         if candidate and candidate['id'] not in confirmed_schedules and (
-            pending is None or candidate['announced']>=(epoch(pending.get('announced')) or 0)
+            pending is None or (dated and candidate['announced']>=(epoch(pending.get('announced')) or 0))
         ):
             candidate_id=candidate['id']
             if candidate_id not in resolved:
@@ -289,7 +295,7 @@ class ResetTracker:
             resolved=list(dict.fromkeys([pending['id']]+resolved))[:128]
             pending=None
         snapshot={'scheduled':pending,'pending':pending,'latest':feed['events'][0] if feed['events'] else None,'checked':now}
-        if self.state.get('initialized') and pending and schedule_key(pending) not in schedules:
+        if self.state.get('initialized') and pending and epoch(pending.get('announced')) is not None and schedule_key(pending) not in schedules:
             alerts.append({'kind':'scheduled','title':'Codex 有新的重置安排','text':schedule_text(snapshot,now)})
         state={'initialized':True,'seen':ordered,'schedules':schedule_ids,'resolved':resolved,
                'confirmed_schedules':confirmed_schedules,'snapshot':snapshot}

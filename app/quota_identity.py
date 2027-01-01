@@ -8,6 +8,9 @@ import re
 
 
 SHARED = frozenset(('team', 'business', 'enterprise', 'edu', 'education', 'enterprise_cbp', 'business_cbp'))
+# Keep minor server rounding but do not conflate distinct fixed clocks
+# within one minute. Wider searches in the ledger are for vetoes only.
+CLOCK_SLOP = 5
 
 
 class QuotaWindows(list):
@@ -126,7 +129,18 @@ def matches_window(windows, live):
         if not active or not item or (item.get('plan') and active.get('plan') and item['plan'] != active['plan']):
             return False
         end, target = item.get('resetsAt'), active.get('resetsAt')
-        if not end or not target or abs(end - target) > 60:
+        if not end or not target or abs(end - target) > CLOCK_SLOP:
             return False
         matched = True
     return matched
+
+
+def needs_confirmation(windows, previous):
+    """A session log alone must not announce an apparent refill."""
+    for item in windows:
+        old=next((w for w in previous if w.get('name')==item.get('name')),None)
+        if not old:continue
+        was,now=old.get('remaining'),item.get('remaining')
+        if isinstance(was,(int,float)) and isinstance(now,(int,float)) and now>was:
+            if now>=99 or now-was>1:return True
+    return False

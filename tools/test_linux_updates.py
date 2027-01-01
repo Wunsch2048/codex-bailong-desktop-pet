@@ -66,19 +66,44 @@ class LinuxUpdateTests(unittest.TestCase):
 
     def test_program_only_release_has_no_compatible_update_even_with_api_limit(self):
         """纯程序发布在主通道和备用通道均不可安装，也不读取程序包"""
-        for limited in (False, True):
+        for status in (None, 403, 408, 429, 502, "timeout"):
             calls = []
             def opener(url, headers=None):
                 """备用通道只提供公开校验清单，任何包体请求都使测试失败"""
                 calls.append(url)
                 if url.endswith('/releases/latest'):
-                    if limited:raise HTTPError(url, 429, 'limited', {}, None)
+                    if status == "timeout":raise TimeoutError()
+                    if status:raise HTTPError(url, status, "unavailable", {}, None)
                     return Response(json.dumps(payload('1.3.1')).encode())
                 self.assertTrue(url.endswith('/SHA256SUMS.txt'))
                 return Response(('a' * 64 + '  bailong-desktop-pet-1.3.1-windows-x64.zip\n').encode())
-            with self.subTest(limited=limited), self.assertRaises(NoRelease):
+            with self.subTest(status=status), self.assertRaises(NoRelease):
                 check_release('1.3.0', opener, state_dir=self.root, allow_program=False)
-            self.assertEqual(len(calls), 2 if limited else 1)
+            self.assertEqual(len(calls), 2 if status else 1)
+
+    def test_transient_discovery_failure_selects_only_animation_from_mixed_release(self):
+        """备用通道有多个平台的附件时，Linux 只读动画描述。"""
+        import hashlib
+        manifest = b'{"version":"1.3.1"}'
+        animation = 'bailong-desktop-pet-1.3.1-animation.json'
+        checksums = (hashlib.sha256(manifest).hexdigest() + '  ' + animation + '\n' +
+                     'b' * 64 + '  bailong-desktop-pet-1.3.1-program.json\n' +
+                     'c' * 64 + '  bailong-desktop-pet-1.3.1-program.zip\n').encode()
+        calls = []
+
+        def opener(url, headers=None):
+            calls.append(url.rsplit('/', 1)[-1])
+            if url.endswith('/releases/latest'):
+                raise TimeoutError()
+            if url.endswith('/SHA256SUMS.txt'):
+                return Response(checksums)
+            self.assertTrue(url.endswith('/' + animation))
+            return Response(manifest)
+
+        # Use the same version to check selection without starting an update.
+        result = check_release('1.3.1', opener, state_dir=self.root, allow_program=False)
+        self.assertEqual((result.kind, result.asset_name), ('animation', animation))
+        self.assertEqual(calls, ['latest', 'SHA256SUMS.txt', animation])
 
     def test_program_and_full_packages_are_blocked_at_every_execution_entry(self):
         """直接调用控制器、工作线程或安装回调也不能启动 Windows 处理"""

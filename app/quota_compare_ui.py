@@ -16,11 +16,47 @@ from project_cost_ui import ExplanationOverlay
 from quota_history import (capacity_reference,current_reference,cycle_label,segment_hover,REFERENCE_BADGE_MIN,
                            REFERENCE_BADGE_DROP,REFERENCE_BASELINE_DROP,STRICT_BADGE_REMAINING)
 from report_metrics import ReportMetricPair
-from report_dates import quota_text
+from report_dates import axis_dates,quota_local_time,quota_text
+from quota_names import period_label
 
 
-def date_text(stamp):
-    return datetime.fromtimestamp(stamp).strftime('%m/%d')
+def date_text(stamp,*,clock=False):
+    moment=quota_local_time(stamp).toPython()
+    fmt='%Y/%m/%d' if moment.year!=datetime.now().year else '%m/%d'
+    return moment.strftime(fmt+(' %H:%M' if clock else ''))
+
+
+def last_estimate(c):
+    return date_text(c['estimate_as_of'],clock=True)
+
+
+class ReferenceLabel(QLabel):
+    """Reserve the theme's yellow for a usable, descriptive difference."""
+    numeric = False
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName('quota_reference_change')
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setWordWrap(True)
+        self.refresh_theme_colors()
+
+    def refresh_theme_colors(self):
+        from theme_registry import palette
+        p=palette()
+        style=(f"font-size:13px;font-weight:600;background:{p['referenceBg']};"
+               f"color:{p['referenceBadge']};padding:3px 5px;border-radius:6px;"
+               if self.numeric else f"font-size:12px;background:transparent;color:{p['muted']};")
+        if self.styleSheet()!=FONT_CSS+style:self.setStyleSheet(FONT_CSS+style)
+
+
+def rise_text(c):
+    """Bounds of an observed change; neither endpoint is a claimed reset."""
+    a,b=(quota_local_time(t) for t in c['rise_span'])
+    pattern='yyyy/MM/dd HH:mm' if a.date().year()!=b.date().year() or a.date().year()!=datetime.now().year else 'MM/dd HH:mm'
+    if a.offsetFromUtc()!=b.offsetFromUtc():
+        return a.toString(pattern+' ttt')+' – '+b.toString(pattern+' ttt')
+    return a.toString(pattern)+' – '+b.toString('HH:mm' if a.date()==b.date() else pattern)
 
 
 def text_label(text='',size=11,primary=False):
@@ -69,7 +105,13 @@ class CyclePlot(QWidget,RasterChart,ComboChart):
             height=chart.height()*c['used']/self._max
             used_width=max(2,width*.55)
             left=x+(width-used_width)/2 if c.get('recovered') else x
-            dynamic.fillPath(bar_shape(QRectF(left,chart.bottom()-height,used_width,height)),QColor(theme_color(ACCENT)))
+            # A few million beside a multi-billion cycle can be less than
+            # one device pixel. Keep a baseline tick only for actual use.
+            tick=1.5/self.devicePixelRatioF()
+            if 0<height<tick:
+                dynamic.fillRect(QRectF(left,chart.bottom()-tick,used_width,tick),QColor(theme_color(ACCENT)))
+            else:
+                dynamic.fillPath(bar_shape(QRectF(left,chart.bottom()-height,used_width,height)),QColor(theme_color(ACCENT)))
             if c['id']==self.selected_id:
                 cx=x+width/2
                 p.save();p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -80,23 +122,32 @@ class CyclePlot(QWidget,RasterChart,ComboChart):
             # Crossing a 4px paint gap must not destroy and recreate the popup.
             rect=QRectF(chart.left()+i*slot,chart.top(),slot,chart.height())
             self.hits.append((rect,c))
-            label=date_text(c['start'])
-            if c.get('end'):label+=' 至 '+date_text(c['end'])
+            # Keep the actual reset, not the last scan or the preceding civil day.
+            end=c.get('end') if c.get('closed') else c.get('reset_at') or c.get('end')
+            first=quota_local_time(c['start']).date().toString('yyyy-MM-dd')
+            last=quota_local_time(end).date().toString('yyyy-MM-dd') if end else first
+            left,right=axis_dates(first,last)
+            label=left+' 至 '+right if end else left
             rows=[('已用 Token',compact_tokens(c['used']),theme_color(ACCENT)),
                   ('估算容量',compact_tokens(estimate) if estimate else '暂无估算',theme_color(SELECTED))]
             low,high=c.get('estimate_low'),c.get('estimate_high')
             has_range=bool(estimate and low and high and low<high)
             if has_range:rows.append(('估算范围',f'{compact_tokens(low)} 至 {compact_tokens(high)}',None))
+            if c.get('estimate_as_of'):rows.append(('上次估算',last_estimate(c),None))
             if c.get('recovered'):rows=rows[:1]
             if c.get('remaining') is not None:
                 rows.append(('末次剩余' if c.get('recovered') else '剩余额度',f"{c['remaining']:g}%",None))
+            if c.get('rise_span'):rows.append(('回升区间',rise_text(c),None))
             subtitle='按片段推算，随用法变化' if has_range and 'segments' in c else '历史额度周期'
-            if c.get('recovered'):subtitle='历史补录，仅含可核对的用量'
-            self._combo_records.append(dict(rect=rect,label=label,subtitle=subtitle,rows=rows))
+            detail=period_label(c) if c.get('recovered') or c.get('plan') else ''
+            self._combo_records.append(dict(rect=rect,label=label,subtitle=detail or subtitle,
+                                            header_note=detail,rows=rows))
         p.setPen(QColor(theme_color(MUTED)))
         if self.cycles:
-            p.drawText(QRectF(chart.left(),77,48,16),Qt.AlignmentFlag.AlignLeft,date_text(self.cycles[0]['start']))
-            p.drawText(QRectF(chart.right()-48,77,48,16),Qt.AlignmentFlag.AlignRight,date_text(self.cycles[-1]['start']))
+            first,last=(quota_local_time(c['start']).date().toString('yyyy-MM-dd') for c in (self.cycles[0],self.cycles[-1]))
+            left,right=axis_dates(first,last)
+            p.drawText(QRectF(chart.left(),77,chart.width()/2,16),Qt.AlignmentFlag.AlignLeft,left)
+            p.drawText(QRectF(chart.center().x(),77,chart.width()/2,16),Qt.AlignmentFlag.AlignRight,right)
         else:p.drawText(chart,Qt.AlignmentFlag.AlignCenter,'暂无历史额度记录')
     def mouseMoveEvent(self,event):
         self.inspect_at(event.position())
@@ -167,11 +218,28 @@ def cycle_messages(c,history,previous=None):
                           reason='确认登录后会显示该账号的历史记录。',coverage=0,show_coverage=False)
         return dict(estimate='等待周额度记录',title='暂无可对比周期',reason='记录额度与 Token 后，才能估算可用总量。',coverage=0,show_coverage=False)
     if c.get('recovered'):
+        if c.get('precedes'):
+            return dict(estimate='仅计入可核对的用量',title='套餐变更前的记录',
+                        reason='同一会话在升级前后的重置时间一致，且与实时读数相符。仅供查看，不参与估算。',coverage=0,show_coverage=False)
+        if c.get('reviewed'):
+            note=('回升区间 '+rise_text(c)+'，具体来源未确认。' if c.get('rise_span') else
+                  '日期按实际观测时段显示，仅供查看，不参与额度估算和涨跌对比。')
+            return dict(estimate='已核对本机历史记录',title='原定重置前额度已回升' if c.get('early_rise') else '分账前的记录',
+                        reason=note,coverage=0,show_coverage=False)
+        if c.get('early_rise'):
+            return dict(estimate='仅计入可核对的用量',title='原定重置前额度已回升',
+                        reason='日期按实际观测时段显示，具体补充时间和来源未确认。',coverage=0,show_coverage=False)
         return dict(estimate='仅计入可核对的用量',title='分账前的记录',
                     reason='日期按实际观测时段显示，不参与容量估算和涨跌对比。',coverage=0,show_coverage=False)
     if c.get('unassigned'):
         return dict(estimate='仅计入已确认用量',title='部分用量无法归属',
                     reason='有重叠窗口或缺少记录，本轮暂不估算。',coverage=0,show_coverage=False)
+    if c.get('estimate_as_of'):
+        return dict(estimate='上次估算 '+last_estimate(c),title='暂停涨跌对比',
+                    reason='正在补齐记录，暂时保留上次估算。',coverage=0,show_coverage=False)
+    if history.get('conflict'):
+        return dict(estimate='部分记录待确认',title='暂停涨跌对比',
+                    reason='不同账号的额度周期重叠，暂时无法可靠对比。',coverage=0,show_coverage=False)
     drop=c.get('drop',0);estimate=c.get('estimated_total')
     if history.get('pending'):estimate_note='正在补齐历史记录'
     elif not c.get('complete'):estimate_note='记录受限，暂不估算'
@@ -187,7 +255,7 @@ def cycle_messages(c,history,previous=None):
         match=c.get('segment_comparison',{})
         change=c.get('change')
         title=(f'相近用法容量 {change:+.1f}%' if change is not None else '同条件涨跌暂不能判断')
-        if match.get('blocked')=='baseline':title='暂无可比周期'
+        if match.get('blocked')=='baseline':title='同条件对比受限'
         if match.get('blocked')=='records':title='对比记录不全'
         return dict(estimate=estimate_note,title=title,reason=segment_hover(c,match,match.get('reason','')),
                     coverage=c.get('segment_drop',0),show_coverage=False)
@@ -255,7 +323,7 @@ class QuotaCompareView(QWidget):
             if name=='previous_capacity':self.baseline_title=label
             value=text_label('—',16,True);setattr(self,name,value);column.addWidget(value);pair.addLayout(column,1)
         box.addWidget(self.capacity_pair)
-        self.reference=text_label('',12);self.reference.setObjectName('quota_reference_change');self.reference.setWordWrap(True);box.addWidget(self.reference)
+        self.reference=ReferenceLabel();box.addWidget(self.reference)
         self.comparison=text_label('',12,True);self.comparison.setWordWrap(True);box.addWidget(self.comparison)
         self.comparison_reason=text_label();self.comparison_reason.setWordWrap(True);box.addWidget(self.comparison_reason)
         self.coverage_text=text_label();box.addWidget(self.coverage_text)
@@ -326,7 +394,7 @@ class QuotaCompareView(QWidget):
         self.explanation=ExplanationOverlay(host,'估算与对比条件',[
             ('估算总量','已记录的额度下降达到 5 个百分点，且对应 Token 记录完整、额度新鲜、读数连续。'),
             ('同条件对比',f'仅对照同一账号、同套餐和同类重置周期。周剩余降到 {STRICT_BADGE_REMAINING}% 后，至少要有三对模型、档位和用量结构相近的片段，方向一致、估算范围不重叠且达到提醒阈值。'),
-            ('参考差异',f'每段至少观察 5 个百分点，取多段中位数。两轮各按当轮用法估算，积累 {REFERENCE_BADGE_DROP} 个有效百分点且估算趋稳后显示参考差异。'),
+            ('参考差异',f'按两轮各自的用法估算。本轮和对照周期分别观察至少 {REFERENCE_BADGE_DROP}、{REFERENCE_BASELINE_DROP} 个有效百分点，最近三次估算趋稳后显示黄色参考。差异小于 {REFERENCE_BADGE_MIN}% 时，悬停可看具体数值。'),
             ('本轮记录',self.quality)])
     def set_snapshot(self,snapshot):
         latest=snapshot.get('quota_history') or {}
@@ -338,9 +406,20 @@ class QuotaCompareView(QWidget):
             row=rows[0] if len(rows)==1 else None
             live=list(row['cycles']) if row else []
             prefix=f"{active}/archive/"
-            archived=[c for c in latest.get('recovered',()) if live and c.get('recovered')
-                      and c.get('closed') and str(c.get('id','')).startswith(prefix)
-                      and c.get('end',float('inf'))<=live[-1]['start']]
+            archived=[]
+            for c in latest.get('recovered',()):
+                if (not live or not c.get('recovered') or not c.get('closed') or
+                        not str(c.get('id','')).startswith(prefix)):continue
+                first=live[-1]
+                if c.get('precedes'):
+                    # Trim only the inferred start in the display copy. The
+                    # gap between plans is not a measured quota interval.
+                    observed=first.get('first_observed')
+                    if (archived or first['id']!=c['precedes'] or first['kind']!='inferred'
+                            or not observed or c['end']>observed or first['start']>=observed):continue
+                    live[-1]=dict(first,start=observed,previous_plan=c['plan'],observed_change=True)
+                if c.get('end',float('inf'))<=(archived[-1] if archived else live[-1])['start']:
+                    archived.append(c)
             latest=dict(latest,active=active if row else None,accounts=[row] if row else [],
                         cycles=live+archived,recovered=archived)
         def identity(ledger):
@@ -373,7 +452,7 @@ class QuotaCompareView(QWidget):
             self.choice.setCurrentIndex(self.choice.findData(self.selected_id));self.choice.blockSignals(blocked)
         self.update_selected()
     def caption(self,c):
-        return self.cycle_title(c)+'  '+datetime.fromtimestamp(c['start']).strftime('%m/%d %H:%M')
+        return self.cycle_title(c)+'  '+date_text(c['start'],clock=True)
     def cycle_title(self,c):
         if c.get('recovered'):return '历史补录'
         if not c['closed']:return '本轮额度'
@@ -406,18 +485,22 @@ class QuotaCompareView(QWidget):
         if matched.get('sign'):
             current_total=round(matched['current']['total'])
             previous_total=round(matched['previous']['total'])
-        self.capacity_pair.setVisible(bool(older and (current_total or previous_total)))
+        held=any(item and item.get('estimate_as_of') for item in (c,older))
+        blocked=any(self.history.get(k) for k in ('partial','pending','conflict'))
+        self.capacity_pair.setVisible(bool(older and not held and not blocked and (current_total or previous_total)))
         self.current_capacity.setText(compact_tokens(current_total) if current_total else '—')
         self.previous_capacity.setText(compact_tokens(previous_total) if previous_total else '—')
-        self.baseline_title.setText('对照 '+datetime.fromtimestamp(older['start']).strftime('%m/%d') if older and older.get('start') else '对照周期')
+        self.baseline_title.setText('对照 '+date_text(older['start']) if older and older.get('start') else '对照周期')
         reference_for=capacity_reference if c and c['closed'] else current_reference
-        reference=reference_for(c,older,self.history.get('pending',False))
+        reference=reference_for(c,older,blocked or held)
         change=reference['change']
         observing=reference.get('observing')
+        self.reference.numeric=change is not None
+        self.reference.refresh_theme_colors()
         self.reference.setVisible(bool(observing or change is not None) and (not c or c.get('change') is None or bool(c.get('comparison_block'))))
         self.reference.setText(('初步参考差异 ' if reference['preliminary'] else '参考差异 ')+
                                (f'{change:+.1f}%' if change else '0.0%')+
-                               (' · 未达卡片提示门槛' if change is not None and abs(change)<REFERENCE_BADGE_MIN else ' · 按各自用法'))
+                               '  按各自用法')
         if observing:
             self.reference.setText('参考差异观察中')
             if c and 'segments' in c:
@@ -431,7 +514,9 @@ class QuotaCompareView(QWidget):
         self.reference.setAccessibleDescription(reference_note)
         presentation=cycle_messages(c,self.history,older)
         self.comparison_heading.setVisible(not (c and c.get('recovered')))
-        self.estimate_hint.setText(presentation['estimate']);self.estimate_hint.setVisible(not c or not c.get('estimated_total'));self.comparison.setText(presentation['title']);self.comparison_reason.setText(presentation['reason'])
+        self.estimate_hint.setText(presentation['estimate'])
+        self.estimate_hint.setVisible(not c or not c.get('estimated_total') or bool(c.get('estimate_as_of')))
+        self.comparison.setText(presentation['title']);self.comparison_reason.setText(presentation['reason'])
         self.coverage.setVisible(presentation['show_coverage']);self.coverage_text.setVisible(presentation['show_coverage'])
         self.coverage.setValue(round(min(20,presentation['coverage'])*10));self.coverage_text.setText(f"已观察 {presentation['coverage']:g} / 20 个百分点")
         if not c:
@@ -439,12 +524,11 @@ class QuotaCompareView(QWidget):
             self.metrics.set_values('—','—');self.quality='缺少额度记录，无法只靠 Token 还原总量。';return
         self.choice.title=quota_text(c);self.choice.short_title=quota_text(c,compact=True)
         self.choice.setAccessibleDescription(self.choice.title);self.choice.animate_caption(self.choice.title,False)
-        kind={'natural':'自然重置','extra':'额外补充','inferred':'起点推定','changed':'套餐或窗口变化',
-              'recovered':'历史补录'}.get(c['kind'],'起点推定')
-        self.period_line.setText(kind);self.period_line.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.period_line.setText(period_label(c));self.period_line.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.metrics.set_values('—' if c.get('unassigned') and not c['used'] else compact_tokens(c['used']),compact_tokens(c['estimated_total']) if c['estimated_total'] else '—')
         parts=[]
         if c.get('recovered'):parts.append('仅汇总可核对的历史用量，不参与当前额度估算。')
+        elif c.get('estimate_as_of'):parts.append('上次估算 '+last_estimate(c))
         elif self.history.get('pending'):parts.append('正在补齐历史记录')
         elif not c['complete']:parts.append('部分记录受限')
         elif c.get('cached'):parts.append('保留上次完整统计')

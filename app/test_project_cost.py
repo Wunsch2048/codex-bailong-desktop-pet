@@ -45,13 +45,14 @@ class CostTests(unittest.TestCase):
                 db.commit()
                 data=snapshot(db,now,dict(pending=False,errors=0))
             week=range_key((date(2026,11,16),date(2026,11,22)))
-            self.assertEqual(data['ranges'][week][0]['tokens'],1000)
+            self.assertEqual(data['ranges'][week][0]['tokens'],2000)
+            self.assertEqual(data['ranges']['yesterday'][0]['tokens'],1000)
             selected=data['ranges'][key][0]
-            self.assertEqual(selected['tokens'],2000)
+            self.assertEqual(selected['tokens'],3000)
             self.assertEqual(data['calendar_days'],['2026-10-31','2026-11-01','2026-11-16','2026-11-17'])
-            self.assertEqual(detail_snapshot(path,selected,key,now=now)[0]['tokens'],2000)
+            self.assertEqual(detail_snapshot(path,selected,key,now=now)[0]['tokens'],3000)
             exported=list(export_rows(data,key,'','all'))[0]
-            self.assertEqual((exported['range_start'],exported['range_end'],exported['tokens']),('2026-11-01','2026-11-30',2000))
+            self.assertEqual((exported['range_start'],exported['range_end'],exported['tokens']),('2026-11-01','2026-11-17',3000))
     def test_legacy_models_are_priced_without_inventing_unknown_or_incomplete_costs(self):
         from project_cost import rate
         self.assertEqual(rate('gpt-6-sol-2026-09-22'),(2,.2,10))

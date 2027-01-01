@@ -1,5 +1,6 @@
 """Read-only adapter for versioned desktop unread metadata; no UI guessing."""
-import json,re,sqlite3,time
+import hashlib,json,re,sqlite3,time
+from functools import lru_cache
 from pathlib import Path
 from contextlib import closing
 
@@ -144,22 +145,56 @@ def conversation_names(home,ids):
             return found
     except (OSError,sqlite3.Error,ValueError):return {}
 
-def read_unread_sessions(home):
+def _identity_hash(*parts):
+    return hashlib.sha256(json.dumps(parts,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+
+
+@lru_cache(maxsize=16)
+def _read_group(home,owner):
+    """Match the two desktop v1 namespaces using the same actual account/user pair.
+
+    Thread creators only supply candidate pairs. Neither the newest thread nor
+    the thread being read identifies the signed-in user. Cache only the two
+    opaque keys, never login data. Misses can be retried after a new thread.
+    """
+    with closing(sqlite3.connect((home/'state_5.sqlite').as_uri()+'?mode=ro',uri=True,timeout=.06)) as db:
+        for account,user in db.execute("""SELECT DISTINCT creator_account_id,creator_user_id FROM threads
+                WHERE creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL LIMIT 64"""):
+            if not all(isinstance(v,str) and v for v in (account,user)):continue
+            if _identity_hash(user,account)==owner:
+                return _identity_hash('chatgpt',account,user)
+    raise LookupError('no matching desktop owner')
+
+
+def _unread_snapshot(home):
     try:
-        root=json.loads((Path(home)/'.codex-global-state.json').read_text(encoding='utf-8'))
+        home=Path(home)
+        root=json.loads((home/'.codex-global-state.json').read_text(encoding='utf-8'))
         data=root.get('electron-thread-read-state-v1') if isinstance(root,dict) else None
         if not isinstance(data,dict) or data.get('version')!=1:return None
         groups=data.get('unreadByIdentity')
         if not isinstance(groups,dict):return None
+        if 'electron-renderer-content-owner' in root:
+            owner=root['electron-renderer-content-owner']
+            if not isinstance(owner,str) or not re.fullmatch('[a-f0-9]{64}',owner):return None
+            group=_read_group(home,owner)
+            groups={group:groups.get(group)}
+        # Legacy clients have no owner. Require all groups to be readable
+        # and respect every local unread veto in that case.
         found=False;unread=set()
         for hosts in groups.values():
             if not isinstance(hosts,dict):return None
             for host,ids in hosts.items():
                 if not host.startswith('local:'):continue
-                if not isinstance(ids,list) or not all(isinstance(x,str) for x in ids):return None
+                if not isinstance(ids,list) or not all(isinstance(x,str) and x for x in ids):return None
                 found=True;unread.update(session_id(x) for x in ids)
-        return unread if found else None
-    except (OSError,ValueError,UnicodeError):return None
+        return (tuple(sorted(groups)),unread) if found else None
+    except (OSError,ValueError,LookupError,sqlite3.Error,RecursionError):return None
+
+
+def read_unread_sessions(home):
+    snapshot=_unread_snapshot(home)
+    return snapshot[1] if snapshot else None
 
 def read_tracking_probe(home):
     """Verify current marker shape and an actual read-only publication query."""
@@ -183,8 +218,11 @@ def read_tracking_probe(home):
 
 def seen_completed_turns(home,pending,continuations=None):
     if not pending:return []
-    home=Path(home);unread=read_unread_sessions(home)
-    if unread is None:return []
+    unread=read_unread_sessions(home)
+    return _seen_turns(Path(home),pending,continuations,unread) if unread is not None else []
+
+
+def _seen_turns(home,pending,continuations,unread):
     aliases=continuations or {}
     unread=unread|{aliases[s] for s in unread if s in aliases}
     keys=[(session_id(s),str(t)) for s,t in pending if session_id(s) not in unread and t]
@@ -223,7 +261,11 @@ class ReadAcknowledgements:
     def __init__(self,settle_seconds=4):self.first_read={};self.settle_seconds=settle_seconds
     def poll(self,home,pending,now=None,continuations=None):
         now=time.monotonic() if now is None else now
-        candidates=seen_completed_turns(home,pending,continuations)
+        snapshot=_unread_snapshot(home) if pending else None
+        scope,unread=snapshot if snapshot else (None,None)
+        if scope!=getattr(self,'scope',None):self.first_read.clear()
+        self.scope=scope
+        candidates=_seen_turns(Path(home),pending,continuations,unread) if snapshot else []
         self.first_read={key:self.first_read.get(key,now) for key in candidates}
         return [key for key in candidates if now-self.first_read[key]>=self.settle_seconds]
 

@@ -193,6 +193,65 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(up['unassigned'],{})
         self.assertEqual(down['unassigned'],{})
 
+    def verified_history(self):
+        readings=[]
+        for offset in (-WEEK,0):
+            readings.append((A,anchor(EA+offset,100,offset)))
+            for step in (1,2,3):
+                self.add(offset+20*step,10000 if offset else 20000,EA+offset,100-10*step)
+        cache={}
+
+        def replay(at, pairs=(), *, key=A, pending=False, errors=0, complete=True):
+            return account_snapshot(self.db,key,None,START+at,complete,dict(pending=pending,errors=errors),
+                                    {},pairs,cache=cache)[0]
+        self.assertEqual(replay(100,readings)['anomaly']['change'],100)
+        return replay
+
+    def test_partial_scan_keeps_only_last_verified_estimates_while_usage_advances(self):
+        replay=self.verified_history()
+        self.add(120,60000,EA,60)
+        for state in (dict(pending=True),dict(errors=1),dict(complete=False)):
+            history=replay(150,**state)
+            c,old=history['cycles']
+            self.assertEqual([x['estimated_total'] for x in (c,old)],[200000,100000])
+            self.assertEqual((c['estimate_as_of'],c['used'],c['remaining']),(START+100,120000,60))
+            self.assertFalse(c['complete'] or c['eligible'] or c['segments'])
+            self.assertIsNone(c['change']);self.assertIsNone(history['anomaly'])
+            self.assertIsNone(visible_quota_change(dict(quota_history=history),
+                [dict(name='一周',plan='plus',resetsAt=EA,remaining=60)],now=START+150))
+        normal=replay(170)
+        self.assertNotIn('estimate_as_of',normal['cycles'][0])
+        self.assertEqual(normal['anomaly']['change'],100)
+
+    def test_changed_evidence_drops_only_affected_estimate_and_logout_clears_all(self):
+        replay=self.verified_history()
+        self.db.execute("""UPDATE quota_workload_events SET speed=''
+            WHERE fingerprint IN (SELECT fingerprint FROM usage WHERE stamp>?)""",(START,))
+        c,old=replay(110,errors=1)['cycles']
+        self.assertIsNone(c['estimated_total'])
+        self.assertEqual(old['estimate_as_of'],START+100)
+        self.assertEqual(replay(120,key='',pending=True)['cycles'],[])
+        for item in replay(140,pending=True)['cycles']:
+            self.assertIsNone(item['estimated_total'])
+            self.assertNotIn('estimate_as_of',item)
+
+    def test_held_estimates_do_not_follow_account_or_cycle_changes(self):
+        replay=self.verified_history()
+        replay(120,[(B,anchor(EB,90,110))],key=B,pending=True)
+        self.assertFalse(any(c.get('estimate_as_of') for c in replay(125,pending=True)['cycles']))
+        replay(130)
+        c=replay(150,[(A,anchor(EA,99,140))],pending=True)['cycles'][0]
+        self.assertTrue(c['rise_pending'])
+        self.assertIsNone(c['estimated_total'])
+
+    def test_held_live_estimate_expires_but_verified_closed_cycle_does_not(self):
+        replay=self.verified_history()
+        self.add(995,1000,EA,69)
+        c,old=replay(1010,pending=True)['cycles']
+        self.assertTrue(c['fresh'])
+        self.assertIsNone(c['estimated_total'])
+        self.assertEqual(old['estimate_as_of'],START+100)
+
     def test_unknown_live_snapshot_same_window_cannot_change_known_balance(self):
         self.add(5,1000,EA,60)
         self.snapshot([(A,anchor(EA,70))])
@@ -284,6 +343,30 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(sum(h['unassigned'].values()),50)
         self.assertIsNone(c['estimated_total'])
         self.assertIsNone(w['estimated_total'])
+
+    def test_upgrade_with_an_intervening_account_and_two_early_refills(self):
+        first=START+WEEK+3600
+        second=first+3600
+        self.add(10,100,EA,47)
+        self.add(30,200,EB,67)
+        self.add(50,300,EA,95,'prolite')
+        self.add(80,400,EA,55,'prolite')
+        self.add(3610,500,first,98,'prolite')
+        self.add(3800,600,first,50,'prolite')
+        self.add(7210,700,second,97,'prolite')
+        readings=[(A,anchor(EA,53)),(B,anchor(EB,71,20)),(A,anchor(EA,95,60,'prolite')),
+                  (A,anchor(first,100,3600,'prolite')),(A,anchor(second,100,7200,'prolite'))]
+        history,week=self.snapshot(readings,now=7250)
+        cycles=history['cycles']
+        self.assertEqual([(c['kind'],c['used']) for c in cycles],
+                         [('extra',700),('extra',1100),('changed',700),('inferred',100)])
+        self.assertEqual(cycles[2]['previous_plan'],'plus')
+        self.assertEqual(cycles[2]['start'],START+50)
+        self.assertEqual(cycles[3]['end'],cycles[2]['start'])
+        self.assertEqual(history['accounts'][1]['cycles'][0]['used'],200)
+        self.assertFalse(history['unassigned'])
+        self.assertFalse(history['anomaly'])
+        self.assertEqual(self.snapshot(readings,now=7250)[0],history)
 
     def test_natural_reset_and_new_period_after_switch(self):
         self.add(10,100,EA,60)

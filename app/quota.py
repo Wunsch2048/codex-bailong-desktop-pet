@@ -19,7 +19,8 @@ def cli_exit_failure(process,executable,phase):
     native=sys.platform=='win32' and unsigned is not None and unsigned & 0xc0000000==0xc0000000
     if native or (phase=='initialize' and code is not None):
         shown=f'0x{unsigned:08X}' if unsigned is not None else '未知'
-        return QuotaFailure('Codex启动失败（'+shown+'），已暂停自动查询，点击刷新重试。',
+        advice='已暂停自动查询，点击刷新重试。' if native else '稍后自动重试。'
+        return QuotaFailure('Codex启动失败（'+shown+'），'+advice,
             'cli_native_exit' if native else 'cli_startup_failed',phase,False,executable,shown)
     return QuotaFailure('额度连接暂时中断，请稍后再试。','connection_closed',phase,True)
 
@@ -47,11 +48,13 @@ def log_attempt(attempt,seconds,error=None,log_path=None):
         path.write_text('\n'.join(lines+[json.dumps(event,ensure_ascii=False)])+'\n',encoding='utf-8')
     except OSError:pass
 
-def read_quota(timeout=20,cancel=None,attempts=2,log_path=None,manual=False,health_path=None):
-    from cli_launch_health import load,blocked,record,save,STARTUP_ERRORS
+def read_quota(timeout=20,cancel=None,attempts=2,log_path=None,manual=False,health_path=None,diagnostic=False):
+    from cli_launch_health import load,blocked,record,save,STARTUP_ERRORS,TRANSIENT
     if not manual and load(health_path):
         executable=find_codex()
         if blocked(executable,health_path):
+            if load(health_path).get('code') in TRANSIENT:
+                raise QuotaFailure('Codex启动暂不可用，稍后自动重试。','cli_startup_wait','launch')
             raise QuotaFailure('Codex上次启动失败，自动查询已暂停，点击刷新重试。','cli_startup_blocked','launch')
     for attempt in range(1,attempts+1):
         started=time.monotonic()
@@ -62,7 +65,8 @@ def read_quota(timeout=20,cancel=None,attempts=2,log_path=None,manual=False,heal
             if load(health_path):save({},health_path)
             return result
         except QuotaFailure as error:
-            if error.code in STARTUP_ERRORS and error.executable:record(error.executable,error.code,error.exit_code,health_path,phase=error.phase)
+            if error.code in STARTUP_ERRORS and error.executable and not (diagnostic and error.code in TRANSIENT):
+                record(error.executable,error.code,error.exit_code,health_path,phase=error.phase)
             log_attempt(attempt,time.monotonic()-started,error,log_path)
             if not error.retryable or attempt==attempts or (cancel and cancel.is_set()):raise
             if cancel:
@@ -94,7 +98,7 @@ def _read_quota_once(timeout=20, cancel=None):
             try:close_cli(process)
             except (OSError,subprocess.TimeoutExpired):pass
         code=getattr(error,'winerror',None) or error.errno
-        raise QuotaFailure(f'系统未能启动Codex（{code}），自动查询已暂停，点击刷新重试。','cli_startup_failed','launch',False,executable,str(code)) from error
+        raise QuotaFailure(f'系统未能启动Codex（{code}），稍后自动重试。','cli_startup_failed','launch',False,executable,str(code)) from error
     messages = queue.Queue()
     def receive():
         for line in process.stdout:
@@ -121,7 +125,7 @@ def _read_quota_once(timeout=20, cancel=None):
                     detail=error.get('message') if isinstance(error,dict) else None
                     raise classify_error(detail if isinstance(detail,str) else '额度读取失败',phase)
                 return message['result']
-        if request_id==1:raise QuotaFailure('Codex启动未响应，自动查询已暂停，点击刷新重试。','cli_startup_timeout','initialize',False,executable)
+        if request_id==1:raise QuotaFailure('Codex启动未响应，稍后自动重试。','cli_startup_timeout','initialize',False,executable)
         raise QuotaFailure('额度加载超时，请检查网络或代理后再试。','timeout','rate_limits',True)
     try:
         send({'id':1,'method':'initialize','params':{'clientInfo':{'name':'bailong_pet','title':'白龙桌宠','version':VERSION}}})
@@ -169,7 +173,12 @@ def quota_windows(data,allow_empty=False):
     from enhanced_core import codex_limits,windows_from_limits
     from quota_identity import QuotaWindows
     bucket=codex_limits(data)
-    if not bucket: raise QuotaFailure('当前账户没有可读取的 Codex 额度。','no_windows')
     windows=windows_from_limits(bucket,allow_unknown=True)
-    if not windows and not allow_empty: raise QuotaFailure('服务器暂未提供额度窗口。','no_windows')
-    return QuotaWindows(windows,data.get('_quota_key'))
+    result=QuotaWindows(windows,data.get('_quota_key') if isinstance(data,dict) else '')
+    if not bucket or (not result and not allow_empty):
+        error=QuotaFailure('服务器暂未提供额度窗口。' if bucket else '当前账户没有可读取的 Codex 额度。','no_windows')
+        error.account=result.account
+        raise error
+    result.partial=(len(result)<sum(bucket.get(k) is not None for k in ('primary','secondary'))
+                    or any(w['remaining'] is None for w in result))
+    return result

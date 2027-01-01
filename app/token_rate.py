@@ -5,6 +5,7 @@ measured generation rate; reasoning output is already included in output_tokens.
 """
 import math,sqlite3
 from datetime import datetime,timedelta
+from enhanced_core import terminal_status
 
 def number(value):
     return isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(value)
@@ -28,7 +29,7 @@ def sample(*,source,session,turn,stamp,input_tokens,output_tokens,reasoning_toke
 
 def completion(payload,usage,*,source,session,stamp):
     """Extract allowlisted fields only. No title, text, command or credentials."""
-    if payload.get('type')!='task_complete':return None
+    if terminal_status(payload)!='completed':return None
     if not isinstance(usage,dict) or type(usage.get('output_tokens')) is not int:return None
     return sample(source=source,session=session,turn=payload.get('turn_id',''),stamp=stamp,
         input_tokens=usage.get('input_tokens'),output_tokens=usage['output_tokens'],
@@ -154,11 +155,11 @@ class MetadataCollector:
         elif kind in ('task_started','turn_started'):
             turn=payload.get('turn_id')
             if turn and turn!=state['turn']:state.update(turn=turn,base=state['water'],inherited_baseline=False)
-        elif kind in ('task_aborted','turn_aborted','task_failed','turn_failed','task_cancelled','turn_cancelled','task_canceled','turn_canceled'):
-            if not payload.get('turn_id') or payload['turn_id']==state['turn']:
-                state.update(turn=None,base=None)
-            return dict(recorded=False,reason='turn_terminated')
-        elif kind=='task_complete':
+        elif (outcome:=terminal_status(payload)) is not None:
+            if outcome!='completed':
+                if not payload.get('turn_id') or payload['turn_id']==state['turn']:
+                    state.update(turn=None,base=None)
+                return dict(recorded=False,reason='turn_terminated')
             if payload.get('turn_id')!=state['turn'] or state['base'] is None or state['water'] is None:
                 if payload.get('turn_id')==state['turn']:
                     if state.pop('inherited_baseline',False) and state['water'] is not None and state['turn']:

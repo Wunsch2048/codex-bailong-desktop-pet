@@ -1,7 +1,7 @@
 """Read public releases and stage a verified installer; never install silently."""
 from dataclasses import dataclass,replace
 from pathlib import Path,PurePosixPath
-import hashlib,json,os,re,sys,urllib.request,urllib.error,urllib.parse,zipfile,time
+import hashlib,json,os,re,ssl,sys,urllib.request,urllib.error,urllib.parse,zipfile,time
 
 REPOSITORY='Wunsch2048/codex-bailong-desktop-pet'
 API='https://api.github.com/repos/'+REPOSITORY+'/releases/latest'
@@ -211,24 +211,41 @@ def prepare_release(release,current,opener,cancel,app_root,state_dir=None,progra
     return release
 
 def check_release(current,opener=open_url,cancel=lambda:False,app_root=None,state_dir=None,program_version=None,*,allow_program=True):
-    """按平台能力核验更新，并区分版本查询与附件获取失败"""
-    phase='release'
+    """按平台选择更新。只有发现版本失败时才尝试一次备用通道。"""
+    fallback_message=''
     try:
         release=parse_release(json.loads(read_small(API,2_000_000,opener,cancel)),allow_program=allow_program)
-        phase='attachments'
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code==404:raise NoRelease('暂无公开稳定版本') from None
+        if exc.code not in (403,408,429) and not 500<=exc.code<600:
+            raise UpdateError('获取更新信息失败，请稍后重试') from None
+        limited=exc.code==429 or exc.headers and exc.headers.get('X-RateLimit-Remaining')=='0'
+        fallback_message='GitHub API 检查次数暂时受限' if limited else 'GitHub 版本查询暂不可用'
+    except (urllib.error.URLError,TimeoutError,ConnectionError) as exc:
+        reason=getattr(exc,'reason',exc)
+        if isinstance(reason,(ssl.SSLError,ssl.CertificateError)) or 'CERTIFICATE_VERIFY_FAILED' in str(reason):
+            raise UpdateError('GitHub 证书验证失败，请检查系统时间或网络代理') from None
+        fallback_message='GitHub 版本查询连接失败'
+    except (OSError,ValueError,UnicodeError):
+        raise UpdateError('暂时无法连接 GitHub，请稍后重试') from None
+    if fallback_message:
+        check_cancel(cancel)
+        try:release=release_without_api(opener,cancel,allow_program=allow_program)
+        # A program-only release is a valid result on animation-only platforms.
+        except (UpdateCancelled,NoRelease):raise
+        except (UpdateError,OSError,ValueError,AttributeError,UnicodeError):
+            raise UpdateError(fallback_message+'，备用通道也未连接成功，请稍后重试') from None
+    # Discovery alone may fail over. Both paths use the same attachment
+    # checks, and an invalid manifest or checksum never triggers a retry.
+    try:
+        check_cancel(cancel)
         return prepare_release(release,current,opener,cancel,app_root,state_dir,program_version)
     except urllib.error.HTTPError as exc:
-        if phase=='attachments':raise UpdateError('版本已公开，但更新附件暂不可用；请稍后重试或在 GitHub 查看') from None
-        if exc.code==404:raise NoRelease('暂无公开稳定版本') from None
-        if exc.code in (403,429):
-            try:return prepare_release(release_without_api(opener,cancel,allow_program=allow_program),current,opener,cancel,app_root,state_dir,program_version)
-            except UpdateCancelled:raise
-            except UpdateError:raise
-            except (OSError,ValueError,AttributeError,UnicodeError):
-                limited=exc.code==429 or exc.headers and exc.headers.get('X-RateLimit-Remaining')=='0'
-                raise UpdateError('GitHub API 检查次数暂时受限，备用下载通道也未连接成功；可在 GitHub 手动下载或稍后重试' if limited else 'GitHub 拒绝更新请求，备用通道也未连接成功；请检查网络后重试') from None
-        raise UpdateError('获取更新信息失败，请稍后重试') from None
-    except (OSError,ValueError,UnicodeError):raise UpdateError('暂时无法连接 GitHub，请稍后重试') from None
+        exc.close()
+        raise UpdateError('版本已公开，但更新附件暂不可用，请稍后重试或在 GitHub 查看') from None
+    except (OSError,ValueError,UnicodeError):
+        raise UpdateError('暂时无法连接 GitHub，请稍后重试') from None
 
 def cache_paths(root,version):
     version_tuple(version);root=Path(root).absolute();root.mkdir(parents=True,exist_ok=True)

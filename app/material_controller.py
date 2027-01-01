@@ -29,6 +29,13 @@ class LocalRecoveryJob(QThread):
         super().__init__(parent);self.store=store;self.cancel=threading.Event()
     def run(self):
         try:
+            if self.store.needs_stamp_check():
+                tier=self.store.preferred
+                root=self.store.repair_stamps(tier,self.cancel.is_set)
+                if root is not None or self.store.current is not None:
+                    self.result.emit(tier,root);return
+            if self.store.current is not None:
+                self.result.emit('',None);return
             order=[self.store.preferred]+[tier for tier in ('light','hd') if tier!=self.store.preferred]
             for tier in order:
                 if self.cancel.is_set():return
@@ -48,14 +55,18 @@ class MaterialController(QObject):
         return dict(self.state,current=self.store.current,lightCached=self.store.known_available('light'),hdCached=self.store.known_available('hd'),supported=bool(self.store.catalog),busy=self.job is not None,canRollback=bool(self.store.patch_previous),storagePath=str(self.store.cache),locationError=getattr(self.store,'location_error',''),cardOnly=bool(getattr(self.store,'card_only',False)),needsRepair=self.store.current is None and not getattr(self.store,'card_only',False))
     def publish(self,**changes):self.state.update(changes);self.changed.emit(self.snapshot())
     def recover_local(self):
-        if self.closing or self.job or self.store.current is not None or getattr(self.store,'card_only',False) or self.store.location_error:return False
+        if self.closing or self.job or getattr(self.store,'card_only',False) or self.store.location_error:return False
+        if self.store.current is not None and not self.store.needs_stamp_check():return False
         self.publish(phase='recovering',message='正在检查已有动画…')
         job=self.job=LocalRecoveryJob(self.store,self);job.result.connect(self._recovered);job.failed.connect(self.failed);job.finished.connect(self._finished);job.start();self.changed.emit(self.snapshot());return True
     def _recovered(self,tier,root):
         if self.closing or not self.job or self.job.cancel.is_set():return
-        if root is None:self.publish(phase='idle',message='人物动画未就绪，请在此补齐或下载');return
+        if root is None:
+            self.publish(phase='idle',message='已保留当前画质，可在素材页修复首选画质' if self.store.current else '人物动画未就绪，请在此补齐或下载')
+            return
         owner=self.parent();settings=getattr(owner,'settings',{})
-        if settings.get('character','builtin')!='builtin' or not settings.get('character_visible',True):
+        if (settings.get('character','builtin')!='builtin' or not settings.get('character_visible',True)
+                or self.store.card_only or self.store.current is not None and tier!=self.store.preferred):
             self.publish(phase='idle',message='已有动画已恢复');return
         self.publish(phase='pending',message='已有动画已校验，正在恢复人物…');self.recovered.emit(tier,root)
     def request(self,tier):

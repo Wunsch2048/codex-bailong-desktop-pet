@@ -72,7 +72,9 @@ class QuotaSummary(QWidget):
         self.alert_badge.setAccessibleDescription(description);self.alert_badge.setToolTip(description)
         self.alert_badge.setProperty('quotaComparisonTitle','额度参考' if reference else '额度对照')
         self.alert_badge.setProperty('quotaComparisonHint',anomaly.get('hover_note',description) if anomaly else '')
-        self.alert_badge.setProperty('quotaComparisonValue',(badge_text if change is None else f'{change:+.1f}%') if anomaly else None)
+        value=anomaly.get('reference_value',change) if anomaly else None
+        detail=badge_text if value is None else f'{value:+.1f}%' if value else '0.0%'
+        self.alert_badge.setProperty('quotaComparisonValue',detail if anomaly else None)
         self.refresh_theme_colors()
         self.alert_badge.setVisible(bool(anomaly and self.week_index is not None))
         hints=getattr(self.window(),'inline_explanations',None)

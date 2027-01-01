@@ -151,7 +151,7 @@ class DesktopPet(EnhancedPet):
             self.video_yield=VideoYield(self)
         self.save_settings()
         self.schedule_animation()
-        if monitor and self._materials_missing and self.settings.get('character','builtin')=='builtin' and self.settings.get('character_visible',True) and not self.material_store.card_only:
+        if monitor and (self._materials_missing or self.material_store.needs_stamp_check()) and self.settings.get('character','builtin')=='builtin' and self.settings.get('character_visible',True) and not self.material_store.card_only:
             QTimer.singleShot(400,self,self.materials.recover_local)
 
     def poll_codex_presence(self):
@@ -730,8 +730,8 @@ class DesktopPet(EnhancedPet):
     def quota_ready(self,windows):
         if self.closing:return
         if super().quota_ready(windows) is False:return
-        known=any(isinstance(w.get('remaining'),(int,float)) for w in windows)
-        self.update_connection_health({'quota':dict(state='available' if known else 'degraded',code='ok' if known else 'quota_unknown' if windows else 'no_windows',success_at=time.time())})
+        from connection_health import quota_health
+        self.update_connection_health({'quota':quota_health(windows)})
     def quota_failed(self,error):
         if self.closing:return
         if super().quota_failed(error) is False:return

@@ -80,6 +80,44 @@ class ApiPricesTests(unittest.TestCase):
         self.assertTrue(ApiPriceCache(self.file).invalid)
         self.service.cache.accept(parse_document(DOC),self.now)
         self.assertTrue(RateCache(self.file).invalid)
+    def test_standard_table_splits_heading_and_truncation(self):
+        prefix=b'Prices per 1M tokens\n## Standard pricing data\n'
+        header=b'| Model | Input | Output | Cached input |\n|---|---|---|---|\n'
+        rows=[f'| gpt-{n} | $1 | $2 | $0.1 |\n'.encode() for n in range(4)]
+        for i in range(3):
+            rates=parse_document(prefix+header+b''.join(rows[:4-i])+b''.join(b'\n'+header+r for r in rows[4-i:]))
+            self.service.cache.accept(rates,self.now+i)
+        self.assertEqual(len(self.service.cache.data['versions']),1)
+        before=self.file.read_bytes()
+        with self.assertRaises(ValueError):
+            self.service.cache.accept(parse_document(prefix+header+b''.join(rows[:3])),self.now+6)
+        for tail in (header,header+rows[0],header.replace(b'Input',b'Output')+rows[-1]):
+            with self.assertRaises(ValueError):parse_document(prefix+header+b''.join(rows)+b'\n'+tail)
+        self.assertEqual(self.file.read_bytes(),before)
+
+    def test_only_exact_zero_cached_rows_can_use_a_price_missing_cache(self):
+        from official_api_prices import historical_rate
+        from project_cost import snapshot
+        from cost_details import detail_snapshot
+        from test_cost_extension import fixture
+        model='gpt-6.1-sol'
+        dbpath,_=fixture(self.root)
+        rates=parse_document(DOC);rates[model]['rates']=[2,None,10]
+        self.service.cache.accept(rates,min(self.now,time.time())-86400)
+        with closing(sqlite3.connect(dbpath)) as db,db:
+            db.execute('UPDATE cost_revision_events SET cached=0 WHERE stamp=(SELECT MIN(stamp) FROM cost_revision_events)')
+            data=snapshot(db,time.time(),{})
+        project=data['ranges']['all'][0]
+        self.assertEqual(project['tokens'],2000)
+        self.assertEqual(project['pending_tokens'],1000)
+        self.assertAlmostEqual(project['cost'],.0036)
+        detail=detail_snapshot(dbpath,project,price_table=data['price_table'],price_history=data['price_history'])[0]
+        self.assertEqual(detail['pending_tokens'],1000)
+        self.assertAlmostEqual(detail['cost'],project['cost'])
+        history=data['price_history'];book=PriceBook(history)
+        for count,expect in ((0,(2,0,10)),(1,None),(None,None),(False,None)):
+            self.assertEqual(historical_rate(model,self.now,history,count),expect)
+            self.assertEqual(book.rate(model,self.now,count),expect)
     def test_live_controller_updates_separate_api_cache(self):
         self.service.request();self.network.next.finished.emit()
         self.assertFalse(self.service.cache.error);self.assertEqual(self.service.cache.data['unit'],'usd_per_million_tokens')

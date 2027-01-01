@@ -220,3 +220,244 @@ class ArchiveTests(unittest.TestCase):
         self.db.commit()
         self.assertEqual(self.index.archive_step(self.history,now=self.now),[])
         self.assertNotIn('archive',self.index._quota_prefix)
+
+    def warm(self,expected=(470,)):
+        self.pair()
+        self.db.commit()
+        path=self.home/'sessions'/'rollout-current.jsonl'
+        path.write_text(json.dumps(event(4*WEEK-30,130,self.cycle['reset_at'],74,'prolite'))+chr(10),'utf-8')
+        hist=self.poll()
+        self.assertNotIn('recovered',hist)
+        periods=self.index.archive_step(hist,now=self.now)
+        self.assertEqual([x['used'] for x in periods],list(expected))
+        return periods
+
+    def poll(self,dt=0,**options):
+        return self.index.poll(now=self.now+dt,account=self.key,cycle=self.cycle,**options)['quota_history']
+
+    def test_rate_and_cost_continuations_never_evict_confirmed_bars(self):
+        periods=self.warm()
+        with patch('quota_archive._reader',side_effect=AssertionError('unexpected rescan')):
+            for i in range(3):
+                self.index.rate_step()
+                self.assertEqual(self.poll(10+i*20).get('recovered'),periods)
+                def advance_cost(db,*args,**kwargs):
+                    db.execute("INSERT OR REPLACE INTO cost_cursor VALUES('test',?)",(i,))
+                with patch('project_cost.update',side_effect=advance_cost):
+                    self.index.project_step()
+                self.assertEqual(self.poll(20+i*20).get('recovered'),periods)
+
+    def test_two_recent_six_recovered_never_shrink_during_aba_or_rate_updates(self):
+        for i in range(1,6):
+            stamp=START-i*WEEK
+            thread='old'+str(i)
+            end=stamp+WEEK-200
+            self.fresh(thread,started=stamp)
+            store(self.db,stamp-25,end,52,'live','pro')
+            self.usage(stamp+10,100+i,end,50,'pro',thread)
+            store(self.db,stamp+30,end,50,'live','pro')
+        first=anchor(self.cycle['reset_at']-WEEK,30,3*WEEK-15,'prolite')
+        account_snapshot(self.db,self.key,first,self.now,True,READY,{})
+        saved=self.warm((470,101,102,103,104,105))
+        self.assertEqual(len(saved),6)
+        def verify(hist):
+            self.assertEqual(len(hist['cycles']),2)
+            self.assertEqual(hist.get('recovered'),saved)
+        verify(self.poll(10))
+        other=account_key('other',source_identity(self.home),self.home)
+        inactive=self.index.poll(now=self.now+15,account=other,
+                    cycle=anchor(self.cycle['reset_at']-7200,44,4*WEEK+12,'plus'))['quota_history']
+        self.assertNotIn('recovered',inactive)
+        self.assertEqual(len(inactive['cycles']),1)
+        self.index.rate_step()
+        verify(self.poll(20))
+        verify(self.poll(30,scan_seconds=0))
+        verify(self.poll(40))
+        verify(self.poll(86400))
+
+    def test_verified_history_stays_complete_on_rollover_and_partial_tail(self):
+        periods=self.warm()
+        partial=self.poll(10,scan_seconds=0)
+        self.assertTrue(partial['partial'])
+        self.assertEqual(partial.get('recovered'),periods)
+        self.assertEqual(self.poll(86400,scan_seconds=0).get('recovered'),periods)
+        self.assertEqual(self.poll(86400).get('recovered'),periods)
+
+    def test_rollover_lock_keeps_only_an_unchanged_verified_chart_then_rechecks(self):
+        periods=self.warm()
+        self.native.execute('BEGIN EXCLUSIVE')
+        try:
+            self.assertEqual(self.poll(86400).get('recovered'),periods)
+        finally:
+            self.native.rollback()
+        self.native.execute("UPDATE threads SET creator_account_id='other'")
+        self.native.commit()
+        self.assertFalse(self.poll(86410).get('recovered'))
+
+    def test_ledger_edit_during_auxiliary_work_is_not_hidden_by_its_own_commit(self):
+        self.warm()
+        def external(db,*args,**kwargs):
+            self.usage(START+43,80,thread='other')
+            self.db.commit()
+            db.execute("INSERT OR REPLACE INTO cost_cursor VALUES('test','advance')")
+        with patch('project_cost.update',side_effect=external):
+            self.index.project_step()
+        self.assertEqual([x['used'] for x in self.poll(20).get('recovered',())],[550])
+
+    def test_interrupted_poll_does_not_destroy_committed_history(self):
+        periods=self.warm()
+        with patch('project_cost.update',side_effect=RuntimeError('test')):
+            with self.assertRaises(RuntimeError):self.poll(20)
+        self.assertEqual(self.poll(30).get('recovered'),periods)
+
+    def test_optional_archive_failure_cannot_fail_warm_token_scan_or_prevent_retry(self):
+        periods=self.warm()
+        with patch.object(self.index,'archive_step',side_effect=RuntimeError('optional metadata')):
+            result=self.index.poll(now=self.now+86400,account=self.key,cycle=self.cycle)
+        self.assertEqual(result['all_total'],600)
+        self.assertEqual(result['week_cycle']['used'],130)
+        history=result['quota_history']
+        self.assertFalse(history.get('recovered'))
+        self.assertEqual(self.index.archive_step(history,now=self.now+86400),periods)
+        self.assertEqual(self.poll(86410).get('recovered'),periods)
+
+    def test_external_backfill_before_rate_update_rechecks_history_in_one_delivery(self):
+        periods=self.warm()
+        self.usage(START+43,80,thread='other')
+        self.db.commit()
+        self.index.rate_step()
+        refreshed=self.poll(15)
+        self.assertEqual([x['used'] for x in refreshed.get('recovered',())],[550])
+        self.assertEqual([x['used'] for x in periods],[470])
+        self.usage(START+41,600,self.end,51,'plus','other')
+        self.db.commit()
+        self.index.rate_step()
+        self.assertFalse(self.poll(25).get('recovered'))
+
+    def upgrade(self):
+        # A long-lived account upgraded on a locked weekly clock before the
+        # first signed reading. Another Plus account was used in the gap.
+        self.fresh()
+        end=self.cycle['reset_at']
+        t=self.now-800
+        store(self.db,t,end,52,'live','plus')
+        self.usage(t+4,100,end,51,'plus')
+        store(self.db,t+10,end,51,'live','plus')
+        self.usage(t+60,9000,end+300,55,'plus','other')
+        store(self.db,t+100,end,95,'live','prolite')
+        self.usage(t+104,200,end,94,'prolite')
+        store(self.db,t+108,end+1,94,'live','prolite')
+        store(self.db,t+110,end,94,'live','prolite')
+        self.db.commit()
+        return account_snapshot(self.db,self.key,self.cycle,self.now,True,READY,{})[0]
+
+    def test_change_before_first_signed_sample_is_display_only_and_reversible(self):
+        hist=self.upgrade()
+        before=json.dumps(hist)
+        old=self.run_archive(hist)
+        self.assertEqual([(c['plan'],c['used']) for c in old],[('plus',100)])
+        self.assertEqual(old[0]['precedes'],hist['cycles'][-1]['id'])
+        self.assertLess(old[0]['end'],hist['cycles'][-1]['first_observed'])
+        self.assertEqual(json.dumps(hist),before)
+        self.assertFalse(old[0]['eligible'])
+        self.assertEqual(hist['cycles'][0]['used'],200)
+        self.assertEqual(self.db.execute('select sum(tokens) from usage').fetchone()[0],9300)
+        other=account_key('competing',source_identity(self.home),self.home)
+        shared,_=account_snapshot(self.db,self.key,self.cycle,self.now,True,READY,{},
+                      [(other,dict(self.cycle,plan='plus'))])
+        self.assertFalse(shared['conflict'])  # Live plans remain distinguishable.
+        self.assertFalse(self.run_archive(shared))
+
+    def test_upgrade_vetoes_proximity_alone_or_inconsistent_evidence(self):
+        hist=self.upgrade()
+        for sql in (
+            "UPDATE quota_observations SET deadline=deadline+1 WHERE plan='plus'",
+            "DELETE FROM quota_observations WHERE source='live' AND plan='plus'",
+            "DELETE FROM quota_observations WHERE source='live' AND plan='prolite'",
+            "UPDATE quota_observations SET remaining=98 WHERE plan='plus'",
+            "UPDATE quota_observations SET plan='team' WHERE plan='plus'",
+            "UPDATE usage SET tokens=0 WHERE tokens=100",
+            "UPDATE usage SET tokens=0 WHERE tokens=200",
+            "UPDATE usage SET session='disjoint' WHERE tokens=200",
+        ):
+            with self.subTest(sql=sql):
+                self.db.execute('SAVEPOINT evidence')
+                self.db.execute(sql)
+                self.assertFalse(self.run_archive(hist,{}))
+                self.db.execute('ROLLBACK TO evidence')
+                self.db.execute('RELEASE evidence')
+        self.usage(self.now-200,222,self.cycle['reset_at'],48,'plus','late')
+        self.assertFalse(self.run_archive(hist,{}))
+
+    def test_later_log_on_the_same_clock_does_not_erase_or_duplicate_the_prior_upgrade(self):
+        hist=self.upgrade()
+        expected=self.run_archive(hist)
+        self.assertTrue(expected)
+        self.usage(self.now-10,230,self.cycle['reset_at'],41,'plus')
+        # A late log alone is not a new account reading. Reopening the app
+        # must show the same prior stage as the previously checked cache.
+        pending=account_snapshot(self.db,self.key,self.cycle,self.now,True,READY,{})[0]
+        self.assertEqual(self.run_archive(pending,{}),expected)
+        new=account_snapshot(self.db,self.key,dict(self.cycle,plan='plus',through=self.now-5,
+                            remaining=41),self.now,True,READY,{})[0]
+        # Once the same user has signed both plans, the main ledger can
+        # account for both sides. Never also show a recovered Plus bar.
+        self.assertEqual([(c['plan'],c['used']) for c in new['cycles']],
+                         [('plus',230),('prolite',200),('plus',100)])
+        self.assertEqual(self.run_archive(new,{}),[])
+
+    def test_upgrade_cannot_borrow_corroboration_from_after_the_first_ledger_reading(self):
+        hist=self.upgrade()
+        self.assertTrue(self.run_archive(hist,{}))
+        other=account_key('competing',source_identity(self.home),self.home)
+        account_snapshot(self.db,other,dict(self.cycle,through=self.now-698,plan='plus',
+                         reset_at=self.cycle['reset_at']+300),self.now,True,READY,{})
+        self.assertFalse(self.run_archive(hist,{}))
+
+    def test_early_refill_can_close_a_verified_window_before_its_due_date(self):
+        # The old window originally had two days left. The replacement is
+        # already signed, so the former deadline need not have elapsed.
+        before=self.history['cycles'][-1]['start']
+        start=before-3600
+        end=before+2*86400
+        self.fresh(started=start)
+        store(self.db,start-20,end,19,'live','plus')
+        self.usage(start+8,430,end,18,'plus')
+        store(self.db,start+25,end,18,'live','plus')
+        self.assertEqual([x['used'] for x in self.run_archive()],[430])
+        self.usage(before+60,70,end,17,'plus')
+        self.assertFalse(self.run_archive(cache={}))
+
+    def test_other_creator_on_same_clock_blocks_the_legacy_plan(self):
+        hist=self.upgrade()
+        self.fresh(thread='competing',owner='another',started=self.now-799)
+        self.usage(self.now-795,100,self.cycle['reset_at'],51,'plus','competing')
+        self.assertFalse(self.run_archive(hist,{}))
+
+    def test_inherited_or_wrong_conversation_is_not_a_bridge_between_plans(self):
+        hist=self.upgrade()
+        self.native.execute("UPDATE threads SET creator_account_id='other'")
+        self.native.commit()
+        self.assertFalse(self.run_archive(hist,{}))
+        self.native.execute("UPDATE threads SET creator_account_id=?,source='subagent'",(self.addr,))
+        self.native.commit()
+        self.assertFalse(self.run_archive(hist,{}))
+
+    def test_new_owner_between_commit_and_recovery_blocks_old_plan(self):
+        hist=self.upgrade()
+        other=account_key('competing',source_identity(self.home),self.home)
+        account_snapshot(self.db,other,dict(self.cycle,plan='plus'),self.now,True,READY,{})
+        self.assertFalse(self.run_archive(hist,{}))
+
+    def test_recovered_early_rise_is_not_inferred_from_a_plan_change(self):
+        self.pair()
+        start=START+3600
+        self.fresh('second',started=start)
+        end=start+WEEK
+        store(self.db,start-20,end,100,'live','pro')
+        self.usage(start+8,430,end,99,'pro','second')
+        store(self.db,start+25,end,98,'live','pro')
+        early=self.run_archive()
+        self.assertEqual([c['early_rise'] for c in early],[True,False])
+        self.db.execute("UPDATE quota_observations SET plan='plus' WHERE deadline=?",(end,))
+        self.assertEqual([c['early_rise'] for c in self.run_archive(cache={})],[False,False])

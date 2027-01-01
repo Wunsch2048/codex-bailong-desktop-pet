@@ -232,4 +232,75 @@ class FrozenTlsAcceptanceTests(unittest.TestCase):
                 self.verify({key:value for key,value in flags.items() if key!=missing})
 
 
+class PatchReleaseTests(unittest.TestCase):
+    """Exercise the release decision without an installation or a real build."""
+    def setUp(self):
+        self.target='test_official_credit_rates'
+        self.known=sorted(local.PATCH_CORE|{self.target,'test_extra'})
+        self.enterContext(patch.object(local,'expected_tests',return_value=self.known))
+        self.enterContext(patch.object(local,'source_hashes',return_value={'file':'current'}))
+        self.plan=local.validation_plan([self.target],patch=True)
+        modules=self.plan['modules']
+        self.regression=dict(scope='patch',phase='current',expectedModules=self.known,modules=len(modules),
+            tests=len(modules),passed=True,sourceHashes=local.source_hashes(),sourceUnchangedDuringTests=True,
+            installationManifestUnchanged=True,records=[dict(module=name,returncode=0,tests=1) for name in modules])
+        self.proof=dict(validation=self.plan,version=local.VERSION,regressionSha256='receipt',executableSha256='binary',
+            tlsRuntime=dict(passed=True,**dict.fromkeys(local.TLS_ACCEPTANCE_FLAGS,True)),
+            nativeMatrix=[dict(passed=True,requestedScale='1.25')])
+        self.enterContext(patch.object(local,'read',side_effect=lambda path:
+            self.proof if path.name=='构建验收.json' else self.regression))
+        self.enterContext(patch.object(local,'sha',side_effect=lambda p:'binary' if p.suffix=='.exe' else 'receipt'))
+
+    def test_patch_adds_core_and_can_request_all_scales(self):
+        self.assertEqual(set(self.plan['modules']),local.PATCH_CORE|{self.target})
+        self.assertTrue(self.plan['tls'] and self.plan['native'])
+        self.assertEqual(self.plan['scales'],['1.25'])
+        self.assertEqual(local.validation_plan([self.target],patch=True,native=True)['scales'],list(local.NATIVE_SCALES))
+        self.assertEqual(local.validation_plan(release=True)['modules'],self.known)
+        self.assertEqual(local.validation_plan([self.target])['modules'],[self.target])
+        for tests in [[],['test_absent']]:
+            with self.assertRaises(ValueError):local.validation_plan(tests,patch=True)
+
+    def test_patch_requires_an_explicit_matching_candidate(self):
+        self.assertEqual(local.require_release_regression(),self.plan)
+        with self.assertRaises(ValueError):local.require_release_regression(allow_patch=False)
+        with self.assertRaises(ValueError):local.validate_regression(self.regression)
+        for key,value in [('regressionSha256','stale'),('executableSha256','old'),('version','old'),
+                          ('validation',None),('nativeMatrix',[]),('nativeMatrix',[dict(passed=True,requestedScale='2')]),
+                          ('tlsRuntime',{'passed':True})]:
+            with self.subTest(key=key),patch.dict(self.proof,{key:value}),self.assertRaises(ValueError):
+                local.require_release_regression()
+
+    def test_partial_or_failed_result_cannot_release(self):
+        for key,value in [('scope','targeted'),('passed',False),('records',self.regression['records'][:-1]),
+                          ('installationManifestUnchanged',False),('sourceHashes',{'file':'changed'})]:
+            with self.subTest(key=key),patch.dict(self.regression,{key:value}),self.assertRaises(ValueError):
+                local.require_release_regression()
+        for change in [dict(tls=False),dict(native=False),dict(scales=[]),dict(modules=[self.target])]:
+            with patch.dict(self.plan,change),self.assertRaises(ValueError):local.require_release_regression()
+        with patch.dict(self.regression['records'][0],returncode=1),self.assertRaises(ValueError):
+            local.require_release_regression()
+
+    def test_preflight_observes_missing_light_files_before_starting_any_suite(self):
+        spec=dict(files=[dict(path='素材清单.json')])
+        with patch.object(local,'read',return_value=dict(tiers=dict(light=spec,hd=spec))), \
+             patch.object(Path,'is_file',return_value=False),self.assertRaisesRegex(ValueError,'build/materials/light'):
+            local.check_release_assets()
+
+    def test_patch_cli_only_builds_and_passes_exact_scope(self):
+        lock=Mock()
+        lock.tryLock.return_value=True
+        with patch('PySide6.QtCore.QLockFile',return_value=lock),patch.object(Path,'mkdir'), \
+             patch.object(Path,'open',unittest.mock.mock_open()),patch.object(local,'check_release_assets') as preflight, \
+             patch.object(local.subprocess,'run') as run,patch.object(local,'build_and_deploy',return_value=0) as build:
+            self.assertEqual(local.main(['--build-only','--patch-check',self.target,'--resume-check']),0)
+            preflight.assert_called_once()
+            self.assertEqual(build.call_args.args[0].validation,self.plan)
+            self.assertEqual(run.call_args.args[0][2:],['current','--patch-check','--resume-check',*self.plan['modules']])
+            preflight.side_effect=ValueError('missing')
+            with self.assertRaisesRegex(ValueError,'missing'):local.main(['--build-only','--release-check'])
+            run.assert_called_once()
+            build.assert_called_once()
+
+
 if __name__=='__main__':unittest.main()

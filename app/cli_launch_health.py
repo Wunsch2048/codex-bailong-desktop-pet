@@ -1,4 +1,4 @@
-"""Persist a failed CLI startup until manual retry or executable replacement."""
+"""Back off transient CLI launches. Native crashes require an explicit retry or a new binary."""
 import hashlib,json,os,threading,time
 from pathlib import Path
 from storage_locations import data_dir
@@ -37,7 +37,25 @@ def save(data,path=None):
             temp.write_text(json.dumps(data,ensure_ascii=False),encoding='utf-8');os.replace(temp,path)
     except OSError:pass
 
-def record(executable,code,exit_code=None,path=None,phase='launch'):
-    save(dict(identity=identity(executable),executable=str(Path(executable).resolve()),code=code,exit_code=exit_code,phase=phase,time=time.time()),path)
+TRANSIENT={'cli_startup_failed','cli_startup_timeout'}
+RETRY_DELAYS=(120,240,480,900)
 
-def blocked(executable,path=None):return load(path).get('identity')==identity(executable)
+def _failures(data):
+    count=data.get('failures',1)
+    return min(len(RETRY_DELAYS),max(1,count)) if type(count) is int else 1
+
+def record(executable,code,exit_code=None,path=None,phase='launch'):
+    key=identity(executable)
+    with _LOCK:
+        old=load(path)
+        repeated=(old.get('identity')==key and old.get('code') in TRANSIENT and code in TRANSIENT)
+        count=min(len(RETRY_DELAYS),_failures(old)+1) if repeated else 1
+        save(dict(identity=key,executable=str(Path(executable).resolve()),code=code,
+                  exit_code=exit_code,phase=phase,time=time.time(),failures=count),path)
+
+def blocked(executable,path=None):
+    data=load(path)
+    if data.get('identity')!=identity(executable):return False
+    if data.get('code') not in TRANSIENT:return True
+    when=data.get('time')
+    return type(when) in (float,int) and 0<=time.time()-when<RETRY_DELAYS[_failures(data)-1]

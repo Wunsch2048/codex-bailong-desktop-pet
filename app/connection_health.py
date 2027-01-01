@@ -27,9 +27,11 @@ REASONS={
     'cli_missing':'未找到 CLI；检查连接路径。',
     'no_windows':'账户未提供额度窗口，不代表 0% 或无限。',
     'quota_unknown':'接口未给出可识别的剩余额度；显示未知。',
+    'quota_partial':'部分额度窗口不可用，已显示可读取的数值。',
     'cli_native_exit':'Codex进程异常退出，自动额度查询已暂停，可点击刷新重试。',
-    'cli_startup_failed':'Codex未能启动，自动额度查询已暂停，可点击刷新重试。',
-    'cli_startup_timeout':'Codex启动未响应，自动额度查询已暂停，可点击刷新重试。',
+    'cli_startup_failed':'Codex未能启动，稍后自动重试。',
+    'cli_startup_timeout':'Codex启动未响应，稍后自动重试。',
+    'cli_startup_wait':'正在等待 Codex 自动重试，也可点击刷新。',
     'cli_startup_blocked':'Codex上次启动失败，自动额度查询保持暂停，可点击刷新重试。',
     'quota_expired':'额度窗口已到期，等待重新查询。',
     'token_partial':'部分日志不可读，保留已知统计。',
@@ -51,6 +53,12 @@ def sample(state,code='ok',success_at=None):
     result=dict(state=state,code=code)
     if success_at is not None:result['success_at']=success_at
     return result
+
+def quota_health(windows):
+    known=any(type(w.get('remaining')) in (int,float) for w in windows)
+    if not known:return sample('degraded','quota_unknown' if windows else 'no_windows')
+    partial=getattr(windows,'partial',False) or any(w.get('remaining') is None for w in windows)
+    return sample('degraded' if partial else 'available','quota_partial' if partial else 'ok',time.time())
 
 def token_health(snapshot):
     """Partial totals are not themselves a read error or a successful scan."""

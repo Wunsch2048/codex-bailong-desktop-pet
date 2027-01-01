@@ -17,18 +17,27 @@ def api_rates(rates):return validate_rates(rates,unknown_cache=True)
 def parse_document(raw):
     if len(raw)>MAX_BYTES:raise ValueError('官方价表页面过大')
     text=raw.decode('utf-8')
-    if 'Prices per 1M tokens.' not in text:raise ValueError('无法确认单价单位')
-    match=re.search(r'^### Standard pricing data\s*$(.*?)(?=^### |\Z)',text,re.M|re.S)
-    if not match:raise ValueError('官方标准价表格式已变化')
-    rates={};headers=None;tables=0
-    for line in match[1].splitlines():
-        if not line.strip().startswith('|'):headers=None;continue
+    if not re.search(r'\bPrices[ \t]+per[ \t]+1M[ \t]+tokens\b',text,re.I):raise ValueError('无法确认单价单位')
+    headings=list(re.finditer(r'^(#{1,6})[ \t]+Standard pricing data[ \t]*\r?$',text,re.M))
+    if len(headings)!=1:raise ValueError('官方标准价表格式已变化')
+    heading=headings[0]
+    section=re.split(rf'^(?:#{{1,{len(heading[1])}}}[ \t]+|#{{1,6}}[ \t]+[^\r\n]*pricing data\b)',
+                     text[heading.end():],maxsplit=1,flags=re.M|re.I)[0]
+    rates={};headers=None;rows=0;divider=False
+    for line in section.splitlines()+['']:
+        if not line.strip().startswith('|'):
+            if headers and not rows:raise ValueError('标准价表缺少数据')
+            headers=None;continue
         cells=[v.strip() for v in line.strip().strip('|').split('|')]
         if cells[0]=='Model':
+            if headers and not rows:raise ValueError('标准价表缺少数据')
             if cells not in (['Model','Input','Output','Cached input'],['Model','Short context input','Short context output','Short context cached input','Short context 30m write','Short context 12h write','Long context input','Long context output','Long context cached input','Long context 30m write','Long context 12h write']):raise ValueError('官方价表列名已变化')
-            headers=cells;tables+=1;continue
-        if all(re.fullmatch(r':?-+:?',v) for v in cells):continue
+            headers=cells;rows=0;divider=False;continue
         if headers is None or len(cells)!=len(headers):raise ValueError('官方价表列数已变化')
+        if not divider:
+            if not all(re.fullmatch(r':?-+:?',v) for v in cells):raise ValueError('标准价表表头不完整')
+            divider=True;continue
+        rows+=1
         model=re.sub(r' \(<272K context length\)$','',cells[0])
         if model in rates:raise ValueError('官方价表模型重复')
         values=[]
@@ -38,7 +47,6 @@ def parse_document(raw):
             if not re.fullmatch(r'\$\d+(?:,\d{3})*(?:\.\d+)?',cell):raise ValueError('官方价表单价格式已变化')
             values.append(float(cell[1:].replace(',','')))
         rates[model]=dict(name=model,rates=values)
-    if tables!=2:raise ValueError('无法确认完整标准价表')
     return api_rates(rates)
 
 
@@ -56,6 +64,13 @@ class ApiPriceCache(RateCache):
         api_rates({k:dict(name=k,rates=v) for k,v in baseline.items()})
         return result
     validate_rates=staticmethod(api_rates)
+
+    def accept(self,rates,now):
+        # A missing entire block looks like a valid but shorter document.
+        # Keep the last complete table until the source can be confirmed.
+        if self.data['versions'] and rates.keys()<self.data['versions'][-1]['rates'].keys():
+            raise ValueError('标准价表缺少已收录的模型，保留上次记录')
+        super().accept(rates,now)
 
 
 class OfficialApiPrices(OfficialCreditRates):
@@ -125,7 +140,19 @@ def price_history(manual,builtin):
     return dict(versions=data['versions'],manual=manual,builtin=baseline)
 
 
-def historical_rate(model,stamp,history):
+def applicable_rate(values,cached=None):
+    if values is None:return None
+    a,c,b=values
+    if a is None or b is None:return None
+    if c is None:
+        # Never charge an unknown cache price as zero for positive or
+        # unobserved usage. Only a verified empty component costs nothing.
+        if type(cached) is not int or cached!=0:return None
+        return (a,0,b)
+    return tuple(values)
+
+
+def historical_rate(model,stamp,history,cached=None):
     if model in history['manual']:
         values=history['manual'][model]
     else:
@@ -134,22 +161,23 @@ def historical_rate(model,stamp,history):
             if version['observed_at']>stamp:break
             row=version['rates'].get(model)
             if row is not None:values=row['rates']
-    return tuple(values) if values is not None and all(v is not None for v in values) else None
+    return applicable_rate(values,cached)
 
 
 class PriceBook:
     """Compile once per projection; event lookups don't reread files/history."""
     def __init__(self,history):
-        def valid(values):return tuple(values) if values is not None and all(v is not None for v in values) else None
+        def valid(values):return tuple(values) if values is not None else None
         self.manual={k:valid(v) for k,v in history['manual'].items()}
         table={k:valid(v) for k,v in history['builtin'].items()}
         self.times=[];self.tables=[table]
         for v in history['versions']:
             table=dict(table);table.update({k:valid(r['rates']) for k,r in v['rates'].items()})
             self.times.append(v['observed_at']);self.tables.append(table)
-    def rate(self,model,stamp):
+    def rate(self,model,stamp,cached=None):
         model=re.sub(r'-\d{4}-\d{2}-\d{2}$','',model.lower())
-        return self.manual[model] if model in self.manual else self.tables[bisect_right(self.times,stamp)].get(model)
+        values=self.manual[model] if model in self.manual else self.tables[bisect_right(self.times,stamp)].get(model)
+        return applicable_rate(values,cached)
 
 
 def shared():

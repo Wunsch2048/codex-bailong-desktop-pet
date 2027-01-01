@@ -8,6 +8,7 @@ from PySide6.QtGui import QPainter,QPen,QColor,QPainterPath,QFontMetrics
 from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QToolButton,QToolTip,QSizePolicy
 from compact_bubble import font,INK,MUTED,FONT_CSS
 from token_calendar import usage_series,compact_tokens,TOKEN_RANGES
+from report_dates import axis_dates
 from chart_reveal import ChartReveal,RasterChart,bar_shape
 from chart_curve import SmoothTrace
 from rate_chart import ComboChart,chart_cost_buckets,daily_rates
@@ -19,7 +20,9 @@ class TokenPlot(QWidget,RasterChart,ComboChart):
         self.init_combo();self.setMouseTracking(True);self.setMinimumWidth(0);self.set_data(snapshot,period,now)
 
     def set_data(self,snapshot,period,now=None):
-        snapshot=snapshot or {};now=time.time() if now is None else now
+        snapshot=snapshot or {}
+        if now is None and period!='day':now=snapshot.get('checked')
+        if now is None:now=time.time()
         same_period=getattr(self,'period',None)==period
         keys=('unavailable','today','hours','hour_models') if period=='day' else ('unavailable','history_days','days')
         bucket=lambda stamp:datetime.fromtimestamp(stamp).strftime('%Y-%m-%d-%H' if period=='day' else '%Y-%m-%d')
@@ -39,11 +42,11 @@ class TokenPlot(QWidget,RasterChart,ComboChart):
         self.snapshot=snapshot;self.now=now
         if not same_series:self.series=usage_series(snapshot,period,now)
         if not unchanged:self.invalidate_layers()
-        s=self.series;bucket=s.get('bucket_days',1)
-        description=f"{s['title']}，{s['total']:,} Tokens；{s['start']} 至 {s['end']}。"
-        description+='每小时消耗，非累计曲线；当天00–24时，当前小时尚未结束。' if s['mode']=='line' else f'每根柱覆盖{bucket}天，悬停查看日期与用量。'
-        description+='仅本机可读取日志；输入含缓存，输出含推理，均不重复相加。'
-        if self.snapshot.get('checked'):description+='截至'+datetime.fromtimestamp(self.snapshot['checked']).strftime('%m-%d %H:%M')+'。'
+        s=self.series
+        description=f"{s['title']}，{s['total']:,} Tokens，{s['start']} 至 {s['end']}。"
+        description+='每小时消耗，当天00–24时，当前小时尚未结束。' if s['mode']=='line' else s['grouping']+'，悬停查看日期与用量。'
+        description+='仅本机可读取日志，输入含缓存，输出含推理，均不重复相加。'
+        if self.snapshot.get('checked'):description+='截至'+datetime.fromtimestamp(self.snapshot['checked']).strftime('%Y-%m-%d %H:%M')+'。'
         if not s['available']:description+='统计中或暂不可用。'
         if self.snapshot.get('partial'):description+='部分日志暂不可读。'
         self.setAccessibleName('Codex Token '+('小时曲线' if s['mode']=='line' else '用量柱状图'))
@@ -67,7 +70,7 @@ class TokenPlot(QWidget,RasterChart,ComboChart):
         if s['mode']=='line':items=rates.get('today') or [];left,right='00时','24时'
         else:
             items=daily_rates(bins,rates.get('days') or {})
-            left,right=s['start'][5:].replace('-','/'),s['end'][5:].replace('-','/')
+            left,right=axis_dates(s['start'],s['end'],compact=True,reference=s['end'])
         hourly=s['mode']=='line'
         self.combo_layers(p,dynamic,bins,items,plot,s['available'],by_model=hourly or self.period=='7d',
                           output_rates=(rates.get('today_output') or []) if hourly else None,

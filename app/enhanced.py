@@ -70,6 +70,7 @@ class ActivityThread(QThread):
         self.wsl=is_wsl_source(self.tail.home);self.session_dir=state_dir(STATE_DIR,self.tail.home)
         from quota_identity import login_stamp
         self._login_stamp=login_stamp(self.tail.home)
+        self._quota_checked=time.time()
         self.token_index=TokenUsageIndex(STATE_DIR/'token-usage.sqlite3',home);self.last_token_scan=0;self.token_wake=threading.Event();self.token_reader=None
         from live_today import LiveTodayTotal
         self.today_total=LiveTodayTotal(self.token_index.path);self.tail.usage_observer=self.today_total.ingest;self.last_live_today=None
@@ -231,6 +232,9 @@ class ActivityThread(QThread):
                 self.token_reader.start()
             self.stop.wait(1)
         if self.token_reader:self.token_reader.join(4)
+        if self.token_reader is None or not self.token_reader.is_alive():
+            with self.context_lock:remaining=tuple(self.quota_readings)
+            if remaining:self.token_index.flush_quota(remaining)
         if self.presence_reader:self.presence_reader.join(1)
         if self.live_reader:self.live_reader.join(2)
     def publish_contexts(self):
@@ -251,19 +255,24 @@ class ActivityThread(QThread):
         if self.wsl:return
         from quota_identity import login_stamp
         stamp=login_stamp(self.tail.home)
+        now=time.time()
+        resumed=now-self._quota_checked>150
+        self._quota_checked=now
         if stamp!=self._login_stamp:
             self._login_stamp=stamp
             self.event.emit(dict(kind='quota_login_changed'))
+        elif resumed:
+            self.event.emit(dict(kind='quota_resume'))
 
-    def set_week_cycle(self,cycle,account='',epoch=0):
+    def set_week_cycle(self,cycle,account='',epoch=0,*,reading=None):
         with self.context_lock:
-            if self.week_cycle==cycle and self.quota_account==account and self.quota_epoch==epoch:return
+            if reading is None and self.week_cycle==cycle and self.quota_account==account and self.quota_epoch==epoch:return
             self.quota_account=account
             self.quota_epoch=epoch
             self.week_cycle=cycle
             # A quick A -> B -> A switch can finish before the next index
             # slice. Keep every observed owner until that transaction commits.
-            if cycle:self.quota_readings.append((account,cycle))
+            if reading or cycle:self.quota_readings.append((account,reading or cycle))
         self.token_wake.set()
     def set_project_range(self,bounds,*,refresh=True):
         with self.context_lock:
@@ -472,6 +481,7 @@ class EnhancedPet(Pet):
         self.quota_account=''
         self.quota_epoch=0
         self._switch_check_at=0.
+        self._quota_login=''
         self._quota_signed_out=False
         self._quota_superseded=False
         self._confirmed_clocks={}
@@ -716,10 +726,13 @@ class EnhancedPet(Pet):
         if getattr(self,'_quota_superseded',False):
             self._restart_quota_read(run)
             return False
-        known=any(isinstance(w.get('remaining'),(int,float)) for w in windows)
-        if not known and self.quota_windows and getattr(windows,'account','')==getattr(self,'quota_account',''):
-            self.render_quota('接口未提供额度数值 · 下方为上次记录')
-        else:self.update_quota(windows,time.time(),'live')
+        from quota_identity import valid_key
+        owner=getattr(windows,'account','')
+        known=any(type(w.get('remaining')) in (int,float) for w in windows)
+        if known:self.update_quota(windows,time.time(),'live')
+        elif valid_key(owner) and owner==getattr(self,'quota_account','') and self.quota_windows:
+            self.render_quota('接口未提供额度数值，显示上次记录')
+        else:self._clear_quota_login('暂未提供可用额度数值')
         self.quota_runs.complete(run)
         self.refresh_flow.result('quota',run,known)
 
@@ -732,16 +745,20 @@ class EnhancedPet(Pet):
         if getattr(self,'_quota_superseded',False):
             self._restart_quota_read(run)
             return False
-        from cli_launch_health import STARTUP_ERRORS
-        startup=getattr(error,'code',None) in STARTUP_ERRORS
-        if getattr(error,'code',None) in ('authentication','account_changed','no_windows'):
-            # A confirmed sign-out or a superseded request cannot lend its
-            # previous user's values to the next account, even temporarily.
+        from cli_launch_health import TRANSIENT
+        from quota_identity import valid_key
+        code=getattr(error,'code',None)
+        owner=getattr(error,'account','')
+        startup=('Codex启动异常，点击刷新重试' if code in ('cli_native_exit','cli_startup_blocked') else
+                 'Codex启动延迟，稍后自动重试' if code in TRANSIENT or code=='cli_startup_wait' else '')
+        if code in ('authentication','account_changed'):
             self._clear_quota_login('暂无可用额度，请确认 Codex 登录')
+        elif code=='no_windows' and (not valid_key(owner) or owner!=getattr(self,'quota_account','')):
+            self._clear_quota_login('暂未提供可用额度窗口')
         elif self.quota_windows:
-            self.render_quota('Codex启动失败，点击刷新重试' if startup else '接口暂不可用，下方为上次记录')
+            self.render_quota((startup or '接口暂不可用')+'，显示上次记录')
         else:
-            self.bubble.quota_caption='Codex启动失败，点击刷新重试' if startup else '额度暂不可用，双击可重试'
+            self.bubble.quota_caption=startup or '额度暂不可用，双击可重试'
             self.bubble.redraw()
             self.position_bubble()
             self._refresh_tray_icon()
@@ -760,6 +777,8 @@ class EnhancedPet(Pet):
 
     def _select_quota_account(self,key,*,invalidate=False):
         if key==self.quota_account and not invalidate:return
+        from secrets import token_hex
+        self._quota_login=token_hex(12) if key else ''
         self.quota_account=key
         self.quota_epoch+=1
         self.local_reset_evidence=LocalResetEvidence(
@@ -779,7 +798,7 @@ class EnhancedPet(Pet):
 
     def update_quota(self,windows,observed,source):
         if source=='session' and observed<self.quota_observed:return
-        from quota_identity import matches_window,valid_key
+        from quota_identity import matches_window,valid_key,needs_confirmation
         if source=='live':
             if observed<getattr(self,'_recent_live_quota',(None,0))[1]:return
             self._quota_signed_out=False
@@ -801,10 +820,11 @@ class EnhancedPet(Pet):
                 matches=matches_window(windows,live[0])
                 ambiguous=matches and any(owner!=self.quota_account and matches_window(windows,clocks)
                                           for owner,clocks in self._confirmed_clocks.items())
-                if history.get('conflict') or ambiguous or not matches:
+                unusual=needs_confirmation(windows,self.quota_windows)
+                if history.get('conflict') or ambiguous or not matches or unusual:
                     # Session logs carry no verified account ID. Never let a
                     # delayed session sample switch the tray or send an alert.
-                    if (not history.get('conflict') and not ambiguous and self.activity and not self.quota_inflight
+                    if ((not matches or unusual) and self.activity and not self.quota_inflight
                             and time.monotonic()>=self._switch_check_at):
                         self._switch_check_at=time.monotonic()+15
                         self.refresh_quota()
@@ -814,8 +834,10 @@ class EnhancedPet(Pet):
             self.local_reset_evidence.observe(windows,observed,source,self.bubble.reset_snapshot)
         if source=='live' and self.activity:
             from week_cycle import context
+            from quota_capture import reading
             cycle=context(windows,self.local_reset_evidence.state,observed,source)
-            self.activity.set_week_cycle(cycle,self.quota_account,self.quota_epoch)
+            self.activity.set_week_cycle(cycle,self.quota_account,self.quota_epoch,
+                reading=reading(windows,observed,cycle,self._quota_login))
         previous_reset=self.bubble.reset_snapshot
         self.bubble.reset_snapshot=self.local_reset_evidence.decorate(previous_reset)
         self.quota_windows=windows
@@ -839,7 +861,8 @@ class EnhancedPet(Pet):
         expired=any(w.get('resetsAt') and w['resetsAt']<time.time() for w in self.quota_windows)
         source='接口' if self.quota_source=='live' else '会话记录'
         when=time.strftime('%H:%M',time.localtime(self.quota_observed))
-        caption=caption or f'额度 · {source} {when}'+(' · 待刷新' if age>180 or expired else '')
+        self.bubble.quota_previous=bool(caption) or age>180
+        caption=caption or f'额度 {source} {when}'+(' 待刷新' if age>180 or expired else ' 部分窗口不可用' if getattr(self.quota_windows,'partial',False) else '')
         # Repeated session samples can arrive during a page turn. Keep the
         # live widgets and their clocks when all displayed fields agree.
         keep=(skip_unchanged and self.bubble.windows==self.quota_windows
@@ -1004,6 +1027,9 @@ class EnhancedPet(Pet):
             if not self.bubble.refresh_token_snapshot():self.bubble.redraw()
             if self.bubble.report:self.bubble.report.set_snapshot(self.bubble.token_snapshot)
             self.refresh_flow.result('token',event.get('run_id'),False)
+        elif kind=='quota_resume':
+            if not self.quota_inflight and time.time()-getattr(self,'_recent_live_quota',(None,0))[1]>120:
+                self.refresh_quota()
         elif kind=='quota_login_changed':
             self._clear_quota_login('登录状态已变更，正在重新读取额度')
             if self.quota_inflight:
@@ -1136,7 +1162,9 @@ class EnhancedPet(Pet):
 
     def _refresh_finished(self,scope,success,failed):
         target=self.bubble if scope=='bubble' else self.bubble.report
-        partial=scope=='bubble' and failed==['reset'] and getattr(self,'_requested_refresh_sources',set())=={'quota','token','reset'}
+        requested=getattr(self,'_requested_refresh_sources',set())
+        partial=scope=='bubble' and bool(failed) and bool(requested.difference(failed))
+        if scope=='bubble' and target:target.refresh_failures=tuple(failed)
         self.last_refresh_result=dict(scope=scope,result='partial' if partial else 'success' if success else 'failed',failed=list(failed),checked=time.time())
         if target:target.finish_refresh('partial' if partial else success)
         if not self.refresh_flow.batches:self.refresh_timeout.stop()

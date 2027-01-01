@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import secrets
+import ssl
 import threading
 import time
 import uuid
@@ -36,6 +37,36 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class CatalogUnavailable(OSError):
+    """Only transient failures of the model directory permit a prior choice."""
+
+
+class CatalogDenied(OSError):
+    """An authoritative reply revokes a previously available model list."""
+
+
+class VerifiedChoice(dict):
+    """One explicit selection, never a replacement for a full model list."""
+
+
+def available_models(account,token,selected=''):
+    try:
+        models=account.models(token)
+        if not models:raise CatalogDenied('当前 ChatGPT 账户没有可用的聊天模型。')
+    except CatalogDenied:
+        account.remember_models(token,{})
+        raise
+    except (CatalogUnavailable,TimeoutError,ConnectionError):
+        grant=account.record() or {}
+        verified=grant.get('verified_models')
+        if (selected and grant.get('access_token')==token and isinstance(verified,list)
+                and selected in verified):
+            return VerifiedChoice({selected:selected})
+        raise
+    account.remember_models(token,models)
+    return models
+
+
 def _json(url, form=None, token=None):
     is_model_list = url == MODELS
     response_limit = 8 * 1024 * 1024 if is_model_list else 128 * 1024
@@ -58,11 +89,15 @@ def _json(url, form=None, token=None):
         finally:error.close()
         if code=='invalid_grant':
             raise OSError('授权码或续期凭据已失效，请在聊天服务菜单重新连接 ChatGPT。') from None
-        if error.code in (401,403):raise OSError('ChatGPT 授权不可用，请重新连接。') from None
+        if error.code in (401,403):
+            raise (CatalogDenied if is_model_list else OSError)('ChatGPT 授权不可用，请重新连接。') from None
         if error.code==429:raise OSError('ChatGPT 套餐暂不可用，请稍后重试。') from None
+        if is_model_list and (error.code==408 or 500<=error.code<600):
+            raise CatalogUnavailable('ChatGPT 模型列表暂不可用，请稍后重试。') from None
         raise OSError(f'ChatGPT 服务请求失败（HTTP {error.code}），请重试。') from None
-    except (URLError,TimeoutError):
-        raise OSError('无法连接 ChatGPT 授权或模型服务，请检查网络后重试。') from None
+    except (URLError,TimeoutError,ConnectionError) as error:
+        transient=is_model_list and not isinstance(getattr(error,'reason',error),ssl.SSLError)
+        raise (CatalogUnavailable if transient else OSError)('无法连接 ChatGPT 授权或模型服务，请检查网络后重试。') from None
     if len(data) > response_limit:
         raise OSError(f'{response_name}过大')
     try:
@@ -135,8 +170,23 @@ class ChatGPTAccount:
             slug=row.get('slug');name=row.get('display_name')
             if isinstance(slug,str) and slug and len(slug)<=160:
                 models[slug]=name[:100] if isinstance(name,str) and name else slug
-        if not models:raise OSError('当前 ChatGPT 账户没有可用的聊天模型。')
+        if not models:raise CatalogDenied('当前 ChatGPT 账户没有可用的聊天模型。')
         return models
+
+    def remember_models(self,token,models):
+        # Runs in the account worker. Storing only model IDs alongside the
+        # grant drops them automatically on disconnect or re-authorization.
+        with _REFRESH_LOCK:
+            try:
+                record=self.record()
+                if not record or record.get('access_token')!=token:return
+                allowed=sorted(models)
+                if allowed!=record.get('verified_models',[]):
+                    record['verified_models']=allowed
+                    self.store.put('active',json.dumps(record,ensure_ascii=False))
+            except OSError:
+                # A catalog cache must never prevent an otherwise valid send.
+                return
 
     def disconnect(self):
         with _REFRESH_LOCK:

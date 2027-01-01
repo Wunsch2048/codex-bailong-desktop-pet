@@ -71,6 +71,36 @@ class MaterialSharingTests(unittest.TestCase):
             sleep.assert_not_called()
 
 class MaterialStoreTests(unittest.TestCase):
+    def test_auto_repair_hashes_only_touched_preferred_files_without_network(self):
+        import material_store,os
+        from material_controller import LocalRecoveryJob
+        root=self.store.import_hd(self.source);self.store.activate('hd',root)
+        preference=self.store.preference.read_bytes()
+        f=root/'quality/action.webp';s=f.stat()
+        os.utime(f,ns=(s.st_atime_ns,s.st_mtime_ns+2_000_000_000))
+        with patch.object(material_store,'hash_file',wraps=material_store.hash_file) as check:
+            store=MaterialStore(self.app,self.state)
+            self.assertEqual(store.current,'light');self.assertTrue(store.needs_stamp_check())
+            check.assert_not_called()
+            results=[];job=LocalRecoveryJob(store);job.result.connect(lambda *args:results.append(args))
+            with patch.object(store,'ensure',side_effect=AssertionError('network')),patch.object(store,'recover_local',side_effect=AssertionError('full scan')):
+                job.run()
+            self.assertEqual(results,[('hd',root)])
+            self.assertEqual(check.call_count,1);self.assertEqual(check.call_args.args[0],f)
+        self.assertEqual(store.preference.read_bytes(),preference)
+        self.assertEqual(MaterialStore(self.app,self.state).current,'hd')
+
+    def test_bad_preferred_bytes_do_not_displace_light_or_rewrite_receipt(self):
+        import os
+        root=self.store.import_hd(self.source);self.store.activate('hd',root)
+        receipt=root/'.verified.json';before=receipt.read_bytes()
+        f=root/'quality/action.webp';s=f.stat()
+        f.write_bytes(b'!'*s.st_size);os.utime(f,ns=(s.st_atime_ns,s.st_mtime_ns+2_000_000_000))
+        store=MaterialStore(self.app,self.state)
+        self.assertIsNone(store.repair_stamps('hd',lambda:False))
+        self.assertEqual(store.current,'light');self.assertEqual(receipt.read_bytes(),before)
+        store.card_only=True;self.assertFalse(store.needs_stamp_check())
+
     def test_non_object_preferences_do_not_break_restart_or_overwrite_source(self):
         for value in (None,[],"hd",0):
             with self.subTest(value=value):

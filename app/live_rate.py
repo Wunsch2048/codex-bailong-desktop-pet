@@ -70,8 +70,12 @@ class LiveOutputRate:
                 s['active']=True;s['points'].append((previous_stamp,previous))
             points=s['points']
             if points and stamp<=points[-1][0]:return
+            if points and stamp-points[-1][0]>300:
+                points.clear()
+                s.update(rate=None,interval=None,sampled_at=None,recent=None,increased=False)
             points.append((stamp,out))
-            while len(points)>2 and points[1][0]<stamp-10:points.popleft()
+            while len(points)>2 and (points[1][0]<stamp-10 or points[0][0]<stamp-300):
+                points.popleft()
             if len(points)>=2:
                 elapsed=stamp-points[0][0];delta=out-points[0][1]
                 s['rate']=delta/elapsed if .1<=elapsed<=300 and delta>=0 else None;s['seen']=now

@@ -25,17 +25,17 @@ def amount_font(value,available,preferred=20):
 
 class DetailJob(QThread):
     ready=Signal(object);failed=Signal(str)
-    def __init__(self,path,project,period,home=None,price_table=None,price_history=None):
+    def __init__(self,path,project,period,home=None,price_table=None,price_history=None,checked=None):
         super().__init__(QApplication.instance());self.path=path;self.project=project;self.period=period;self.home=home
         self.price_table=None if price_table is None else dict(price_table)
-        self.price_history=price_history
+        self.price_history=price_history;self.checked=checked
         QApplication.instance().aboutToQuit.connect(self.stop_for_exit)
     def stop_for_exit(self):
         self.requestInterruption();self.wait(3000)
     def run(self):
         from cost_details import detail_snapshot
         try:
-            result=detail_snapshot(self.path,self.project,self.period,cancel=self.isInterruptionRequested,home=self.home,price_table=self.price_table,price_history=self.price_history)
+            result=detail_snapshot(self.path,self.project,self.period,now=self.checked,cancel=self.isInterruptionRequested,home=self.home,price_table=self.price_table,price_history=self.price_history)
             if result is not None:self.ready.emit(result)
         except Exception as error:self.failed.emit('明细暂未取得，请稍后重试：'+str(error)[:100])
 
@@ -548,7 +548,10 @@ class ProjectCosts(QWidget):
         if exact:self.detail_job=None;return
         if not path:self.turn_error='暂无可读取明细';return
         project=next(p for p in self.data['ranges'][self.period] if p['id']==self.selected)
-        self.detail_job=self.turn_cache.request(key,lambda p=path,scope=dict(project,session_ids=[session['id']]),period=key[2],prices=self.data.get('price_table'),history=self.data.get('price_history'):DetailJob(p,scope,period,home,prices,history))
+        checked=self.data.get('checked')
+        scope=dict(project,session_ids=[session['id']])
+        prices,history=self.data.get('price_table'),self.data.get('price_history')
+        self.detail_job=self.turn_cache.request(key,lambda:DetailJob(path,scope,key[2],home,prices,history,checked))
     def turn_cache_changed(self,key,result):
         wanted=self._turn_request_key
         if key!=wanted or key[2]!=self._turn_scope():return
@@ -575,9 +578,11 @@ class ProjectCosts(QWidget):
             for title,key in (('最新优先','time'),('成本优先','cost')):menu.addAction(title,lambda k=key:self.set_session_order(k))
             menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose);menu.popup(order.mapToGlobal(__import__('PySide6.QtCore',fromlist=['QPoint']).QPoint(0,order.height())))
         order.clicked.connect(sorting);layout.addLayout(head)
-        turns=sorted(session['turns'],key=(lambda t:-t['cost']) if self.session_order=='cost' else (lambda t:-t['stamp']));day=None
+        turns=sorted(session['turns'],key=(lambda t:-t['stamp']) if self.session_order=='time' else (lambda t:-t['cost']));day=None
+        year=datetime.fromtimestamp(self.data['checked']).year if self.data.get('checked') else datetime.now().year
         for turn in turns[:getattr(self,'turn_limit',60)]:
-            date='回合未识别' if turn['unknown'] else datetime.fromtimestamp(turn['stamp']).strftime('%m月%d日')
+            moment=None if turn['unknown'] else datetime.fromtimestamp(turn['stamp'])
+            date='回合未识别' if moment is None else moment.strftime('%m月%d日' if moment.year==year else '%Y年%m月%d日')
             if self.session_order=='time' and date!=day:layout.addWidget(self.label(date));day=date
             layout.addWidget(TurnRow(turn))
         if len(turns)>getattr(self,'turn_limit',60):self.action(layout,'继续显示',self.more_turns)

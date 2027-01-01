@@ -23,6 +23,21 @@ APP=QApplication.instance() or QApplication([])
 
 
 class ChatGPTServiceTests(unittest.TestCase):
+    def test_verified_model_list_lives_in_grant_and_is_revoked_on_denial(self):
+        from chatgpt_oauth import available_models,CatalogDenied,CatalogUnavailable
+        account=ChatGPTAccount('unused');account.store=Mock()
+        record=dict(subject='person',client_id='client',access_token='access',refresh_token='refresh')
+        account.store.get.side_effect=lambda _:json.dumps(record)
+        account.store.put.side_effect=lambda k,v:record.update(json.loads(v))
+        with patch.object(account,'models',return_value={'m':'Label'}):available_models(account,'access')
+        self.assertEqual(record['verified_models'],['m'])
+        with patch.object(account,'models',side_effect=CatalogUnavailable()):
+            self.assertEqual(available_models(account,'access','m'),{'m':'m'})
+            with self.assertRaises(CatalogUnavailable):available_models(account,'other','m')
+        with patch.object(account,'models',side_effect=CatalogDenied()):
+            with self.assertRaises(CatalogDenied):available_models(account,'access','m')
+        self.assertEqual(record['verified_models'],[])
+
     def test_model_catalog_can_exceed_authorization_response_limit(self):
         from chatgpt_oauth import TOKEN,_json
         payload=json.dumps({'models':[dict(slug='test-model',display_name='Test Model',

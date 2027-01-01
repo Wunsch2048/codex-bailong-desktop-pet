@@ -142,6 +142,68 @@ class AccountPageTests(unittest.TestCase):
         self.assertEqual(self.view.selected_id,'2/0')
         self.assertTrue(all(c['id'].startswith('2/') for c in self.view.plot.cycles))
 
+    def test_reviewed_change_lists_an_interval_only_on_the_right_bar(self):
+        data=page_data()
+        h=data['quota_history']
+        end=h['cycles'][-1]['start']-3*86400
+        archived=dict(id='1/archive/review/3',start=end-500,end=end,reset_at=end+3600,through=end-1,
+                      plan='plus',remaining=82,closed=True,kind='recovered',recovered=True,
+                      reviewed=True,rise_span=(end-99000,end-1000),early_rise=True,
+                      used=3000,estimated_total=None,complete=False,eligible=False,change=None)
+        h['recovered']=[archived]
+        self.r.set_snapshot(data)
+        self.view.select_id(archived['id'])
+        self.view.plot.grab()
+        record=self.view.plot._combo_records[0]
+        self.assertEqual(record['rows'][-1][0],'回升区间')
+        self.assertIn(record['rows'][-1][1],self.view.comparison_reason.text())
+        self.assertIn('本机历史记录',self.view.estimate_hint.text())
+        self.assertTrue(self.view.capacity_pair.isHidden())
+        self.assertNotIn('回升区间',[name for name,_,_ in self.view.plot._combo_records[1]['rows']])
+
+    def test_upgrade_and_extra_visible_without_moving_the_ledger_or_calendar(self):
+        data=page_data()
+        h=data['quota_history']
+        live=h['accounts'][0]['cycles']
+        for item in live:item.update(plan='prolite')
+        live[0]['kind']='extra'
+        first=live[-1]
+        start=first['start']
+        first.update(first_observed=start+2*86400,kind='inferred')
+        old=dict(id='1/archive/123',plan='plus',start=start,end=start+86400,
+                 through=start+86400-1,closed=True,kind='recovered',remaining=47,used=75010000,
+                 estimated_total=None,complete=False,eligible=False,recovered=True,precedes=first['id'])
+        h['recovered']=[old]
+        self.r.set_snapshot(data)
+        view=self.view
+        self.assertIn('额外补充',view.period_line.text())
+        self.assertIn('Pro Lite',view.period_line.text())
+        self.assertEqual(len(view.cycles),4)
+        self.assertEqual(view.cycles[-2]['start'],first['first_observed'])
+        self.assertEqual(first['start'],start)
+        view.select_id(first['id'])
+        self.assertIn('Plus → Pro Lite',view.period_line.text())
+        self.assertIn('首次观测',view.period_line.text())
+        view.plot.grab()
+        self.assertIn('Plus',view.plot._combo_records[0]['subtitle'])
+        self.assertIn('额外补充',view.plot._combo_records[-1]['subtitle'])
+        view.select_id(old['id'])
+        self.assertIn('推定',view.period_line.text())
+        self.assertIn('同一会话',view.comparison_reason.text())
+        self.assertTrue(view.capacity_pair.isHidden())
+        view.choice.showPopup()
+        finish(self.r.page_fade.animation)
+        cal=self.r.calendar
+        self.assertIn('Plus',cal.note.text())
+        self.assertNotIn(cal.coverage[first['id']][0],cal.reset_days)
+        self.r.set_snapshot(dict(data,partial=True))
+        self.assertEqual(cal.selected,old['id'])
+        self.assertEqual(view.selected_id,old['id'])
+        self.assertEqual(self.r._calendar_args('quota')[-1],view.cycles)
+        self.r.set_snapshot(page_data(2))
+        self.assertEqual(view.selected_id,'2/0')
+        self.assertTrue(all(c['id'].startswith('2/') for c in view.cycles))
+
     def test_open_list_tracks_refresh_and_width_change_without_hidden_overflow(self):
         page=self.open_list()
         data=page_data()
@@ -352,6 +414,44 @@ class LiveSwitchTests(unittest.TestCase):
         self.submit(B,94,5)
         self.assertEqual(self.pet._tray_window()[1],94)
         self.assertEqual(self.reader.quota_account,B)
+
+    def test_separate_logins_preserve_the_verified_pair_and_private_generation(self):
+        short=dict(name='5小时',remaining=64,plan='plus',resetsAt=self.now+11000)
+        week=dict(name='一周',remaining=69,plan='plus',resetsAt=self.end)
+        for i,k in enumerate((A,A,B,A)):
+            self.pet.update_quota(QuotaWindows([short,week],k),self.now+i,'live')
+        readings=self.reader.quota_readings
+        self.assertEqual([k for k,_ in readings],[A,A,B,A])
+        self.assertEqual(readings[0][1]['login'],readings[1][1]['login'])
+        self.assertEqual(len({r['login'] for _,r in readings}),3)
+        self.assertTrue(all(r['short_deadline']==short['resetsAt'] and r['short_remaining']==64
+                            and r['remaining']==69 for _,r in readings))
+        self.assertNotIn('login',self.reader.week_cycle)
+        self.assertTrue(all('login' not in w for w in self.pet.quota_windows))
+
+    def test_refill_or_clock_shift_requests_one_authenticated_read(self):
+        self.submit(A,46)
+        for ix,(amount,offset) in enumerate(((100,0),(99,0),(19,46))):
+            self.pet.update_quota([dict(name='一周',plan='plus',remaining=amount,resetsAt=self.end+offset)],
+                                  self.now+ix+1,'session')
+        self.pet.refresh_quota.assert_called_once()
+        self.assertEqual(self.pet.quota_windows[0]['remaining'],46)
+        self.assertEqual(len(self.reader.quota_readings),1)
+        self.submit(A,99,10)
+        self.assertEqual(self.pet.quota_windows[0]['remaining'],99)
+
+    def test_wake_rechecks_stale_balance_and_keeps_fresh_balances(self):
+        self.submit(A,74,-210)
+        self.reader.event.connect(self.pet.on_activity)
+        self.reader._quota_checked=time.time()-270
+        self.reader.check_quota_login()
+        self.reader.check_quota_login()
+        self.pet.refresh_quota.assert_called_once()
+        self.submit(A,70)
+        self.reader._quota_checked=time.time()-270
+        self.reader.check_quota_login()
+        self.pet.refresh_quota.assert_called_once()
+        self.assertEqual(self.pet.quota_windows[0]['remaining'],70)
 
     def test_login_change_during_failed_request_rechecks_once_even_before_identification(self):
         from quota import QuotaFailure

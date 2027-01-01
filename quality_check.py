@@ -97,6 +97,7 @@ def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('phase',nargs='?',default='current');parser.add_argument('tests',nargs='*')
     parser.add_argument('--resume-check',action='store_true')
+    parser.add_argument('--patch-check',action='store_true')
     args=parser.parse_intermixed_args(argv);phase=args.phase
     if not re.fullmatch(r'[\w.-]+',phase):parser.error('Invalid phase')
     paths=sorted((ROOT/'app').glob('test_*.py'))
@@ -104,6 +105,9 @@ def main(argv=None):
     expected=sorted(p.stem for p in paths)
     unknown=set(args.tests)-set(expected)
     if unknown:parser.error('Unknown test modules: '+', '.join(sorted(unknown)))
+    if args.patch_check:
+        from build_local import PATCH_CORE
+        if not PATCH_CORE.issubset(args.tests):parser.error('Patch checks require the release core')
     if args.tests:paths=[p for p in paths if p.stem in args.tests]
     modules=sorted(p.stem for p in paths)
     if not modules or len(set(expected))!=len(expected):parser.error('Empty or duplicate module list')
@@ -133,7 +137,8 @@ def main(argv=None):
     unchanged=source_hashes()==initial;guarded=manifest()==before
     if not unchanged or not guarded:atomic(checkpoint,{})
     failed=[r['module'] for r in rows if not valid_result(r)]
-    proof=dict(scope='full' if modules==expected else 'targeted',expectedModules=expected,phase=phase,
+    scope='patch' if args.patch_check else 'full' if modules==expected else 'targeted'
+    proof=dict(scope=scope,expectedModules=expected,phase=phase,
                sourceHashes=initial,sourceUnchangedDuringTests=unchanged,installationManifestUnchanged=guarded,
                modules=len(rows),tests=sum(r['tests'] for r in rows),passed=unchanged and guarded and not failed,
                records=rows,resumed=resumed)

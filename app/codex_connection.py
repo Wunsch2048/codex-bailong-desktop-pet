@@ -208,12 +208,15 @@ def check_connection(query_quota=True,cancel=None):
         report['session_log_found']=False;report['capabilities'].update(tasks=sample('unavailable','logs_unreadable'),completion=sample('unavailable','logs_unreadable'))
     if query_quota and report['cli_found']:
         try:
-            report['quota_windows']=quota_windows(read_quota(timeout=10,cancel=cancel,attempts=1,log_path=False,manual=True),allow_empty=True);report['quota_read']=True
-            known=any(isinstance(w.get('remaining'),(int,float)) for w in report['quota_windows'])
-            report['capabilities']['quota']=sample('available' if known else 'degraded','ok' if known else 'quota_unknown' if report['quota_windows'] else 'no_windows',time.time())
+            from connection_health import quota_health
+            report['quota_windows']=quota_windows(read_quota(timeout=10,cancel=cancel,attempts=1,log_path=False,manual=True,diagnostic=True),allow_empty=True)
+            report['quota_read']=True
+            report['capabilities']['quota']=quota_health(report['quota_windows'])
         except Exception as error:
-            code=getattr(error,'code','unavailable');code=code if code in ('authentication','network','timeout','cli_missing','wsl_stopped') else 'unavailable'
-            report['quota_error_code']=code;report['capabilities']['quota']=sample('unavailable',code)
+            from cli_launch_health import STARTUP_ERRORS
+            code=getattr(error,'code','unavailable')
+            if code not in STARTUP_ERRORS and code not in ('authentication','network','timeout','cli_missing','wsl_stopped','no_windows','account_changed'):code='unavailable'
+            report['quota_error_code']=code;report['capabilities']['quota']=sample('degraded' if code=='no_windows' else 'unavailable',code)
     elif not report['cli_found']:report['capabilities']['quota']=sample('unavailable','cli_missing')
     from storage_locations import data_dir
     root=data_dir()
@@ -223,11 +226,15 @@ def check_connection(query_quota=True,cancel=None):
     report['summary']=connection_summary(report);return report
 
 def connection_summary(r):
+    from connection_health import quota_health
+    health=(r.get('capabilities') or {}).get('quota') or (quota_health(r.get('quota_windows') or []) if r.get('quota_read') else {})
+    quota_text={'ok':'查询成功','quota_partial':'部分窗口可用','quota_unknown':'未提供剩余数值','no_windows':'暂未提供额度窗口'}.get(
+        health.get('code'),'暂不可用，请检查 Codex 登录、网络及 CLI')
     lines=['Codex 连接检查',
            ('WSL：'+r.get('wsl_distro','')+('  运行中' if r.get('wsl_running') else '  未运行或不可用')) if r.get('source')=='wsl' else '桌面应用：'+('已运行' if r.get('desktop_open') is True else '未运行或权限暂不可确认'),
            'CLI：'+('已找到' if r.get('cli_found') else '未找到，请先打开 Codex'),
            '本机状态 / Token：'+('已找到会话日志' if r.get('session_log_found') else '尚无会话，请在 Codex 中发送一次消息'),
-           '账户额度：'+('查询成功' if r.get('quota_read') else '暂不可用，请检查 Codex 登录、网络及 CLI'),
+           '账户额度：'+quota_text,
            '自动已读：'+('支持当前 Codex 本地标记' if r.get('read_tracking_available') else '当前版本无可读标记，可点标题旁的勾号标为已读'),
            '独立闲聊：'+('已有服务配置；密钥仅属于当前机器用户' if r.get('chat_configured') else '需在聊天页单独配置模型服务'),
            '数据目录：'+r.get('codex_home','')]

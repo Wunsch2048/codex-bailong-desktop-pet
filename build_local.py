@@ -2,7 +2,8 @@
 
 Use build_release.py --package only for an explicitly requested public release.
 All entry switching and failure recovery still belong to installer.deploy.
-Local: --tests relevant_test_modules. Publishing: --build-only --release-check.
+Local: --tests relevant_test_modules. Publishing: --build-only --release-check
+or --build-only --patch-check affected_test_modules for a narrow bug fix.
 """
 import argparse,contextlib,hashlib,json,marshal,os,shutil,subprocess,sys,tempfile,time
 from pathlib import Path
@@ -37,7 +38,21 @@ def sha(path):
 def expected_tests():
     return sorted([p.stem for p in (ROOT/'app').glob('test_*.py')]+['test_release_version','test_release_retention','test_local_workflow'])
 
-def validation_plan(tests=None,release=False,native=False,tls=False):
+PATCH_CORE=frozenset("""test_local_workflow test_release_version test_release_retention test_deployment_transaction
+test_directory_deploy test_upgrade_settings test_program_channel test_program_updates
+test_update_integration test_bundled_tls test_process_launch test_shortcuts_startup
+test_shutdown_recovery test_stable_tray test_connection_and_sessions test_enhanced_core
+test_completion_badge test_quota test_quota_accounts test_live_rate test_token_rate
+test_project_cost test_compact_bubble test_settings_controls test_chat_config test_desktop""".split())
+NATIVE_SCALES=('1','1.25','1.5','2')
+
+def validation_plan(tests=None,release=False,native=False,tls=False,*,patch=False):
+    if patch:
+        if not tests or release:raise ValueError('补丁验收需要单独指定本轮相关检查')
+        modules=sorted(PATCH_CORE.union(tests))
+        unknown=set(modules)-set(expected_tests())
+        if unknown:raise ValueError('缺少检查模块：'+', '.join(sorted(unknown)))
+        return dict(mode='patch',modules=modules,native=True,tls=True,scales=list(NATIVE_SCALES if native else ('1.25',)))
     known=expected_tests();modules=known if release else sorted(set(tests or ()))
     if not modules:raise ValueError('本地构建请用 --tests 指定本轮相关检查；发布前使用 --release-check')
     if set(modules)-set(known):raise ValueError('未知检查模块：'+', '.join(sorted(set(modules)-set(known))))
@@ -50,13 +65,19 @@ def validate_regression(regression,plan=None):
     if (any(regression.get(k) is not True for k in ('passed','sourceUnchangedDuringTests','installationManifestUnchanged'))
             or regression.get('expectedModules')!=known or regression.get('phase')!='current'
             or regression.get('sourceHashes')!=source_hashes()):raise ValueError('本轮检查未通过或源码已变化')
-    if (plan.get('mode') not in ('release','targeted') or not modules or len(set(modules))!=len(modules)
+    if (plan.get('mode') not in ('release','targeted','patch') or not modules or len(set(modules))!=len(modules)
             or set(modules)-set(known)):raise ValueError('构建缺少有效检查范围')
     full=sorted(modules)==known
+    scope='full' if full else 'targeted'
+    if plan['mode']=='patch':
+        scope='patch'
+        if (plan.get('tls') is not True or plan.get('native') is not True
+                or plan!=validation_plan(modules,native=plan.get('scales')==list(NATIVE_SCALES),patch=True)):
+            raise ValueError('补丁验收缺少基础检查或原生交互')
     if plan['mode']=='release' and (not full or plan.get('tls') is not True or plan.get('native') is not True):
         raise ValueError('发布前必须完成完整回归')
     records=regression.get('records')
-    if (regression.get('scope')!=('full' if full else 'targeted') or not isinstance(records,list)
+    if (regression.get('scope')!=scope or not isinstance(records,list)
             or type(regression.get('modules')) is not int or regression['modules']!=len(modules)
             or not all(valid_result(r) for r in records) or sorted(r['module'] for r in records)!=sorted(modules)
             or type(regression.get('tests')) is not int or regression['tests']!=sum(r['tests'] for r in records)):
@@ -68,8 +89,28 @@ def valid_result(row):
             and type(row.get('returncode')) is int and row['returncode']==0
             and type(row.get('tests')) is int and row['tests']>0)
 
-def require_release_regression():
-    validate_regression(read(ROOT/'本地实装/回归验收/current-regressions.json'))
+def require_release_regression(*,allow_patch=True):
+    path=ROOT/'本地实装/回归验收/current-regressions.json'
+    regression=read(path)
+    if not allow_patch or regression.get('scope')!='patch':
+        return validate_regression(regression)
+    proof=read(ROOT/'本地实装/构建验收.json')
+    plan=validate_regression(regression,proof.get('validation'))
+    if (plan['mode']!='patch' or proof.get('version')!=VERSION or proof.get('regressionSha256')!=sha(path)
+            or proof.get('executableSha256')!=sha(ROOT/'release/BailongEnhanced/BailongEnhanced.exe')):
+        raise ValueError('补丁验收与待发布程序不符')
+    validate_frozen(proof,plan)
+    return plan
+
+def check_release_assets():
+    # Test fixtures live outside the public source tree. Detect an incomplete
+    # staging copy before launching Qt. Full content verification stays in build.
+    tiers=read(ROOT/'app/material_catalog.json')['tiers']
+    for tier,folder in [('light','build/materials/light'),('hd','outputs/白龙桌宠素材')]:
+        for item in tiers[tier]['files']:
+            path=ROOT/folder/item['path']
+            if not path.is_file() or not path.stat().st_size:
+                raise ValueError(f'请先补齐发布测试素材：{folder}/{item["path"]}')
 
 def source_hashes():
     paths=list((ROOT/'app').glob('*.py'))
@@ -104,9 +145,9 @@ def verify_code(folder):
     if host.get('sourceSha256')!=sha(ROOT/'app/tray_host.cs') or host.get('executableSha256')!=sha(folder/'tray/BailongTray.exe'):raise ValueError('托盘宿主与当前源码或构建不一致')
     return dict(passed=True,embeddedArchiveBoundToExecutable=True,entrySourceMatched=True,modules=read(ROOT/'本地实装/编译模块核对.json'))
 
-def native_matrix(exe,label):
+def native_matrix(exe,label,scales=NATIVE_SCALES):
     proofs=[]
-    for factor in ('1','1.25','1.5','2'):
+    for factor in scales:
         output=ROOT/'本地实装'/f'{label}-原生交互-{factor}x.json'
         with tempfile.TemporaryDirectory(prefix='bailong-native-check-') as folder:
             env=os.environ.copy();env.update(LOCALAPPDATA=folder,CODEX_HOME=str(Path(folder)/'codex'),QT_QPA_PLATFORM='windows',QT_SCALE_FACTOR=factor,BAILONG_ISOLATED='1')
@@ -119,6 +160,7 @@ def native_matrix(exe,label):
                     raise
         proof=read(output)
         if not proof['passed'] or proof['version']!=VERSION:raise ValueError('原生交互验收未通过')
+        proof['requestedScale']=factor
         proofs.append(proof)
         safe_print(f'原生交互通过：{factor}x，{proof["actions"]} 段动作，{proof["bodyPoints"]} 个人物采样点',flush=True)
     return proofs
@@ -193,14 +235,17 @@ def main(argv=None):
     args.add_argument('--deploy-verified',action='store_true',help='Deploy the exact unchanged build that already passed --build-only')
     args.add_argument('--tests',nargs='+',help='Only the test modules related to this local change')
     args.add_argument('--release-check',action='store_true',help='Full regression, TLS and four-scale checks before publishing')
+    args.add_argument('--patch-check',nargs='+',metavar='TEST',help='Patch release: core plus affected modules, TLS and 125%% native interaction')
     args.add_argument('--resume-check',action='store_true',help='Reuse only matching successful modules from this candidate')
     args.add_argument('--native-check',action='store_true',help='Include native four-scale checks when affected')
     args.add_argument('--tls-check',action='store_true',help='Include frozen TLS checks when affected')
     options=args.parse_args(argv)
+    if options.patch_check and (not options.build_only or options.release_check or options.tests):
+        args.error('--patch-check requires --build-only and cannot be mixed with --release-check or --tests')
     if options.resume_check and options.deploy_verified:args.error('--resume-check requires a regression run')
     if options.build_only and options.deploy_verified:args.error('choose either --build-only or --deploy-verified')
     if not options.deploy_verified:
-        try:options.validation=validation_plan(options.tests,options.release_check,options.native_check,options.tls_check)
+        try:options.validation=validation_plan(options.patch_check or options.tests,options.release_check,options.native_check,options.tls_check,patch=bool(options.patch_check))
         except ValueError as error:args.error(str(error))
     from PySide6.QtCore import QLockFile
     (ROOT/'build').mkdir(exist_ok=True);(ROOT/'本地实装').mkdir(exist_ok=True)
@@ -215,9 +260,12 @@ def main(argv=None):
             from directory_deploy import inspect_source
             inspect_source(folder,VERSION)
         else:
-            safe_print('运行发布完整回归…' if options.release_check else '运行本轮相关检查：'+', '.join(options.validation['modules']),flush=True)
+            if options.release_check or options.patch_check:check_release_assets()
+            label='运行补丁验收：' if options.patch_check else '运行本轮相关检查：'
+            safe_print('运行发布完整回归…' if options.release_check else label+', '.join(options.validation['modules']),flush=True)
             with (ROOT/'本地实装/回归检查.log').open('w',encoding='utf-8') as log:
                 command=[sys.executable,str(ROOT/'quality_check.py'),'current']
+                if options.patch_check:command.append('--patch-check')
                 if options.resume_check:command.append('--resume-check')
                 if not options.release_check:command+=options.validation['modules']
                 subprocess.run(command,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,check=True)
@@ -233,13 +281,27 @@ def build_and_deploy(options):
     plan=options.validation
     code=verify_code(folder)
     tls=verify_tls_runtime(folder/'BailongEnhanced.exe') if plan['tls'] else dict(skipped=True,reason='本轮未涉及TLS')
-    probes=native_matrix(folder/'BailongEnhanced.exe','构建') if plan['native'] else []
+    probes=native_matrix(folder/'BailongEnhanced.exe','构建',plan.get('scales',NATIVE_SCALES)) if plan['native'] else []
     snapshot=snapshot_source()
-    validate_regression(read(ROOT/'本地实装/回归验收/current-regressions.json'),plan)
+    regression_path=ROOT/'本地实装/回归验收/current-regressions.json'
+    validate_regression(read(regression_path),plan)
     proof=dict(version=VERSION,validation=plan,executableSha256=sha(folder/'BailongEnhanced.exe'),compiledCode=code,tlsRuntime=tls,nativeMatrix=[{k:p[k] for k in ('passed','dpr','actions','sampledFrames','bodyPoints','transparentPoints','nativePressDragRelease')} for p in probes],sourceSnapshot=str(snapshot),fullInstallerGenerated=False,githubUploaded=False)
+    if plan['mode']=='patch':
+        proof['regressionSha256']=sha(regression_path)
+        for saved,probe in zip(proof['nativeMatrix'],probes):saved['requestedScale']=probe['requestedScale']
+        validate_frozen(proof,plan)
     atomic(ROOT/'本地实装/构建验收.json',proof)
     if options.build_only:return 0
     return install_verified(proof,folder)
+
+def validate_frozen(proof,plan):
+    if plan.get('tls') and not all(proof.get('tlsRuntime',{}).get(k) is True for k in ('passed',*TLS_ACCEPTANCE_FLAGS)):raise ValueError('当前构建缺少冻结程序TLS验收')
+    if proof.get('validation') and plan.get('native'):
+        matrix=proof.get('nativeMatrix',[])
+        scales=plan['scales'] if plan['mode']=='patch' else NATIVE_SCALES
+        if (len(matrix)!=len(scales) or not all(p.get('passed') is True for p in matrix)
+                or plan['mode']=='patch' and [p.get('requestedScale') for p in matrix]!=scales):
+            raise ValueError('本轮要求的原生交互检查未通过')
 
 def install_verified(proof,folder):
     from PySide6.QtCore import QLockFile
@@ -247,8 +309,7 @@ def install_verified(proof,folder):
     # to a passing regression receipt for the current production/test tree.
     regression=read(ROOT/'本地实装/回归验收/current-regressions.json')
     plan=validate_regression(regression,proof.get('validation'))
-    if plan.get('tls') and not all(proof.get('tlsRuntime',{}).get(k) is True for k in ('passed',*TLS_ACCEPTANCE_FLAGS)):raise ValueError('当前构建缺少冻结程序TLS验收')
-    if proof.get('validation') and plan.get('native') and (len(proof.get('nativeMatrix',[]))!=4 or not all(p.get('passed') for p in proof['nativeMatrix'])):raise ValueError('本轮要求的原生交互检查未通过')
+    validate_frozen(proof,plan)
     from installer import DATA,startup_preference
     from directory_deploy import deploy_directory
     DATA.mkdir(parents=True,exist_ok=True);deployment_lock=QLockFile(str(DATA/'deployment.lock'))

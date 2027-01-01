@@ -48,6 +48,21 @@ class ReleaseTests(unittest.TestCase):
         for code,kind in ((403,UpdateError),(429,UpdateError),(404,NoRelease),(500,UpdateError)):
             with patch('app_updates.read_small',side_effect=urllib.error.HTTPError(API,code,'test',{},None)), patch('app_updates.release_without_api',side_effect=UpdateError('offline fallback')):
                 with self.assertRaises(kind):check_release('0.7.2')
+    def test_discovery_only_fails_over_once_for_transient_failures(self):
+        import ssl
+        for error in (urllib.error.HTTPError(API,503,'offline',{},None),TimeoutError(),
+                      urllib.error.URLError(ConnectionResetError())):
+            with patch('app_updates.read_small',side_effect=error),patch('app_updates.release_without_api',return_value=parse_release(payload())) as fallback:
+                self.assertEqual(check_release('0.7.2').version,'0.7.3')
+                self.assertEqual(fallback.call_count,1)
+        for error in (urllib.error.URLError(ssl.SSLCertVerificationError('bad certificate')),
+                      ssl.SSLError('bad'),UpdateCancelled('cancel'),ValueError('bad JSON'),UpdateError('invalid digest')):
+            with patch('app_updates.read_small',side_effect=error),patch('app_updates.release_without_api') as fallback:
+                with self.assertRaises(UpdateError):check_release('0.7.2')
+                fallback.assert_not_called()
+        with patch('app_updates.read_small',side_effect=TimeoutError()),patch('app_updates.release_without_api') as fallback:
+            with self.assertRaises(UpdateCancelled):check_release('0.7.2',cancel=lambda:True)
+            fallback.assert_not_called()
     def test_existing_release_missing_attachment_is_not_reported_as_no_release(self):
         data=payload(digest='');data['assets'].append(dict(name='SHA256SUMS.txt',state='uploaded',size=100,browser_download_url=f'https://github.com/{REPOSITORY}/releases/download/v0.7.3/SHA256SUMS.txt'))
         for code in (403,404,429):

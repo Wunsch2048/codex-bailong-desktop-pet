@@ -2,23 +2,24 @@
 
 在桌面查看 Codex 任务状态、完成提醒、账户额度和 Token 用量，也可以让白龙陪你一起工作。支持仅卡片使用，人物动画按需下载。
 
-**[Windows 首次安装](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/download/v1.13.1/bailong-desktop-pet-1.13.1-setup.exe)** | **[程序更新](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/latest)** | [Linux 预览版](#linux--niri--kde) | [macOS 社区版](#macos)
+**[Windows 首次安装](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/download/v1.13.2/bailong-desktop-pet-1.13.2-setup.exe)** | **[程序更新](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/latest)** | [Linux 预览版](#linux--niri--kde) | [macOS 社区版](#macos)
 
-Windows 当前公开版 **v1.13.1**。在线安装器直接获取最新累计程序；已有用户可在“设置 → 维护 → 软件更新”升级，无需逐个安装旧补丁。升级保留设置、统计和已下载素材。
+Windows 当前公开版 **v1.13.2**。在线安装器直接获取最新累计程序；已有用户可在“设置 → 维护 → 软件更新”升级，无需逐个安装旧补丁。升级保留设置、统计和已下载素材。
 
 ![白龙桌宠封面](docs/media/cover.png)
 
 ## 最近更新
 
-### v1.13.1
+### v1.13.2
 
-- **随 Codex 启动**　修复部分 Windows 电脑上，白龙的后台监听进程可能占用旧版 Codex，导致 Codex 更新后无法启动的问题。白龙检测到这种情况时，会交给 Windows 桌面独立启动。
-- **启动检查**　保留原来的启动联动和设置。若独立启动未成功，白龙会停止本次尝试，避免反复拉起或继续占用旧版 Codex。
-- **额度估算**　修复少量用量无法确认账号时，整轮估算容量都不显示的问题。现在会按其余完整片段估算，并显示采用的片段数。归属不明的用量仍单独保留，该周期不参与涨跌对比。
+- **新模型计价**　修复 GPT-6.3 Astra 等模型已有用量却一直显示待计价的问题。更新后，白龙会用同一模型首次收录的单价补算此前缺价的用量。已有价格的记录保留原来的估算，手动单价仍然优先。
+- **价表更新**　发现新模型后会自动查价。若官方价表暂未收录，白龙会分次重查，收录后自动更新金额。带日期后缀的模型也会匹配对应的基础型号。
+- **成本加载**　加快首次汇总、打开会话明细和模型单价列表的速度。修改单价后只重算成本，返回单价列表时保留搜索内容和滚动位置。
+- **项目归属**　修复部分项目在刷新后反复消失或拆成同名目录的问题。能确认所属会话的自动审查用量会归回原项目，无法确认的保留在未归属项目中。
 
-如果旧版白龙已影响 Codex 启动，请先从托盘退出白龙。若仍无法打开，请在任务管理器中结束剩余的 `BailongEnhanced.exe` 进程，再启动 Codex 并更新白龙。
+成本按 API 单价估算。缺少适用单价或用量记录不完整时，仍会显示待计价。此更新不影响订阅额度和实际扣费。
 
-[查看 v1.13.1 完整更新与下载](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/tag/v1.13.1)
+[查看 v1.13.2 完整更新与下载](https://github.com/Wunsch2048/codex-bailong-desktop-pet/releases/tag/v1.13.2)
 
 ## 主要功能
 

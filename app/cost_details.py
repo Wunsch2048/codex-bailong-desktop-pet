@@ -26,29 +26,35 @@ def detail_snapshot(db_path,project,period='all',now=None,cancel=lambda:False,ho
         db.execute('BEGIN')
         parents=dict(db.execute('SELECT * FROM cost_parent')) if db.execute("SELECT 1 FROM sqlite_master WHERE name='cost_parent'").fetchone() else {}
         roots=set(project.get('session_ids',[]));rows=[];metadata={}
-        events,_=active_event_stream(db,prepare=False)
+        # Select the requested roots and their descendants before materializing
+        # event IDs. A single drill-down should not read every other project.
+        sessions=roots|{s for s in parents if root_session(s,parents) in roots}
+        events,_=active_event_stream(db,prepare=False,sessions=sessions)
+        by_session={}
         for row in events:
             if cancel():return None
-            if root_session(row[2],parents) in roots and start<=row[1]<=now and row[1]<cutoff:rows.append(row)
-        ids={r[0] for r in rows};sources=list(db.execute('SELECT a.path,a.offset,a.state,a.revision FROM cost_source_active a JOIN temp.cost_selected_source s ON a.path=s.path AND a.revision=s.revision'))
+            if root_session(row[2],parents) in roots and start<=row[1]<=now and row[1]<cutoff:
+                rows.append(row)
+                by_session.setdefault(row[2],{})[row[0]]=row[1]
+        sources=list(db.execute('SELECT a.path,a.offset,a.session,a.revision FROM cost_source_active a JOIN temp.cost_selected_source s ON a.path=s.path AND a.revision=s.revision'))
         # Release the read snapshot before any large log IO, so the existing
         # writer can continue its bounded indexing slices.
         db.rollback()
         # Old installations have no turn metadata. Derive it only for the
         # selected sources, in this cancellable worker, without rewriting history.
-        for path,offset,saved,revision in sources:
+        for path,offset,sid,revision in sources:
             if cancel():return None
-            if root_session(json.loads(saved).get('session',''),parents) not in roots:continue
-            source_ids={r[0] for r in rows if r[2]==json.loads(saved).get('session','')}
+            source_ids=by_session.get(sid,{})
+            if not source_ids:continue
             with _cache_lock:
                 for ident in source_ids:
                     key=(path,revision,ident)
                     if key in _turn_cache:metadata[ident]=_turn_cache[key];_turn_cache.move_to_end(key)
                 checkpoint=copy.deepcopy(_checkpoints.get((path,revision)))
-            if source_ids<=metadata.keys():continue
+            if source_ids.keys()<=metadata.keys():continue
             state={};read=0
-            missing=[r for r in rows if r[0] in source_ids and r[0] not in metadata]
-            if checkpoint and checkpoint[0]<=offset and missing and min(r[1] for r in missing)>checkpoint[1].get('last_stamp',0):read,state=checkpoint
+            if checkpoint and checkpoint[0]<=offset and min(stamp for key,stamp in source_ids.items() if key not in metadata)>checkpoint[1].get('last_stamp',0):
+                read,state=checkpoint
             try:
                 with open(path,'rb') as stream:
                     stream.seek(read)

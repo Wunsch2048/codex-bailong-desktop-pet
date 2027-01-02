@@ -347,7 +347,7 @@ class SettingsDialog(QDialog):
         from pricing_ui import open_editor
         data=getattr(self.pet.bubble,'token_snapshot',{}).get('projects',{})
         models={m['model'] for p in data.get('ranges',{}).get('all',[]) for m in p['model_usage']}
-        open_editor(self.tabs,models,self.pet.refresh_tokens)
+        open_editor(self.tabs,models,self.pet.refresh_prices)
 
     def build_page_3(self):
         pet=self.pet

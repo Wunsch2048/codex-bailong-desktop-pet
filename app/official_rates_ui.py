@@ -37,7 +37,7 @@ class OfficialRatesPage(ReportSubpage):
         content=self.content=QVBoxLayout(body);content.setContentsMargins(0,0,0,0);content.setSpacing(6)
         content.addWidget(text_label('官方 API 价表' if api else '官方 Credits 价表',14,True))
         note=text_label('标准速度 / 短上下文 / USD 每百万 Token' if api else '标准速度 / 每百万 Token\n输入／缓存输入／输出，单位均为 Credits。');note.setWordWrap(True);content.addWidget(note)
-        scope=text_label('新价格从本机记录后应用，之前的估算沿用旧价。' if api else '公开计价参考，订阅额度仍按实际余额估算。');scope.setWordWrap(True);content.addWidget(scope)
+        scope=text_label('新模型按首次收录价补算此前缺价的用量。后续调价从本机记录时起生效。' if api else '公开计价参考，订阅额度仍按实际余额估算。');scope.setWordWrap(True);content.addWidget(scope)
         self.status=text_label();self.status.setWordWrap(True);content.addWidget(self.status)
         self.check_time=text_label();content.addWidget(self.check_time)
         self.latest_label=text_label('最新价表',12,True);content.addWidget(self.latest_label)

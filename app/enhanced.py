@@ -91,6 +91,7 @@ class ActivityThread(QThread):
         self.quota_readings=[]
         self.project_range=None
         self.project_wake=threading.Event()
+        self.reprice_pending=False
         self.project_progress=None
         self.token_runs=RefreshRuns()
         self.last_presence_scan=0;self.presence_reader=None;self.desktop_open=None;self.last_read_scan=0;self.last_name_scan=-10;self.conversation_names={}
@@ -285,18 +286,27 @@ class ActivityThread(QThread):
             # slice. Keep every observed owner until that transaction commits.
             if reading or cycle:self.quota_readings.append((account,reading or cycle))
         self.token_wake.set()
+    def request_reprice(self):
+        """A price edit needs a cost projection, not a rescan of the other ledgers."""
+        with self.context_lock:
+            if self.stop.is_set():return
+            self.reprice_pending=True
+            if self.project_progress is None:self.token_wake.set()
+            else:self.project_wake.set()
     def set_project_range(self,bounds,*,refresh=True):
         with self.context_lock:
             if self.project_range==bounds:return
             self.project_range=bounds
-            if bounds is None or not refresh:self.project_wake.clear()
+            if bounds is None or not refresh:
+                if not self.reprice_pending:self.project_wake.clear()
             elif self.project_progress is None:self.token_wake.set()
             else:self.project_wake.set()
     def read_project_range(self):
         with self.context_lock:
             self.project_wake.clear()
             bounds,progress=self.project_range,self.project_progress
-        if bounds is None or progress is None:return
+            reprice=self.reprice_pending;self.reprice_pending=False
+        if (bounds is None and not reprice) or progress is None:return
         try:
             projects=self.token_index.project_snapshot(progress,bounds)
         except Exception:
@@ -304,6 +314,9 @@ class ActivityThread(QThread):
             return
         with self.context_lock:
             current=self.project_range==bounds
+            if reprice and not current:
+                self.reprice_pending=True;self.project_wake.set()
+            if self.reprice_pending:return
         if current and not self.stop.is_set():self.event.emit(dict(kind='project_cost',projects=projects))
     def _project_progress(self,project):
         if project is None:return
@@ -338,6 +351,7 @@ class ActivityThread(QThread):
                     return
             with self.context_lock:
                 cycle=self.week_cycle;project_range=self.project_range;self.project_wake.clear()
+                self.reprice_pending=False
                 account=getattr(self,'quota_account','')
                 epoch=getattr(self,'quota_epoch',0)
                 readings=tuple(getattr(self,'quota_readings',()))
@@ -1137,6 +1151,8 @@ class EnhancedPet(Pet):
 
     def set_token_range(self,period):
         self.settings['token_chart_range']=period;self.save_settings()
+    def refresh_prices(self):
+        if self.activity and not self.closing:self.activity.request_reprice()
     def refresh_tokens(self):
         if self.activity and not self.closing:
             run=self.activity.request_tokens()

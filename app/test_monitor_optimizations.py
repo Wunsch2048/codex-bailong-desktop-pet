@@ -40,6 +40,17 @@ class CostProjectionTests(unittest.TestCase):
         data=snapshot(self.db,2001,dict(pending=False,errors=0))
         self.assertEqual(data['ranges']['all'][0]['tokens'],500)
         self.assertEqual(data['source_conflicts'],1)
+    def test_scoped_stream_keeps_child_and_legacy_rows_without_scanning_other_revisions(self):
+        for sid in ('root','child','other'):
+            self.db.execute('INSERT INTO cost_revision_events VALUES(?,?,?,?,?,?,?,?,?,?)',self.event(sid,sid))
+            self.source(sid,'v',sid,[sid])
+            self.db.execute('INSERT INTO cost_events VALUES(?,?,?,?,?,?,?,?,?,?)',self.event('stale-'+sid,sid))
+        for sid in ('legacy','outside'):
+            self.db.execute('INSERT INTO cost_events VALUES(?,?,?,?,?,?,?,?,?,?)',self.event(sid,sid))
+        rows,_=active_event_stream(self.db,sessions={'root','child','legacy'})
+        self.assertEqual({row[0] for row in rows},{'root','child','legacy'})
+        self.assertEqual(set(self.db.execute('SELECT session FROM temp.cost_selected_source')),{('root',),('child',)})
+        self.assertEqual(len(active_events(self.db)[0]),5)
     def test_prices_revision_recomputes_known_cost_and_zero_is_free(self):
         self.db.execute('INSERT INTO cost_events VALUES(?,?,?,?,?,?,?,?,?,?)',self.event())
         before=snapshot(self.db,2001,{})
@@ -55,6 +66,19 @@ class CostProjectionTests(unittest.TestCase):
         row=snapshot(self.db,2001,{})['ranges']['all'][0]
         self.assertEqual((row['tokens'],row['pending_tokens'],row['priced_tokens']),(2000,1000,1000))
         self.assertAlmostEqual(row['cost'],.00246)
+    def test_unpriced_auto_review_is_not_an_empty_distribution_or_a_free_model(self):
+        from project_cost_ui import ProjectCosts,MetricLine,FeeStrip,project_amount
+        self.db.execute('INSERT INTO cost_events VALUES(?,?,?,?,?,?,?,?,?,?)',self.event(model='codex-auto-review'))
+        data=snapshot(self.db,2001,{})
+        row=data['ranges']['all'][0]
+        self.assertEqual(project_amount(row),'暂无单价')
+        view=ProjectCosts();view.data=data;view.project_part='composition'
+        body=view.detail_body(row)
+        self.assertFalse(body.findChildren(FeeStrip))
+        self.assertEqual([(w.title,w.value) for w in body.findChildren(MetricLine)],[('codex-auto-review','暂无单价')])
+        view.show_coverage(row)
+        self.assertIn('只统计 Token',''.join(w.text() for w in view.findChildren(QLabel)))
+        body.deleteLater();view.deleteLater();APP.processEvents()
     def test_pending_reasons_are_exclusive_and_never_erase_known_cost(self):
         self.db.executemany('INSERT INTO cost_events VALUES(?,?,?,?,?,?,?,?,?,?)',[
             self.event('priced'),self.event('unknown',model='unknown'),self.event('incomplete',model='unknown',known=0),

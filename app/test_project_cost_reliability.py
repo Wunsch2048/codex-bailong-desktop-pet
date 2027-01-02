@@ -93,6 +93,54 @@ class ReliabilityTests(unittest.TestCase):
     def total(self,data):return sum(p['tokens'] for p in data['ranges']['all'])
     def membership(self,value,name='A'):
         self.write(json.dumps({'local-projects':{'a':{'name':name,'rootPaths':['D:/old']},'b':{'name':'B','rootPaths':['D:/new','D:/old']}},'thread-project-assignments':value}),'.codex-global-state.json')
+    def test_sqlite_projects_missing_from_legacy_map_stay_selected_on_repeated_reads(self):
+        self.membership({})
+        with closing(sqlite3.connect(self.home/'state_5.sqlite')) as meta,meta:
+            meta.execute('CREATE TABLE threads(id TEXT,cwd TEXT,project_id TEXT)')
+            meta.execute("INSERT INTO threads VALUES ('s','D:/old','new')")
+            meta.execute('CREATE TABLE projects(id TEXT,name TEXT)')
+            meta.execute("INSERT INTO projects VALUES('new','桌面项目')")
+            meta.execute('CREATE TABLE project_roots(project_id TEXT,path TEXT,position INTEGER)')
+            meta.executemany("INSERT INTO project_roots VALUES('new',?,?)",[('D:/other',1),('D:/shared',0)])
+        p=self.write(self.lines())
+        for _ in range(5):
+            row,=self.load([p])['ranges']['all']
+            self.assertEqual((row['id'],row['name'],row['path'],row['tokens']),('project:new','桌面项目','d:/shared',2000))
+        self.membership({'s':{'projectId':None}})
+        self.assertEqual(self.load([p])['ranges']['all'][0]['id'],'unassigned:')
+        self.membership({'s':{'projectId':'a'}})
+        self.assertEqual(self.load([p])['ranges']['all'][0]['id'],'project:a')
+        self.membership({})
+        self.assertEqual(self.load([p])['ranges']['all'][0]['id'],'project:new')
+        with closing(sqlite3.connect(self.home/'state_5.sqlite')) as meta,meta:
+            meta.execute('UPDATE threads SET project_id=NULL')
+        self.assertEqual(self.load([p])['ranges']['all'][0]['id'],'d:/old')
+
+    def test_review_uses_unique_root_turn_never_directory_or_ambiguous_evidence(self):
+        self.membership({'s':{'projectId':'a'},'other':{'projectId':'b'}})
+        reviews=('linked','missing','ambiguous','orphan','mixed','partial')
+        with closing(sqlite3.connect(self.home/'state_5.sqlite')) as meta,meta:
+            meta.execute('CREATE TABLE threads(id TEXT,cwd TEXT,source TEXT,thread_source TEXT)')
+            meta.executemany("INSERT INTO threads VALUES(?,'D:/old','vscode','user')",[('s',),('other',)])
+            meta.executemany("INSERT INTO threads VALUES(?,'D:/old','subagent','guardian_review')",[(s,) for s in reviews])
+        with closing(sqlite3.connect(self.home/'thread_history_1.sqlite')) as history,history:
+            history.execute('CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,root_turn_id TEXT)')
+            history.executemany('INSERT INTO thread_turns VALUES(?,?,?)',[
+                ('s','one','one'),('s','two','two'),('other','three','three'),('s','dup','dup'),('other','dup','dup'),
+                ('gone','deleted','deleted'),('linked','c1','one'),('linked','c2','two'),('ambiguous','c3','dup'),
+                ('orphan','c4','deleted'),('mixed','c5','one'),('mixed','c6','three'),('partial','c7','one'),('partial','c8',None)])
+        for sid in reviews:
+            self.db.execute("INSERT INTO cost_events VALUES(?,?,?,'d:/old','codex-auto-review',100,80,40,20,1)",(sid,self.now-1,sid))
+        p=self.write(self.lines())
+        for _ in range(3):
+            rows={p['id']:p for p in self.load([p])['ranges']['all']}
+            self.assertEqual(set(rows),{'project:a','unassigned:'})
+            self.assertEqual((rows['project:a']['sessions'],rows['project:a']['tokens'],rows['project:a']['pending_tokens']),(1,2100,100))
+            self.assertEqual(rows['unassigned:']['tokens'],500)
+            self.assertEqual(dict(self.db.execute('select * from cost_parent')),{'linked':'s'})
+        self.membership({'s':{'projectId':'b'}})
+        self.assertEqual(self.load([p])['ranges']['all'][0]['id'],'project:b')
+
     def test_paginated_cost_upgrade_keeps_parent_and_removes_inherited_tokens(self):
         from unittest.mock import patch
         parent=self.write(self.lines(1000),'rollout-old-s.jsonl')

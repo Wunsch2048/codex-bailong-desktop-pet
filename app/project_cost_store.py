@@ -241,10 +241,11 @@ def scan(db,path,stop,deadline,parse_line,audit=None):
     return partial or path.stat().st_size>offset
 
 
-def select_sources(db,prepare=True,cache=None):
+def select_sources(db,prepare=True,cache=None,*,sessions=None):
     """Resolve revisions and continuation boundaries before looking at totals."""
     if prepare:migrate(db)
-    sources=tuple(db.execute('SELECT path,revision,session,state,fingerprint,offset FROM cost_source_active'))
+    sources=tuple(r for r in db.execute('SELECT path,revision,session,state,fingerprint,offset FROM cost_source_active')
+                  if sessions is None or r[2] in sessions)
     db.execute("""CREATE TEMP TABLE IF NOT EXISTS cost_selected_source(
         session TEXT,path TEXT PRIMARY KEY,revision TEXT,before REAL)""")
     db.execute('CREATE INDEX IF NOT EXISTS temp.cost_selected_session ON cost_selected_source(session)')
@@ -328,22 +329,19 @@ def revision_events(db,after=None):
         try:yield from cursor
         finally:cursor.close()
         return
-    # A full pass through the covering source index avoids a random lookup
-    # for every old event. The temporary tree may spill to disk on large DBs.
-    # For duplicate references any unrestricted link wins (MAX with NULL).
+    # Apply each link's cutoff before deduplication. Use compact integer rowids
+    # for this read transaction only, never for persistent event identity.
     old_size=db.execute('PRAGMA temp.cache_size').fetchone()[0]
-    db.execute('CREATE TEMP TABLE cost_visible(event TEXT PRIMARY KEY,cut REAL) WITHOUT ROWID')
+    db.execute('CREATE TEMP TABLE cost_visible(n INTEGER PRIMARY KEY)')
     try:
-        db.execute('PRAGMA temp.cache_size=-20480')
-        db.execute("""INSERT INTO temp.cost_visible
-            SELECT r.event,s.before FROM temp.cost_selected_source s
-            CROSS JOIN cost_source_events r WHERE r.path=s.path AND r.revision=s.revision
-            AND r.event IS NOT NULL
-            ON CONFLICT(event) DO UPDATE SET cut=MAX(cut,excluded.cut)""")
-        cursor=db.execute("""SELECT e.rowid,e.* FROM cost_revision_events e
-            WHERE EXISTS(SELECT 1 FROM temp.cost_visible m
-                         WHERE m.event=e.id AND (m.cut IS NULL OR e.stamp<m.cut))
-            ORDER BY e.rowid""")
+        db.execute('PRAGMA temp.cache_size=-8192')
+        db.execute("""INSERT OR IGNORE INTO temp.cost_visible
+            SELECT e.rowid FROM temp.cost_selected_source s
+            CROSS JOIN cost_source_events r ON r.path=s.path AND r.revision=s.revision
+            CROSS JOIN cost_revision_events e ON e.id=r.event
+            WHERE s.before IS NULL OR e.stamp<s.before""")
+        cursor=db.execute("""SELECT e.rowid,e.* FROM temp.cost_visible v
+            CROSS JOIN cost_revision_events e ON e.rowid=v.n ORDER BY v.n""")
         try:yield from cursor
         finally:cursor.close()
     finally:
@@ -359,14 +357,15 @@ def legacy_events(db):
     finally:cursor.close()
 
 
-def active_event_stream(db,prepare=True):
+def active_event_stream(db,prepare=True,*,sessions=None):
     """Consume or close the stream before another projection on this connection."""
-    _,conflicts=select_sources(db,prepare)
+    _,conflicts=select_sources(db,prepare,sessions=sessions)
     def rows():
         from contextlib import closing
         with closing(revision_events(db)) as events:
             for row in events:yield row[1:]
-        yield from legacy_events(db)
+        for row in legacy_events(db):
+            if sessions is None or row[2] in sessions:yield row
     return rows(),conflicts
 
 def active_events(db):

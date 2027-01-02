@@ -67,6 +67,25 @@ class PricingNavigationTests(unittest.TestCase):
         target=motion.next_frame.copy();self.finish(motion)
         self.assertEqual(target.toImage(),PageFade.snapshot(self.editor.area.viewport()).toImage())
         self.assertEqual(self.editor.draft['prices']['gpt-6.1-sol'][0],7.5)
+    def test_price_rows_keep_search_and_position_on_return_and_background_update(self):
+        self.editor.models.update('demo-model-'+str(i) for i in range(25))
+        self.finish(self.prepared(self.editor.models_button.click))
+        self.editor.search.setText('demo-model');APP.processEvents()
+        rows=[row for _,row in self.editor.model_rows if not row.isHidden()]
+        self.assertEqual(len(rows),25)
+        self.assertIn('暂无单价',rows[5].accessibleName())
+        bar=self.editor.area.verticalScrollBar()
+        bar.setValue(380);self.assertEqual(bar.value(),380)
+        name=rows[5].model
+        self.finish(self.prepared(rows[5].click))
+        self.assertEqual(self.editor.model,name)
+        self.finish(self.prepared(self.editor.go_back))
+        self.assertEqual(self.editor.search.text(),'demo-model')
+        self.assertEqual(bar.value(),380)
+        self.service.cache.data['versions'][0]['revision']='new'
+        self.service.changed.emit();APP.processEvents()
+        self.assertEqual(bar.value(),380)
+        self.assertEqual(self.editor.search.text(),'demo-model')
     def test_rapid_reverse_cannot_publish_old_queued_target(self):
         self.editor.models_button.click();self.editor.go_back();APP.processEvents();APP.processEvents()
         self.assertEqual(self.editor.page,'home');motion=self.editor.page_motion

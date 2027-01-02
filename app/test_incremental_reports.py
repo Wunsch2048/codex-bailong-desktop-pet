@@ -179,6 +179,31 @@ class RollupTests(unittest.TestCase):
         self.db.execute("UPDATE cost_session_assignment SET project=''")
         self.assertFalse(self.compare()['chart_cost']['hours'])
 
+    def test_price_updates_reuse_numeric_groups_and_rebuild_only_for_changed_boundaries(self):
+        self.event('zero',NOW-60);self.event('positive',NOW-50);self.event('partial',NOW-40,known=0)
+        self.db.execute("UPDATE cost_revision_events SET cached=0 WHERE id='zero'")
+        history=dict(manual={},builtin={MODEL:(2,.1,10)},versions=[])
+        with patch('cost_preferences.price_history',return_value=history):
+            original=self.compare()
+            history['manual'][MODEL]=[1,None,5]
+            with patch.object(store,'revision_events',side_effect=AssertionError('unexpected full read')):
+                edited=cost.snapshot(self.db,NOW,{},cache=self.cache)
+            self.assertEqual(edited,cost.snapshot(self.db,NOW,{}))
+            self.assertEqual(edited['ranges']['all'][0]['pending_tokens'],100)
+            self.assertEqual(edited['chart_cost']['hours']['0'][MODEL][1],50)
+            history['manual'].clear()
+            history['versions'].append(dict(observed_at=NOW+1,rates={MODEL:dict(rates=[4,.2,20])}))
+            with patch.object(store,'revision_events',side_effect=AssertionError('unexpected full read')):
+                after=cost.snapshot(self.db,NOW+2,{},cache=self.cache)
+            self.assertEqual(after['ranges'],original['ranges'])
+            self.event('new',NOW+2)
+            self.compare(NOW+2)
+            history['versions'][0]['observed_at']=NOW-55
+            with patch.object(store,'revision_events',wraps=store.revision_events) as scan:
+                replaced=cost.snapshot(self.db,NOW+3,{},cache=self.cache)
+            self.assertIsNone(scan.call_args.args[1])
+            self.assertEqual(replaced,cost.snapshot(self.db,NOW+3,{}))
+
     def test_abandoned_high_rowid_can_be_reused_by_append(self):
         self.event('ok')
         self.event('work',rev='unused')

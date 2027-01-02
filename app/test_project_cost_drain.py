@@ -6,6 +6,54 @@ from unittest.mock import patch
 from project_cost_drain import drain
 
 class DrainTests(unittest.TestCase):
+    def test_both_price_editors_request_a_cost_refresh_without_a_general_scan(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from desktop_settings import SettingsDialog
+        from enhanced import EnhancedPet
+        from project_cost_ui import ProjectCosts
+        pet=SimpleNamespace(activity=Mock(),closing=False,bubble=SimpleNamespace(token_snapshot={}))
+        pet.refresh_prices=EnhancedPet.refresh_prices.__get__(pet)
+        settings=SimpleNamespace(tabs=object(),pet=pet)
+        project=SimpleNamespace(data={},owner_pet=lambda:pet)
+        with patch('pricing_ui.open_editor') as editor:
+            SettingsDialog.open_pricing(settings)
+            ProjectCosts.show_pricing(project)
+            self.assertEqual(editor.call_count,2)
+            for call in editor.call_args_list:call.args[2]()
+        self.assertEqual(pet.activity.request_reprice.call_count,2)
+        pet.activity.request_tokens.assert_not_called()
+        pet.closing=True;pet.refresh_prices()
+        self.assertEqual(pet.activity.request_reprice.call_count,2)
+
+    def test_reprice_only_wakes_cost_and_survives_range_changes(self):
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from enhanced import ActivityThread
+        events=[]
+        worker=SimpleNamespace(context_lock=threading.Lock(),stop=threading.Event(),token_wake=threading.Event(),
+            project_range=('old','range'),project_progress={'pending':False},project_wake=threading.Event(),
+            token_index=Mock(),event=SimpleNamespace(emit=events.append))
+        request=lambda:ActivityThread.request_reprice(worker)
+        request();request()
+        ActivityThread.set_project_range(worker,None)
+        self.assertTrue(worker.project_wake.is_set())
+        worker.token_index.project_snapshot.return_value={'price_revision':'new'}
+        ActivityThread.read_project_range(worker)
+        worker.token_index.project_snapshot.assert_called_once_with({'pending':False},None)
+        self.assertEqual(events,[dict(kind='project_cost',projects={'price_revision':'new'})])
+        def delayed(*args):
+            request()
+            return {'price_revision':'outdated'}
+        request();worker.token_index.project_snapshot.side_effect=delayed
+        ActivityThread.read_project_range(worker)
+        self.assertTrue(worker.project_wake.is_set())
+        self.assertEqual(len(events),1)
+        self.assertFalse(worker.token_wake.is_set());worker.token_index.poll.assert_not_called()
+        worker.project_progress=None;request()
+        self.assertTrue(worker.token_wake.is_set())
+
     def test_bad_pass_marker_starts_a_fresh_pass(self):
         import project_cost
         files=[Path('a'),Path('b')]

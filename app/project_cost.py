@@ -1,16 +1,17 @@
 """Independent, incremental cost metadata. Never change the existing Token ledger."""
 import hashlib,json,re,time,unicodedata,sqlite3
+from bisect import bisect_right
 from contextlib import closing
 from datetime import date,datetime,timedelta
 from pathlib import PureWindowsPath,Path
 from token_calendar import counter
 from report_dates import MONTH,WEEK,date_bounds,range_key
 
-PRICE_VERSION='2026-11-17-standard-short'
+PRICE_VERSION='2027-01-02-standard-short-first-listing'
 PRICE_SOURCE='https://developers.openai.com/api/docs/pricing'
 # Current standard short-context USD per million. No generic model fallback.
-# GPT-6.2 rates were confirmed in the 2026-11-17 launch announcement.
-RATES={'gpt-6.2-astra':(8,.4,40),'gpt-6.2-sol':(2,.1,10),
+# Verified launch prices cover usage before the first local price observation.
+RATES={'gpt-6.3-astra':(8,.4,40),'gpt-6.2-astra':(8,.4,40),'gpt-6.2-sol':(2,.1,10),
        'gpt-6-astra':(10,1,50),'gpt-6.1-sol':(2,.1,10),
        'gpt-6.1-terra':(1,.05,5),'gpt-6-luna':(.1,.01,.5),
        'gpt-6-sol':(2,.2,10),'gpt-5.6-luna':(.2,.02,1.2)}
@@ -18,14 +19,15 @@ RATES={'gpt-6.2-astra':(8,.4,40),'gpt-6.2-sol':(2,.1,10),
 # pages, not the four flagship rows shown by default on the pricing page.
 RATE_SOURCES={name:'https://developers.openai.com/api/docs/models/'+name
               for name in ('gpt-6-sol','gpt-5.6-luna')}
+RATE_SOURCES['gpt-6.3-astra']='https://openai.com/index/introducing-gpt-6-3-astra/'
 
 def rate(model,prices=None,stamp=None,history=None,cached=None):
-    name=re.sub(r'-\d{4}-\d{2}-\d{2}$','',model.lower())
     if history is not None and stamp is not None:
         from official_api_prices import historical_rate
-        return historical_rate(name,stamp,history,cached)
-    from official_api_prices import applicable_rate
-    return applicable_rate((RATES if prices is None else prices).get(name),cached)
+        return historical_rate(model,stamp,history,cached)
+    from official_api_prices import applicable_rate,model_key
+    table=RATES if prices is None else prices
+    return applicable_rate(table.get(model if model in table else model_key(model)),cached)
 
 def pricing_revision(prices=None,history=None):
     """Bind each projection to the entire price table, not just its label."""
@@ -191,74 +193,97 @@ def add_chart_cost(totals,model,tokens,usd):
     pair[0]+=usd;pair[1]+=tokens
 
 class _CostTotals:
-    """Only numeric groups and ordering cursors survive a successful index poll."""
-    def __init__(self,scope,selection,now,link,previous=None):
+    """Keep numeric usage by price interval, not amounts bound to a price list."""
+    def __init__(self,scope,selection,now,link,times,previous=None):
         self.scope=scope
         self.selection=selection
         self.through=now
         self.link=link
+        self.boundaries=tuple(times[:bisect_right(times,now)])
         self.event=previous.event if previous else 0
         self.future=previous.future if previous else float('inf')
         # A failed transaction or a consumer changing a chart must not mutate
         # the previous committed sums. No individual events are cached.
         self.buckets={k:v.copy() for k,v in previous.buckets.items()} if previous else {}
-        self.billable=previous.billable.copy() if previous else {}
-        self.hours=previous.copy_hours() if previous else {}
+        self._day_start=self._day_end=0
 
-    def copy_hours(self):
-        return {hour:{k:v.copy() for k,v in models.items()} for hour,models in self.hours.items()}
-
-    def add(self,event,today,price_book,billable):
+    def add(self,event,today):
         _,stamp,sid,project,model,tokens,a,c,b,known=event
         if stamp>self.through:
             self.future=min(self.future,stamp)
             return
-        applied=price_book.rate(model,stamp,c if known else None)
-        recorded=datetime.fromtimestamp(stamp);day=recorded.date().isoformat()
-        # Keep partially priced rows separate, even within a session/day.
-        key=(project,model,sid,day,bool(known),applied)
-        if day==today and known and applied is not None:
-            source=(sid,project)
-            if source not in self.billable:self.billable[source]=billable(sid,project)
-            if self.billable[source]:
-                add_chart_cost(self.hours.setdefault(str(recorded.hour),{}),model,tokens,sum(cost_parts(a,c,b,applied)))
-        sums=self.buckets.setdefault(key,[0,0,0,0]);sums[0]+=tokens
-        for i,value in enumerate((a,c,b),1):
-            if value is not None:sums[i]+=value
+        # Consecutive rows generally belong to the same local day. Compute
+        # both midnights from the calendar so DST days need not last 24 hours.
+        if self._day_start<=stamp<self._day_end:
+            day=self._day
+            hour=datetime.fromtimestamp(stamp).hour if day==today else None
+        else:
+            recorded=datetime.fromtimestamp(stamp);day=recorded.date().isoformat()
+            hour=recorded.hour if day==today else None
+            self._day=day
+            try:
+                midnight=recorded.replace(hour=0,minute=0,second=0,microsecond=0)
+                self._day_start=midnight.timestamp()
+                self._day_end=(midnight+timedelta(days=1)).timestamp()
+            except (OSError,ValueError,OverflowError):
+                self._day_start=self._day_end=0
+        # A missing cache price is usable only for proven zero cached input.
+        # Preserve that distinction through later price edits.
+        key=(project,model,sid,day,bool(known),bisect_right(self.boundaries,stamp),
+             bool(known and c==0),hour)
+        sums=self.buckets.setdefault(key,[0,0,0,0])
+        sums[0]+=tokens;sums[1]+=a or 0;sums[2]+=c or 0;sums[3]+=b or 0
+
+    def priced(self,book,billable):
+        buckets={};hours={}
+        for (project,model,sid,day,known,slot,empty_cache,hour),values in self.buckets.items():
+            applied=book.rate_at(model,slot,0 if empty_cache else None)
+            key=(project,model,sid,day,known,applied)
+            sums=buckets.setdefault(key,[0,0,0,0])
+            for i,n in enumerate(values):sums[i]+=n
+            if hour is not None and known and applied is not None and billable(sid,project):
+                tokens,a,c,b=values
+                add_chart_cost(hours.setdefault(str(hour),{}),model,tokens,sum(cost_parts(a,c,b,applied)))
+        return buckets,hours
 
 
-def _event_totals(db,now,midnight,selection,price_revision,price_book,assignments,parents,cache):
+def _event_totals(db,now,midnight,selection,price_book,assignments,parents,cache):
     from project_cost_store import extends_selection,last_selected_link,links_old_event,revision_events,legacy_events
     from project_membership import root_session
     def billable(sid,project):
         root=root_session(sid,parents)
-        return bool(assignments.get(root,assignments.get(sid,(project_path(project),False)))[0])
+        entry=assignments.get(root) or assignments.get(sid)
+        return bool(entry[0] if entry else project_path(project))
 
     today=midnight.date().isoformat()
     # Local midnight can precede the Windows timestamp epoch for early data.
-    scope=(price_revision,today,time.tzname,time.timezone,time.altzone,time.localtime(now).tm_isdst)
+    scope=(today,time.tzname,time.timezone,time.altzone,time.localtime(now).tm_isdst)
     link=last_selected_link(db) if selection and cache is not None else 0
     prior=cache.get('totals') if cache is not None else None
+    # A new observation after the previous cutoff or a manual price change
+    # needs only a fresh projection. An edit inside history can split a group.
+    times=price_book.times
     if prior and (scope!=prior.scope or not prior.through<=now<prior.future
+                  or prior.boundaries!=tuple(times[:bisect_right(times,prior.through)])
                   or not extends_selection(db,prior.selection,selection,prior.link)
-                  or link<prior.link or any(billable(*k)!=v for k,v in prior.billable.items())
+                  or link<prior.link
                   or (link>prior.link and links_old_event(db,prior.link,prior.event))):
         prior=None
-    totals=_CostTotals(scope,selection,now,link,prior)
+    totals=_CostTotals(scope,selection,now,link,times,prior)
     if prior is None or link!=prior.link:
         with closing(revision_events(db,prior.event if prior else None)) as rows:
             for row in rows:
                 totals.event=row[0]
-                totals.add(row[1:],today,price_book,billable)
+                totals.add(row[1:],today)
     if cache is not None:cache['totals']=totals
     # Apply the legacy fallback last, preserving the original summation order
     # even when a session transitions from legacy to a verified revision.
     with closing(legacy_events(db)) as rows:
         for row in rows:
             if cache is not None and totals is cache['totals']:
-                totals=_CostTotals(scope,selection,now,link,totals)
-            totals.add(row,today,price_book,billable)
-    return totals.buckets,totals.copy_hours()
+                totals=_CostTotals(scope,selection,now,link,times,totals)
+            totals.add(row,today)
+    return totals.priced(price_book,billable)
 
 
 def snapshot(db,now,progress,files=None,home=None,calendar_range=None,*,cache=None):
@@ -274,7 +299,7 @@ def snapshot(db,now,progress,files=None,home=None,calendar_range=None,*,cache=No
     catalog={};parents={}
     if home is not None:
         from project_membership import read_membership,root_session
-        overrides,catalog,parents,metadata,membership_health=read_membership(home,db)
+        overrides,catalog,parents,metadata,membership_health=read_membership(home,db,cache)
         for sid,m in metadata.items():
             if 'archived' in m:archived_meta[sid]=bool(m['archived'])
             directory=(overrides[sid] or project_path(m.get('cwd'))) if sid in overrides else (assignments.get(sid,('',False))[0] if assignments.get(sid,('',False))[0].startswith('project:') else '') or project_path(m.get('cwd'))
@@ -316,7 +341,7 @@ def snapshot(db,now,progress,files=None,home=None,calendar_range=None,*,cache=No
     for sid,revision,offset,fp in db.execute('SELECT a.session,a.revision,a.offset,a.fingerprint FROM cost_source_active a JOIN temp.cost_selected_source s ON a.path=s.path AND a.revision=s.revision'):
         revisions.setdefault(root_session(sid,parents),[]).append((sid,offset,json.loads(fp).get('digest','')))
     revisions={sid:hashlib.sha256(json.dumps(sorted(values),separators=(',',':')).encode()).hexdigest()[:20] for sid,values in revisions.items()}
-    buckets,chart_hours=_event_totals(db,now,midnight,selection,price_revision,price_book,assignments,parents,cache)
+    buckets,chart_hours=_event_totals(db,now,midnight,selection,price_book,assignments,parents,cache)
     chart_days={}
     today=current.date().isoformat()
     # A missing thread and missing rollout leave historical usage, but no
@@ -330,7 +355,8 @@ def snapshot(db,now,progress,files=None,home=None,calendar_range=None,*,cache=No
     grouped=[]
     for (project,model,sid,day,known,applied),values in buckets.items():
         root=root_session(sid,parents)
-        path=assignments.get(root,assignments.get(sid,(project_path(project),False)))[0]
+        entry=assignments.get(root) or assignments.get(sid)
+        path=entry[0] if entry else project_path(project)
         original_path=path
         if check_missing and root not in live_roots:
             path=''

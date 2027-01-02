@@ -15,10 +15,11 @@ from pricing_ui import PricingEditor
 from project_cost_ui import ProjectCosts
 APP=QApplication.instance() or QApplication([])
 
-def fixture(home):
-    now=time.time()-50;rows=[dict(type='session_meta',payload=dict(id='s1',cwd='D:/pet')),dict(type='turn_context',payload=dict(turn_id='t1',model='gpt-6.1-sol'))]
+def fixture(home,model='gpt-6.1-sol',now=None):
+    if now is None:now=time.time()-50
+    rows=[dict(type='session_meta',payload=dict(id='s1',cwd='D:/pet')),dict(type='turn_context',payload=dict(turn_id='t1',model=model))]
     for i,turn in enumerate(('t1','t2')):
-        rows.append(dict(type='turn_context',payload=dict(turn_id=turn,model='gpt-6.1-sol')))
+        rows.append(dict(type='turn_context',payload=dict(turn_id=turn,model=model)))
         rows.append(dict(type='event_msg',timestamp=__import__('datetime').datetime.fromtimestamp(now+i).astimezone().isoformat(),payload=dict(type='token_count',info=dict(total_token_usage=dict(total_tokens=(i+1)*1000,input_tokens=(i+1)*800,cached_input_tokens=(i+1)*100,output_tokens=(i+1)*200)))))
     source=home/'log.jsonl';source.write_text(''.join(json.dumps(r)+'\n' for r in rows),encoding='utf-8');dbpath=home/'cost.sqlite'
     with closing(sqlite3.connect(dbpath)) as db,db:

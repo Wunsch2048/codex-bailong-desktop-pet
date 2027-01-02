@@ -72,7 +72,7 @@ class DetailSummary(QWidget):
             text=(str(len(d['turns']))+' 回合 / ' if 'turns' in d else '')+compact_tokens(d['tokens'])+' Token'
             p.setFont(font(11));p.setPen(QColor(color('#706879')));p.drawText(QRectF(9,30,max(0,w-aw-25),23),Qt.AlignmentFlag.AlignVCenter,QFontMetrics(p.font()).elidedText(text,Qt.TextElideMode.ElideRight,max(0,w-aw-25)))
         else:
-            amount=estimated(d['cost'],d['tokens'],d['pending_tokens'])
+            amount=project_amount(d)
             p.setFont(amount_font(amount,w-18,22));p.drawText(9,50,amount)
             p.setFont(font(11));p.setPen(QColor(color('#706879')));p.drawText(9,77,compact_tokens(d['tokens'])+' Token');p.drawText(QRectF(110,61,w-119,22),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,str(d['sessions'])+' 会话')
 
@@ -189,6 +189,11 @@ class SessionButton(QToolButton):
         p.setFont(font(11));p.setPen(QColor(color('#706879')));p.drawText(8,45,compact_tokens(self.session['tokens'])+' Token')
 
 def estimated(cost,tokens,pending):return dollars(None if pending and pending>=tokens else cost)
+
+def project_amount(row):
+    if row['tokens'] and row.get('pending_reasons',{}).get('unknown_model')==row['tokens']:
+        return '暂无单价'
+    return estimated(row['cost'],row['tokens'],row['pending_tokens'])
 
 def detail_amount(row):
     pending=row.get('pending_tokens',0)
@@ -366,7 +371,7 @@ class CostDelegate(QStyledItemDelegate):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         if option.state&QStyle.StateFlag.State_MouseOver:
             p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(color('#f5f0f8')));p.drawRoundedRect(r,7,7)
-        amount=estimated(item['cost'],item['tokens'],item['pending_tokens'])
+        amount=project_amount(item)
         p.setFont(amount_font(amount,r.width()-78,16));p.setPen(QColor(color('#75618d')));aw=QFontMetrics(p.font()).horizontalAdvance(amount)+6
         p.drawText(r.adjusted(9,0,-9,26-r.height()),Qt.AlignmentFlag.AlignVCenter|Qt.AlignmentFlag.AlignRight,amount)
         p.setFont(font(12,True));p.setPen(QColor(color('#393343')));p.drawText(9,19,QFontMetrics(p.font()).elidedText(item['name'],Qt.TextElideMode.ElideRight,max(8,int(r.width())-aw-24)))
@@ -450,7 +455,7 @@ class ProjectCosts(QWidget):
     def show_pricing(self):
         from pricing_ui import open_editor
         models={m['model'] for p in self.data.get('ranges',{}).get('all',[]) for m in p['model_usage']}
-        pet=self.owner_pet();open_editor(self,models,getattr(pet,'refresh_tokens',None))
+        pet=self.owner_pet();open_editor(self,models,getattr(pet,'refresh_prices',None))
     def show_export(self):
         from cost_details import export_rows,encode_export
         rows=list(export_rows(self.data,self.period,self.search.text(),self.archive))
@@ -613,17 +618,21 @@ class ProjectCosts(QWidget):
                 for session in self.session_rows:
                     button=SessionButton(session);button.clicked.connect(lambda checked=False,s=session:self.open_session(s));layout.addWidget(button)
         else:
-            layout.addWidget(self.label('费用分布',True));layout.addWidget(FeeStrip(p['parts']))
-            for title,value in zip(('非缓存输入','缓存输入','输出（含推理）'),p['parts']):
-                layout.addWidget(MetricLine(title,estimated(value,p['tokens'],p['pending_tokens'])))
+            if p['pending_tokens']<p['tokens']:
+                layout.addWidget(self.label('费用分布',True));layout.addWidget(FeeStrip(p['parts']))
+                for title,value in zip(('非缓存输入','缓存输入','输出（含推理）'),p['parts']):
+                    layout.addWidget(MetricLine(title,dollars(value)))
             layout.addWidget(self.label('模型用量',True))
             for item in p.get('model_usage',[]):
-                layout.addWidget(MetricLine(item['model'],estimated(item['cost'],item['tokens'],item['pending_tokens'])));layout.addWidget(self.label(compact_tokens(item['tokens'])+' Token'))
+                layout.addWidget(MetricLine(item['model'],project_amount(item)));layout.addWidget(self.label(compact_tokens(item['tokens'])+' Token'))
         if p['pending_tokens']:self.action(layout,compact_tokens(p['pending_tokens'])+' Token 待定价  ›',lambda:self.show_coverage(p))
         layout.addStretch();return body
     def show_coverage(self,p):
         reasons={'unknown_model':'模型暂无单价','incomplete_counts':'输入 / 输出记录不完整','unknown_project':'项目归属未识别'}
-        text=[p['name']+' / '+compact_tokens(p['pending_tokens'])+' Token 待定价','已知价格的部分已计入金额。']
+        text=[p['name']+' / '+compact_tokens(p['pending_tokens'])+' Token 待定价']
+        if p.get('tokens',0)>p['pending_tokens']:text.append('已知价格的部分已计入金额。')
+        if any(m['model']=='codex-auto-review' and m.get('pending_reasons',{}).get('unknown_model') for m in p.get('model_usage',())):
+            text.append('自动审查（codex-auto-review）缺少适用单价，只统计 Token。')
         text.extend(reasons.get(k,'暂未核算')+' / '+compact_tokens(n)+' Token' for k,n in p.get('pending_reasons',{}).items())
         overlay=ExplanationOverlay(self,'未计价用量',text)
         button=QPushButton('补充模型单价');button.clicked.connect(self.show_pricing);overlay.layout().addWidget(button)
@@ -633,6 +642,7 @@ class ProjectCosts(QWidget):
         self.explanation=ExplanationOverlay(self,'金额怎么估算',[
             '按本机记录的 Token 折算成 API 等价金额，单位为美元。它不是 Plus 或 Pro 订阅账单。',
             '非缓存输入 × 输入价\n＋ 缓存输入 × 缓存价\n＋ 输出 × 输出价',
+            '新模型按首次收录价补算此前缺价的用量。后续调价不改变已有估算，手动单价优先。',
             '推理已包含在输出中。未知模型、价格或计数不完整的部分标为待定价，不当作零元。',
             '昨日按本地时间 00:00–24:00 统计。项目跟随当前会话归属，迁移不重复累计历史用量。',
             '正在整理历史记录。' if self.data.get('initial_pending') else '正在同步新增记录。' if self.data.get('pending') else '按已读取记录估算，其他设备的用量可能不完整。'])

@@ -1,14 +1,18 @@
-"""Official Standard/short-context USD prices with observation-time history."""
+"""Standard short-context USD estimates with first-listing and change history."""
 import json,os,re
 import time
 from bisect import bisect_right
 from functools import lru_cache
 from pathlib import Path
 from storage_locations import data_dir
-from official_credit_rates import RateCache,OfficialCreditRates,empty_cache,validate_cache,validate_rates,MAX_BYTES
+from official_credit_rates import RateCache,OfficialCreditRates,empty_cache,validate_cache,validate_rates,MAX_BYTES,DAY
 
 SOURCE='https://developers.openai.com/api/docs/pricing'
 DOCUMENT=SOURCE+'.md'
+
+
+def model_key(name):
+    return re.sub(r'-\d{4}-\d{2}-\d{2}$','',name.lower())
 
 
 def api_rates(rates):return validate_rates(rates,unknown_cache=True)
@@ -80,34 +84,49 @@ class OfficialApiPrices(OfficialCreditRates):
 
 
     RETRY_SECONDS=15*60
+    # Offsets from the first lookup, not successive delays. One public table
+    # covers every model. Never send the observed model names to the server.
+    DISCOVERY_OFFSETS=(RETRY_SECONDS,3600,4*3600,12*3600,DAY)
 
     def __init__(self,path,parent=None,clock=time.time,network=None):
         super().__init__(path,parent,clock,network)
         self.timer.setInterval(self.RETRY_SECONDS*1000)
         self._observed_models=set()
-        self._requested_models=set()
+        self._first_lookup={}
 
     def observe_models(self,models):
         self._observed_models={
-            re.sub(r'-\d{4}-\d{2}-\d{2}$','',name.lower())
-            for name in models if isinstance(name,str) and re.fullmatch(r'gpt-[0-9][a-z0-9.-]{0,110}',name.lower())
+            model_key(name) for name in models if isinstance(name,str)
+            and re.fullmatch(r'(?:(?:gpt-|o)[0-9][a-z0-9.-]{0,110}|codex-auto-review)',name.lower())
         }
         self.ensure_due()
 
     def ensure_due(self):
         now=self.clock()
-        if self.busy or self.last_request is not None and 0<=now-self.last_request<30:return
         data=self.cache.data
         attempted,checked=data['attempted_at'],data['checked_at']
         from project_cost import RATES
         known=set(RATES)|data['baseline'].keys()
         if data['versions']:known.update(data['versions'][-1]['rates'])
         missing=self._observed_models-known
+        # A partial report can temporarily omit a model. Preserve its backoff
+        # without running any extra checks while it is absent.
+        self._first_lookup={m:t for m,t in self._first_lookup.items()
+                            if m not in known and t<=now and (m in missing or now-t<DAY)}
+        if self.busy:
+            # A daily or manual download already in flight covers new arrivals.
+            for model in missing:self._first_lookup.setdefault(model,now)
+            return
+        if self.last_request is not None and 0<=now-self.last_request<30:return
         if attempted>checked and 0<=now-attempted<self.RETRY_SECONDS:return
-        retry=attempted>checked
-        discover=bool(missing-self._requested_models)
-        if retry or discover or self.cache.due(now):
-            self._requested_models=missing
+        # A successful download can still predate the model's publication.
+        # Skip missed slots after sleep and end extra checks once listed.
+        discover=not missing.issubset(self._first_lookup)
+        recheck=now-checked>=self.RETRY_SECONDS and any(
+            checked<start+offset<=now for model,start in self._first_lookup.items()
+            if model in missing for offset in self.DISCOVERY_OFFSETS)
+        if attempted>checked or discover or recheck or self.cache.due(now):
+            for model in missing:self._first_lookup.setdefault(model,now)
             self.request()
 
 
@@ -153,15 +172,7 @@ def applicable_rate(values,cached=None):
 
 
 def historical_rate(model,stamp,history,cached=None):
-    if model in history['manual']:
-        values=history['manual'][model]
-    else:
-        values=history['builtin'].get(model)
-        for version in history['versions']:
-            if version['observed_at']>stamp:break
-            row=version['rates'].get(model)
-            if row is not None:values=row['rates']
-    return applicable_rate(values,cached)
+    return PriceBook(history).rate(model,stamp,cached)
 
 
 class PriceBook:
@@ -169,14 +180,24 @@ class PriceBook:
     def __init__(self,history):
         def valid(values):return tuple(values) if values is not None else None
         self.manual={k:valid(v) for k,v in history['manual'].items()}
+        self._names={}
         table={k:valid(v) for k,v in history['builtin'].items()}
+        # Only a wholly unpriced model may borrow its first listed rate for
+        # earlier usage. Do not mix components, move timestamps or edit history.
+        for version in history['versions']:
+            for model,row in version['rates'].items():
+                if model not in table:table[model]=valid(row['rates'])
         self.times=[];self.tables=[table]
         for v in history['versions']:
             table=dict(table);table.update({k:valid(r['rates']) for k,r in v['rates'].items()})
             self.times.append(v['observed_at']);self.tables.append(table)
     def rate(self,model,stamp,cached=None):
-        model=re.sub(r'-\d{4}-\d{2}-\d{2}$','',model.lower())
-        values=self.manual[model] if model in self.manual else self.tables[bisect_right(self.times,stamp)].get(model)
+        return self.rate_at(model,bisect_right(self.times,stamp),cached)
+    def rate_at(self,model,slot,cached=None):
+        if model not in self._names:
+            self._names[model]=model if model in self.manual else model_key(model)
+        model=self._names[model]
+        values=self.manual[model] if model in self.manual else self.tables[slot].get(model)
         return applicable_rate(values,cached)
 
 

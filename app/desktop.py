@@ -138,7 +138,7 @@ class DesktopPet(EnhancedPet):
             from official_credit_rates import shared as official_rates
             self.official_rates=official_rates();self.official_rates.start()
             from official_api_prices import shared as api_prices
-            self.api_prices=api_prices();self.api_prices.updated.connect(self.refresh_tokens);self.api_prices.start()
+            self.api_prices=api_prices();self.api_prices.updated.connect(self.refresh_prices);self.api_prices.start()
         self._tray_update_hint=''
         self._refresh_tray_icon()
         self.tray.activated.disconnect()

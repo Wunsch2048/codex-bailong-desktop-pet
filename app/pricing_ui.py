@@ -1,12 +1,14 @@
 """One draft editor shared by Codex settings and the cost page."""
 import copy,json,math
 from datetime import date,datetime
-from PySide6.QtCore import Qt,QObject,Signal,QUrl,QTimer,QEasingCurve
+from PySide6.QtCore import Qt,QObject,Signal,QUrl,QTimer,QEasingCurve,QRectF
+from PySide6.QtGui import QPainter,QColor,QFontMetrics
 from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QLineEdit,QScrollArea,QSizePolicy
 from PySide6.QtNetwork import QNetworkAccessManager,QNetworkRequest,QNetworkReply
 from choice_controls import ChoiceCombo
 from theme_runtime import set_theme_style
-from typography import FONT_CSS
+from typography import FONT_CSS,ui_font
+from theme_registry import color
 from ui_theme import hide_scrollbars
 from cost_preferences import load,save
 from data_page_motion import PageFade
@@ -24,10 +26,46 @@ def open_editor(parent,models=(),refresh=None):
     if current is not None and current.isVisible():current.raise_();return current
     return PricingEditor(parent,models,refresh)
 
+class ModelPriceRow(QPushButton):
+    """One keyboard-accessible control per model. The scroll area paints visible rows."""
+    captions=('输入','缓存','输出')
+    def __init__(self,model,values,state):
+        super().__init__(model+'  ›')
+        self.setObjectName('pricingModel');self.setFixedHeight(86)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.model=model;self.values=['—' if v is None else str(v) for v in values];self.state=state
+        summary='，'.join(k+' '+v for k,v in zip(self.captions,self.values))
+        self.setAccessibleName(model+'，'+state+'，'+summary)
+        self.setToolTip(model+'\n'+summary+'  USD / 百万 Token')
+
+    def paintEvent(self,event):
+        p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(color('#f5f0f8')))
+        p.drawRoundedRect(QRectF(self.rect()),9,9)
+        width=self.width()-16
+        if self.hasFocus():p.setPen(QColor(color('#8b78a6')))
+        p.setBrush(QColor(color('#e0d3eb' if self.underMouse() or self.isDown() else '#eae1f2')))
+        p.drawRoundedRect(QRectF(8,7,width,28),6,6)
+        strong=QColor(color('#393343'));muted=QColor(color('#706879'))
+        align=Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter
+        p.setFont(self.font());p.setPen(strong)
+        heading=QFontMetrics(p.font()).elidedText(self.model,Qt.TextElideMode.ElideRight,max(0,width-32))
+        p.drawText(QRectF(16,7,width-16,28),align,heading+'  ›')
+        p.setFont(ui_font(12));fm=QFontMetrics(p.font())
+        status_width=fm.horizontalAdvance(self.state)+2
+        p.setPen(muted)
+        p.drawText(QRectF(self.width()-8-status_width,40,status_width,39),align,self.state)
+        col=max(0,(width-status_width-4)//3)
+        for i,(caption,value) in enumerate(zip(self.captions,self.values)):
+            p.setPen(muted);p.drawText(QRectF(8+i*col,39,col,19),align,caption)
+            p.setPen(strong);p.drawText(QRectF(8+i*col,59,col,20),align,fm.elidedText(value,Qt.TextElideMode.ElideRight,col-2))
+
 class PricingEditor(QWidget):
     def __init__(self,parent,models=(),refresh=None,price_service=None):
-        super().__init__(parent);self.refresh=refresh;self.draft=copy.deepcopy(load());self.models=set(models);self.network=QNetworkAccessManager(self);self.reply=None;self.query="";self.model_scroll=0
-        from official_api_prices import shared
+        super().__init__(parent);self.refresh=refresh;self.draft=copy.deepcopy(load());self.network=QNetworkAccessManager(self);self.reply=None;self.query="";self.model_scroll=0
+        from official_api_prices import model_key,shared
+        self.models={name if name in self.draft['prices'] else model_key(name) for name in models}
         self.api=price_service or shared();self.page='home';self.api.changed.connect(self.api_status_changed)
         self.outer_footer=parent.window().findChild(QWidget,'settings_footer');self.restore_footer=self.outer_footer is not None and not self.outer_footer.isHidden()
         if self.restore_footer:self.outer_footer.hide()
@@ -153,7 +191,7 @@ class PricingEditor(QWidget):
             data=self.api.cache.data
             if self.api.busy:text='正在读取官方单价…'
             elif self.api.cache.error:text=self.api.cache.error+('，沿用已有单价' if data['versions'] else '，沿用内置单价')
-            elif data['checked_at']:text='上次检查 '+datetime.fromtimestamp(data['checked_at']).strftime('%m/%d %H:%M')+' · 每天自动更新'
+            elif data['checked_at']:text='上次检查 '+datetime.fromtimestamp(data['checked_at']).strftime('%m/%d %H:%M')+'，缺价自动重查'
             else:text='每天自动检查，手动单价优先保留'
             self.price_status.setText(text)
         elif self.page=='models' and not self.api.busy:
@@ -176,22 +214,19 @@ class PricingEditor(QWidget):
         for model in sorted(models,key=lambda name:(name in defaults or name in self.draft['prices'],name.casefold())):
             values=self.draft['prices'].get(model,defaults.get(model,[None]*3))
             source='自定义' if model in self.draft['prices'] else '官方' if model in official else '内置'
-            state='待定价' if all(v is None for v in values) else '部分定价' if None in values else source
-            row=self.group(box)
-            button=QPushButton(model+'  ›');button.setObjectName('pricingModel')
-            button.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed);button.setToolTip(model)
-            button.clicked.connect(lambda checked=False,m=model:self.edit_model(m));row.addWidget(button)
-            summary=QHBoxLayout()
-            for title,value in zip(('输入','缓存','输出'),values):
-                column=QVBoxLayout();column.setSpacing(1)
-                self.label(column,title)
-                self.label(column,'—' if value is None else str(value),'strong')
-                summary.addLayout(column,1)
-            self.label(summary,state);row.addLayout(summary)
-            self.model_rows.append((model,row.parentWidget()))
+            state='暂无单价' if all(v is None for v in values) else '部分定价' if None in values else source
+            row=ModelPriceRow(model,values,state)
+            row.clicked.connect(lambda checked=False,m=model:self.edit_model(m));box.addWidget(row)
+            self.model_rows.append((model,row))
         self.empty=self.label(box,'没有匹配的模型')
         box.addStretch();self.search.textChanged.connect(self.filter_models);self.filter_models(self.query)
-        box.activate();self.area.verticalScrollBar().setValue(self.model_scroll)
+        box.activate()
+        if self.model_scroll:
+            # The replacement body still has the editor's short scroll range
+            # until Qt lays it out. Restore position before the entry snapshot.
+            from panel_transition import settle_visible
+            settle_visible(self.area.viewport())
+            self.area.verticalScrollBar().setValue(self.model_scroll)
         self.end_page(transition)
     def show_price_history(self):
         from official_rates_ui import OfficialRatesPage

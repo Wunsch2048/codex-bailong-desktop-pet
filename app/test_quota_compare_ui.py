@@ -8,6 +8,25 @@ def row(**changes):
  c=dict(id='now',start=1792300000,end=1792890000,kind='natural',closed=False,remaining=85,used=15000000,estimated_total=100000000,per_percent=1000000,complete=True,fresh=True,drop=15,plan='pro',model='gpt-6.1-sol',model_share=.9,output_share=.2,distinct_readings=3,change=None)
  c.update(changes);return c
 class QuotaComparePresentationTests(unittest.TestCase):
+ def test_partial_capacity_names_clean_spans_and_hides_comparison(self):
+  v=QuotaCompareView();self.addCleanup(v.close)
+  c=row(complete=False,unassigned=True,segments=[{}]*11,segment_drop=55,drop=61)
+  old=row(id='previous',start=1791695200,closed=True,estimated_total=103000000)
+  v.set_snapshot(dict(quota_history=dict(cycles=[c,old])))
+  self.assertEqual(v.estimate.text(),'100.00M')
+  self.assertFalse(v.estimate_hint.isHidden())
+  self.assertIn('11 个完整片段',v.estimate_hint.text())
+  self.assertIn('归属不明',v.comparison_reason.text())
+  self.assertTrue(v.reference.isHidden() and v.capacity_pair.isHidden())
+  v.resize(246,444);v.show();APP.processEvents();v.plot.grab()
+  self.assertIn(('完整片段','11 个',None),v.plot._combo_records[-1]['rows'])
+  v.set_snapshot(dict(quota_history=dict(cycles=[dict(c,estimated_total=None,segments=[]),old])))
+  self.assertEqual(v.estimate.text(),'—')
+  self.assertIn('暂不估算',v.comparison_reason.text())
+  v.set_snapshot(dict(quota_history=dict(cycles=[row(),old])))
+  self.assertTrue(v.estimate_hint.isHidden())
+  self.assertFalse(v.capacity_pair.isHidden())
+
  def test_recent_estimate_is_dated_and_does_not_compare_or_override_live_usage(self):
   from theme_registry import palette
   from quota_history import matched_comparison

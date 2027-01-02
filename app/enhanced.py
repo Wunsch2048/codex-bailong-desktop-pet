@@ -8,6 +8,17 @@ if __name__=='__main__' and '--codex-compaction-hook' in sys.argv:
 
 from storage_locations import configure_data_environment,data_dir
 configure_data_environment()
+if __name__=='__main__' and sys.platform=='win32':
+    # Do this before the watcher mutex, Qt, tray or the single-instance server.
+    from codex_host import redirect_start
+    try:
+        if redirect_start(sys.argv):raise SystemExit(0)
+    except OSError as error:
+        try:
+            with (data_dir()/'error.log').open('a',encoding='utf-8') as log:
+                print('独立启动失败：',error,file=log)
+        except OSError:pass
+        raise SystemExit(1)
 from theme_registry import color as theme_color
 import ctypes
 import json

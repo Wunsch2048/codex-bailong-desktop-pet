@@ -218,8 +218,9 @@ SEGMENT_MIN_PAIRS=3
 SEGMENT_MAX_GAP=6*3600
 
 
-def quota_segments(db,cycle,known_by=None,*,scoped=False):
+def quota_segments(db,cycle,known_by=None,*,scoped=False,gaps=()):
     """Use disjoint intervals; a reset, correction or observation gap breaks the anchor."""
+    from bisect import bisect_left,bisect_right
     from quota_workload import profile
     segments=[];anchor=None;last=None
     latest_change=max(cycle.get('capacity_changes',()),default=0)
@@ -238,6 +239,9 @@ def quota_segments(db,cycle,known_by=None,*,scoped=False):
         if drop<SEGMENT_DROP:continue
         start=anchor[0];anchor=last
         if remaining<=0:continue  # The meter clips at zero; the interval's real drop is unknown.
+        # Consume the drop before skipping a gap. Never bridge it with the
+        # next interval, or trust either interval sharing an uncertain endpoint.
+        if gaps and bisect_left(gaps,start)<bisect_right(gaps,stamp):continue
         workload=profile(db,start,stamp,known_by,scoped=scoped)
         tokens=workload['tokens'] or token_span(db,start,stamp,scoped=scoped)[0]
         if tokens<=0:continue
@@ -443,13 +447,18 @@ def summarize_cycles(db,now=None,complete=True,pending=False,*,segmented=False,s
             result[-1]['rise_span']=(result[-2]['through'],first[0])
         if gap:result[-1]['unassigned']=True
         if segmented:
-            segments=quota_segments(db,c,now if speed_evidence else None,scoped=scoped) if reliable and fresh and not rise_pending and not c.get('corrected') else []
+            # A local attribution gap disqualifies comparisons for the whole
+            # cycle. Only capacity may use other, independently observed spans.
+            can_estimate=complete and not pending and fresh and not rise_pending and not c.get('corrected')
+            segments=quota_segments(db,c,now if speed_evidence else None,scoped=scoped,
+                                    gaps=gaps if gap else ()) if can_estimate else []
             totals=segment_totals(segments) if segments else {}
             recent=[round(median(s['total'] for s in segments[:end]))
-                    for end in range(max(1,len(segments)-2),len(segments)+1)]
+                    for end in range(max(1,len(segments)-2),len(segments)+1)] if reliable else []
             result[-1].update(segments=segments,segment_drop=sum(s['drop'] for s in segments),
                 estimated_total=totals.get('total'),per_percent=totals['total']/100 if totals else None,
-                reference_total=totals.get('total'),estimate_low=totals.get('low'),estimate_high=totals.get('high'),
+                reference_total=totals.get('total') if reliable else None,
+                estimate_low=totals.get('low'),estimate_high=totals.get('high'),
                 recent_reference_totals=recent)
     compare_cycles(result,unchanged=len(prefix))
     return list(reversed(result))

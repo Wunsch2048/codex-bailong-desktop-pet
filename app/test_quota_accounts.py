@@ -344,6 +344,45 @@ class LedgerTests(unittest.TestCase):
         self.assertIsNone(c['estimated_total'])
         self.assertIsNone(w['estimated_total'])
 
+    def test_capacity_skips_only_affected_span_without_assigning_or_comparing(self):
+        self.add(10,100,EA,95)
+        self.add(15,931,None)
+        self.add(20,800,EA,90)
+        self.add(30,200,EA,85)
+        self.add(40,150,EA,80)
+        pairs=[(A,anchor(EA,100)),(A,anchor(EA,80,45))]
+        h,w=self.snapshot(pairs)
+        c=h['cycles'][0]
+        self.assertEqual((c['used'],sum(h['unassigned'].values())),(1250,931))
+        self.assertEqual([s['tokens'] for s in c['segments']],[100,200,150])
+        self.assertEqual((c['estimated_total'],c['estimate_low'],c['estimate_high']),(3000,2500,3750))
+        self.assertEqual(c['segment_drop'],15)
+        self.assertTrue(c['unassigned'])
+        self.assertFalse(c['complete'] or c['eligible'] or c['recent_reference_totals'])
+        self.assertIsNone(c['reference_total'])
+        self.assertIsNone(c['change'])
+        self.assertIsNone(c['reference_change'])
+        self.assertIsNone(w['estimated_total'])
+        self.assertIsNone(h['anomaly'])
+        windows=[dict(name='一周',plan='plus',resetsAt=EA,remaining=80)]
+        self.assertIsNone(visible_quota_change(dict(quota_history=h),windows,START+100))
+
+    def test_uncertain_endpoint_is_never_reused_and_global_blocks_still_apply(self):
+        from quota_history import partition, summarize_cycles
+        for i in range(1,5):self.add(i*10,i*100,EA,100-i*5)
+        self.snapshot([(A,anchor(EA,100)),(A,anchor(EA,80,45))])
+        samples=[(START+i*10,EA,100-i*5,'live','plus',None,'') for i in range(5)]
+        period=partition(samples)[0]
+        def replay(gap,now=100,complete=True,pending=False,**flags):
+            return summarize_cycles(self.db,START+now,complete,pending,segmented=True,
+                periods=[dict(period,**flags)],gaps=[START+gap],owner=1)[0]
+        self.assertEqual([s['tokens'] for s in replay(20)['segments']],[100,400])
+        self.assertEqual([s['tokens'] for s in replay(45)['segments']],[100,200,300,400])
+        for flags in (dict(complete=False),dict(pending=True),dict(corrected=True),
+                      dict(rise_candidate=True),dict(now=1000)):
+            with self.subTest(flags=flags):
+                self.assertIsNone(replay(20,**flags)['estimated_total'])
+
     def test_upgrade_with_an_intervening_account_and_two_early_refills(self):
         first=START+WEEK+3600
         second=first+3600

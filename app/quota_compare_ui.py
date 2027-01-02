@@ -133,6 +133,7 @@ class CyclePlot(QWidget,RasterChart,ComboChart):
             low,high=c.get('estimate_low'),c.get('estimate_high')
             has_range=bool(estimate and low and high and low<high)
             if has_range:rows.append(('估算范围',f'{compact_tokens(low)} 至 {compact_tokens(high)}',None))
+            if count:=partial_segment_count(c):rows.append(('完整片段',f'{count} 个',None))
             if c.get('estimate_as_of'):rows.append(('上次估算',last_estimate(c),None))
             if c.get('recovered'):rows=rows[:1]
             if c.get('remaining') is not None:
@@ -208,6 +209,12 @@ class CycleChoice(ChoiceCombo):
         p.drawPolygon(QPolygonF([QPointF(x-3,y-2),QPointF(x+3,y-2),QPointF(x,y+2)]))
 
 
+def partial_segment_count(c):
+    if c and c.get('unassigned') and c.get('estimated_total'):
+        return len(c.get('segments',()))
+    return 0
+
+
 def cycle_messages(c,history,previous=None):
     """Presentation only: keep estimate readiness separate from comparison readiness."""
     if c is None:
@@ -232,6 +239,9 @@ def cycle_messages(c,history,previous=None):
         return dict(estimate='仅计入可核对的用量',title='分账前的记录',
                     reason='日期按实际观测时段显示，不参与容量估算和涨跌对比。',coverage=0,show_coverage=False)
     if c.get('unassigned'):
+        if count:=partial_segment_count(c):
+            return dict(estimate=f'仅按 {count} 个完整片段估算',title='部分用量无法归属',
+                        reason='已排除归属不明的时段，暂不比较涨跌。',coverage=0,show_coverage=False)
         return dict(estimate='仅计入已确认用量',title='部分用量无法归属',
                     reason='有重叠窗口或缺少记录，本轮暂不估算。',coverage=0,show_coverage=False)
     if c.get('estimate_as_of'):
@@ -487,7 +497,8 @@ class QuotaCompareView(QWidget):
             previous_total=round(matched['previous']['total'])
         held=any(item and item.get('estimate_as_of') for item in (c,older))
         blocked=any(self.history.get(k) for k in ('partial','pending','conflict'))
-        self.capacity_pair.setVisible(bool(older and not held and not blocked and (current_total or previous_total)))
+        partial_pair=partial_segment_count(c) or partial_segment_count(older)
+        self.capacity_pair.setVisible(bool(older and not held and not blocked and not partial_pair and (current_total or previous_total)))
         self.current_capacity.setText(compact_tokens(current_total) if current_total else '—')
         self.previous_capacity.setText(compact_tokens(previous_total) if previous_total else '—')
         self.baseline_title.setText('对照 '+date_text(older['start']) if older and older.get('start') else '对照周期')
@@ -515,7 +526,7 @@ class QuotaCompareView(QWidget):
         presentation=cycle_messages(c,self.history,older)
         self.comparison_heading.setVisible(not (c and c.get('recovered')))
         self.estimate_hint.setText(presentation['estimate'])
-        self.estimate_hint.setVisible(not c or not c.get('estimated_total') or bool(c.get('estimate_as_of')))
+        self.estimate_hint.setVisible(not c or not c.get('estimated_total') or bool(c.get('estimate_as_of') or partial_segment_count(c)))
         self.comparison.setText(presentation['title']);self.comparison_reason.setText(presentation['reason'])
         self.coverage.setVisible(presentation['show_coverage']);self.coverage_text.setVisible(presentation['show_coverage'])
         self.coverage.setValue(round(min(20,presentation['coverage'])*10));self.coverage_text.setText(f"已观察 {presentation['coverage']:g} / 20 个百分点")
@@ -530,6 +541,7 @@ class QuotaCompareView(QWidget):
         if c.get('recovered'):parts.append('仅汇总可核对的历史用量，不参与当前额度估算。')
         elif c.get('estimate_as_of'):parts.append('上次估算 '+last_estimate(c))
         elif self.history.get('pending'):parts.append('正在补齐历史记录')
+        elif partial_segment_count(c):parts.append(presentation['estimate'])
         elif not c['complete']:parts.append('部分记录受限')
         elif c.get('cached'):parts.append('保留上次完整统计')
         elif not c['fresh']:parts.append('额度待刷新')

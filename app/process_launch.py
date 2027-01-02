@@ -78,6 +78,16 @@ def independent_creationflags(flags=0):
 
 def launch_own(command,*,independent=False,remove_environment=(),**options):
     options.setdefault('cwd',str(Path(command[0]).resolve().parent))
+    # The install transaction must observe the *real* GUI PID. Explorer starts
+    # it directly when the installer itself inherited the Store host.
+    overlay=options.get('env') or {}
+    if (independent and sys.platform=='win32' and len(command)==1
+            and Path(command[0]).name.lower()=='bailongenhanced.exe'
+            and overlay.get('BAILONG_DEPLOY_TOKEN')
+            and not {'BAILONG_DEPLOY_TOKEN','BAILONG_DEPLOY_RECEIPT'}.intersection(remove_environment)):
+        from codex_host import codex_package,launch_deployed
+        if codex_package():
+            return launch_deployed(command[0],overlay['BAILONG_DEPLOY_TOKEN'],overlay.get('BAILONG_DEPLOY_RECEIPT',''))
     if independent:options['creationflags']=independent_creationflags(options.get('creationflags',0))
     options['env']=own_environment(options.pop('env',None))
     # A cleaned overlay does not delete keys inherited from os.environ.
